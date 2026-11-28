@@ -11,8 +11,10 @@
 
 mod bpf;
 mod cgroupfs;
+mod clock;
 mod consume;
 mod h2meta;
+mod hist;
 mod hpack;
 mod identity;
 mod json;

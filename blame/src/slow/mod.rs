@@ -23,12 +23,12 @@ use tokio::signal::unix::{SignalKind, signal};
 
 use crate::{
     bpf::{Events, Skel},
-    consume::boot_to_wall_offset_ns,
+    clock::boot_to_wall_offset_ns,
     h2meta::Meta,
+    hist::{Hist, delta},
     identity::{Resolver, UNATTRIBUTED},
     json,
     methods::{self},
-    runq::{Hist, delta},
     stats::{Counters, UsageTracker, human_bytes},
 };
 

@@ -11,7 +11,7 @@ use std::{
 use anyhow::{Context as _, Result};
 use libbpf_rs::{MapCore as _, MapFlags};
 
-use crate::{bpf::Skel, top::fmt_us};
+use crate::{bpf::Skel, hist::fmt_us};
 
 /// One process's threads, summed over the CPUs, since the agent started:
 /// what they waited for a CPU, by what the CPU they were queued on did

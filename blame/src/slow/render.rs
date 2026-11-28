@@ -6,8 +6,11 @@ use blame_common::{
 };
 
 use crate::{
-    consume::format_wall_clock, h2meta::Meta, identity::UNATTRIBUTED, methods::OffThread,
-    runq::fmt_opt, top::fmt_us,
+    clock::format_wall_clock,
+    h2meta::Meta,
+    hist::{fmt_opt, fmt_us},
+    identity::UNATTRIBUTED,
+    methods::OffThread,
 };
 
 pub(super) fn fmt_ns(ns: u64) -> String {
