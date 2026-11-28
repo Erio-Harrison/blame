@@ -1156,6 +1156,15 @@ grpc_case() {
     expect_no_loss "$name" "$WORK/g_$name.log" grpc_handoff_unmatched req_h2_lost ringbuf_full req_aborted
 }
 
+# counter_now NAME: the agent's kernel counter NAME (as in bpf/blame.h) now,
+# summed over CPUs; the agent must be the only one running.
+counter_now() {
+    local idx
+    idx=$(grep -oP "^\s*$1 = \K[0-9]+(?=,)" "$SCN_DIR/../../blame/src/bpf/blame.h") || return 1
+    sudo -n bpftool -j map lookup name COUNTERS key "$idx" 0 0 0 \
+        | python3 -c 'import json, sys; print(sum(v["value"] for v in json.load(sys.stdin)["formatted"]["values"]))'
+}
+
 # grpc_late NAME CLIENT_ARGS... -- SERVER...: the load starts first, the
 # agent a second later, on connections that are already open.
 grpc_late() {
@@ -1186,8 +1195,16 @@ while os.path.exists(f"/proc/{load}"):
     time.sleep(0.005)
 PY
     local finder=$!
+    # SNAP_COUNTER (a counter's name in bpf/blame.h): its value a second
+    # after attaching, in g_NAME.snap, to tell what came after apart.
+    local snap=
+    if [[ -n "${SNAP_COUNTER:-}" ]]; then
+        (sleep 1; counter_now "$SNAP_COUNTER" >"$WORK/g_$name.snap") &
+        snap=$!
+    fi
     wait "$load"
     wait "$finder"
+    [[ -n "$snap" ]] && wait "$snap"
     found=$(cat "$WORK/g_$name.found")
     stop_agent
     stop_servers
@@ -1293,10 +1310,12 @@ if [[ -n "${GO_CMD:=${GO:-$(command -v go || true)}}" ]] \
             || bad "$1: paths=$(gval paths) path_ok=$(gval path_ok) of $(gval joined)"
         # Calls whose headers were read before the probes were on have no
         # trace id; how many depends on how long attaching takes. Every call
-        # that started after the agent said it was attached has one.
+        # that started after the agent said it was attached has one, but a
+        # call the client gave up on before the server read its headers
+        # (then read after the request was over), counted apart.
         (( $(gval late_calls) > 1000 && $(gval late_no_trace) == 0 && $(gval trace_wrong) == 0 )) \
-            && ok "$1: every call begun after attaching has its trace id ($(gval late_calls); of all $(gval with_trace) of $(gval reported)), none a wrong one" \
-            || bad "$1: late_calls=$(gval late_calls) late_no_trace=$(gval late_no_trace) trace_wrong=$(gval trace_wrong)"
+            && ok "$1: every call begun after attaching has its trace id ($(gval late_calls), but $(gval read_after_end) given up on before the server read them; of all $(gval with_trace) of $(gval reported)), none a wrong one" \
+            || bad "$1: late_calls=$(gval late_calls) late_no_trace=$(gval late_no_trace) read_after_end=$(gval read_after_end) trace_wrong=$(gval trace_wrong)"
         (( $(gval statuses) * 100 >= $(gval answered) * 97 && $(gval statuses) == $(gval status_ok) )) \
             && ok "$1: nearly all answered calls have their status ($(gval statuses) of $(gval answered)), all the server's" \
             || bad "$1: statuses=$(gval statuses) status_ok=$(gval status_ok) answered=$(gval answered)"
@@ -1321,16 +1340,18 @@ if [[ -n "${GO_CMD:=${GO:-$(command -v go || true)}}" ]] \
     # first Reads and Writes after attaching make.
     if [[ -n "$HAVE_TLS" ]]; then
         tls_on
-        grpc_late go-tls-late "U,SS,CS,BI,T" "$GRPC_PARAMS" -- "$WORK/grpc_go" && {
+        SNAP_COUNTER=TLS_NO_SOCKET grpc_late go-tls-late "U,SS,CS,BI,T" "$GRPC_PARAMS" -- "$WORK/grpc_go" && {
             go_late_checks go-tls-late
             expect_no_loss go-tls-late "$WORK/g_go-tls-late.log" tls_unread
             # A Read served from what the session took in before, with no
-            # socket call, until one of its calls makes one: a few on each of
-            # the client's 4 connections, counted.
+            # socket call, until one of its calls makes one: how many depends
+            # on what was buffered at attach, counted. Once each connection has
+            # made one (a second after attaching, under this load), none.
             nosock=$(kernel_counter "$WORK/g_go-tls-late.log" tls_no_socket)
-            isnum "$nosock" && (( nosock <= 16 )) \
-                && ok "go-tls-late: calls of sessions older than the agent before their socket was seen: $nosock, counted" \
-                || bad "go-tls-late: tls_no_socket=$nosock"
+            early=$(cat "$WORK/g_go-tls-late.snap" 2>/dev/null)
+            isnum "$nosock" && isnum "$early" && (( nosock == early )) \
+                && ok "go-tls-late: calls of sessions older than the agent before their socket was seen: $nosock, all in the first second, counted" \
+                || bad "go-tls-late: tls_no_socket=$nosock, ${early:-?} of them in the first second"
         }
         tls_off
     fi
@@ -1379,8 +1400,8 @@ if [[ -n "${GO_CMD:=${GO:-$(command -v go || true)}}" ]] \
                 && ok "$1: their handlers are followed ($(gval timed) with time, $(gval resets) reset)" \
                 || bad "$1: timed=$(gval timed) reported=$(gval reported) resets=$(gval resets)"
             (( $(gval late_calls) > 1000 && $(gval late_no_trace) == 0 && $(gval trace_wrong) == 0 )) \
-                && ok "$1: every call begun after attaching has its trace id ($(gval late_calls); of all $(gval with_trace) of $(gval reported)), none a wrong one" \
-                || bad "$1: late_calls=$(gval late_calls) late_no_trace=$(gval late_no_trace) trace_wrong=$(gval trace_wrong)"
+                && ok "$1: every call begun after attaching has its trace id ($(gval late_calls), but $(gval read_after_end) given up on before the server read them; of all $(gval with_trace) of $(gval reported)), none a wrong one" \
+                || bad "$1: late_calls=$(gval late_calls) late_no_trace=$(gval late_no_trace) read_after_end=$(gval read_after_end) trace_wrong=$(gval trace_wrong)"
             # Calls read before the agent knew where tasks keep the stream id
             # have no status (nor time): counted apart, the rest held to 97%.
             (( $(gval answered_after) > 1000 && $(gval statuses_after) * 100 >= $(gval answered_after) * 97 \

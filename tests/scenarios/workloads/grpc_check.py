@@ -60,7 +60,12 @@ server's, and its CPU plus run-queue time not below, by more than 100 us or
                 attached (GRPC_ATTACHED_NS, CLOCK_BOOTTIME ns: when the test saw
                 it say so, so no earlier than it was); 0 without it
   late_no_trace of those, reported without a trace id: probes in the process
-                were on when their headers were read, so there should be none
+                were on when their headers were read, so there should be none,
+                but for those counted in read_after_end
+  read_after_end of those, reported without a trace id, that the client gave up
+                on, reset before the server read their headers: those are read
+                after the request was over, and so not taken for it (they could
+                be another stream's with the same id); listed apart
   before_found  answered calls whose headers the server read before the agent
                 said where tasks keep the stream id (GRPC_FOUND_NS, CLOCK_BOOTTIME
                 ns, when the test saw it say so; tonic): their handlers cannot
@@ -171,7 +176,7 @@ def main():
     cpu_truth = cpu_seen = runq_seen = 0
     timeouts = timeout_ok = 0
     attached = int(os.environ.get("GRPC_ATTACHED_NS", "0"))
-    late_calls = late_no_trace = 0
+    late_calls = late_no_trace = read_after_end = 0
     found = int(os.environ.get("GRPC_FOUND_NS", "0"))
     before_found = found_wait = answered_after = statuses_after = 0
     for trace, path in given_up.items():
@@ -196,7 +201,14 @@ def main():
         # handler run after (a handler can wait tens of ms for a thread).
         if attached and read_at.get(trace, t0) >= attached:
             late_calls += 1
-            late_no_trace += k["trace"] == "-"
+            if k["trace"] == "-":
+                # As far as the agent takes a field read in the process to
+                # be outside its request (h2meta FIELDS_SLACK_NS, 1 ms).
+                after_end = read_at.get(trace, t0) > k["end_ns"] + 1_000_000
+                if after_end and (trace in given_up or k["flags"] & 24):
+                    read_after_end += 1
+                else:
+                    late_no_trace += 1
         if k["path"] != "-":
             paths += 1
             path_ok += k["path"] == path
@@ -278,7 +290,7 @@ def main():
         f" before_us={before_sum // max(handler_timed, 1) // 1000} after_us={after_sum // max(handler_timed, 1) // 1000}"
         f" lead_p50_us={pctl(leads, 50) // 1000} lead_p99_us={pctl(leads, 99) // 1000}"
         f" unnamed_followed={unnamed_followed} timed={timed} resets={resets}"
-        f" timeouts={timeouts} timeout_ok={timeout_ok} late_calls={late_calls} late_no_trace={late_no_trace}"
+        f" timeouts={timeouts} timeout_ok={timeout_ok} late_calls={late_calls} late_no_trace={late_no_trace} read_after_end={read_after_end}"
         f" before_found={before_found} found_wait={found_wait} answered_after={answered_after} statuses_after={statuses_after}"
         f" m_paths={len(methods)} m_calls_ok={m_calls_ok} m_ends_ok={m_ends_ok} m_listed_ok={m_listed_ok}"
     )
