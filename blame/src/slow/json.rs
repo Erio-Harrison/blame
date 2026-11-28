@@ -12,11 +12,13 @@ use blame_common::{
 };
 use serde_json::{Value, json};
 
+use super::{
+    methods::{Method, OffThread, Row},
+    proc_cpu::ProcCpu,
+};
 use crate::{
     h2meta::Meta,
     hist::{Hist, summary},
-    methods::{Method, OffThread, Row},
-    slow::proc_cpu::ProcCpu,
     stats::Counters,
 };
 
@@ -495,7 +497,7 @@ pub fn fields() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::methods::Methods;
+    use crate::slow::methods::Methods;
     use blame_common::REQ_F_TRACE;
 
     fn event(flags: u8) -> RequestEvent {
@@ -659,7 +661,7 @@ mod tests {
         );
         let mut methods = Methods::default();
         methods.add(&e, None);
-        let rows = crate::methods::rows(methods.total(), |_| "s".to_string());
+        let rows = crate::slow::methods::rows(methods.total(), |_| "s".to_string());
         keys(&method(None, Some("s"), &rows[0]), &mut written);
         let counters = Counters::zero();
         keys(&health(None, &counters, 1, 2, Some((1.0, 2))), &mut written);

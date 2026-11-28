@@ -7,11 +7,10 @@ use blame_common::{
 };
 use libbpf_rs::{MapCore, MapFlags};
 
+use super::{json, methods::Methods};
 use crate::{
     bpf::{Skel, percpu_u64_sum},
     h2meta::{H2Meta, Meta},
-    json,
-    methods::Methods,
     runtime::tasks::{Calibrator, Found},
 };
 
