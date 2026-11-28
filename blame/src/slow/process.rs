@@ -8,10 +8,9 @@ use anyhow::{Context as _, Result};
 use blame_common::{PROC_F_GO_TLS, PROC_F_TLS_READ, ProcCfg};
 use libbpf_rs::{Link, MapCore as _, MapFlags};
 
-use super::{SlowOpt, attach::Attached};
+use super::{SlowOpt, attach::Attached, json};
 use crate::{
     bpf::Skel,
-    json,
     runtime::{self, Inspected, Probe, ProbeAt},
 };
 

@@ -17,8 +17,6 @@ mod h2meta;
 mod hist;
 mod hpack;
 mod identity;
-mod json;
-mod methods;
 mod procfs;
 mod runq;
 mod runtime;

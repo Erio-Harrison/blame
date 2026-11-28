@@ -4,7 +4,9 @@
 mod attach;
 mod fsvc;
 mod inbox;
-pub(crate) mod proc_cpu;
+mod json;
+mod methods;
+mod proc_cpu;
 mod process;
 mod render;
 mod summary;
@@ -27,8 +29,6 @@ use crate::{
     h2meta::Meta,
     hist::{Hist, delta},
     identity::{Resolver, UNATTRIBUTED},
-    json,
-    methods::{self},
     stats::{Counters, UsageTracker, human_bytes},
 };
 
