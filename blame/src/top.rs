@@ -16,8 +16,9 @@ use tokio::signal::unix::{SignalKind, signal};
 
 use crate::{
     bpf::{self, Events, Skel},
+    hist::{self, Hist, delta, fmt_opt, fmt_us, summary},
     identity::{Resolver, UNATTRIBUTED},
-    runq::{self, Hist, delta, fmt_opt, kernel_line, print_bpf_cost, read_hist, summary},
+    runq::{self, kernel_line, print_bpf_cost, read_hist},
     stats::{Counters, UsageTracker, human_bytes},
 };
 
@@ -219,14 +220,6 @@ fn aggregate(groups: &HashMap<u64, Hist>, resolver: &mut Resolver) -> Vec<(Strin
     merged.into_iter().collect()
 }
 
-pub fn fmt_us(us: u64) -> String {
-    match us {
-        0..1000 => format!("{us}us"),
-        1000..1_000_000 => format!("{:.1}ms", us as f64 / 1e3),
-        _ => format!("{:.1}s", us as f64 / 1e6),
-    }
-}
-
 /// One line per label, worst p99 first, then rows with too few samples for a
 /// p99; the unattributed row is always last.
 fn render(rows: &[(String, Hist)], limit: usize) -> String {
@@ -236,7 +229,7 @@ fn render(rows: &[(String, Hist)], limit: usize) -> String {
         .map(|(name, hist)| (name.as_str(), hist, summary(hist)))
         .collect();
     shown.sort_by(|a, b| {
-        let key = |r: &(&str, &Hist, runq::Summary)| {
+        let key = |r: &(&str, &Hist, hist::Summary)| {
             (
                 r.0 == UNATTRIBUTED,
                 r.2.p99_us.is_none(),
@@ -254,7 +247,7 @@ fn render(rows: &[(String, Hist)], limit: usize) -> String {
         "  {:<width$}{:>10}{:>9}{:>9}{:>9}{:>9}{:>12}\n",
         "service", "samples", "p50", "p99", "p99.9", "max", "slow(>=1ms)"
     );
-    let line = |name: &str, hist: &Hist, s: &runq::Summary| {
+    let line = |name: &str, hist: &Hist, s: &hist::Summary| {
         let slow: u64 = hist[SLOW_FIRST_BUCKET..].iter().sum();
         format!(
             "  {:<width$}{:>10}{:>9}{:>9}{:>9}{:>9}{:>12}\n",

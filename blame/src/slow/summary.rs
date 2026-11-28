@@ -9,10 +9,9 @@ use libbpf_rs::skel::Skel as _;
 
 use crate::{
     bpf::{self, Skel},
+    hist::{Hist, fmt_opt, fmt_us, summary},
     identity::Resolver,
-    runq::{Hist, fmt_opt, summary},
     stats::Counters,
-    top::fmt_us,
 };
 
 use super::attach::PROGRAM_PREFIX;

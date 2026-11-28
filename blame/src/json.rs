@@ -14,8 +14,8 @@ use serde_json::{Value, json};
 
 use crate::{
     h2meta::Meta,
+    hist::{Hist, summary},
     methods::{Method, OffThread, Row},
-    runq::{Hist, summary},
     slow::proc_cpu::ProcCpu,
     stats::Counters,
 };
