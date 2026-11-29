@@ -6,8 +6,10 @@
 //! "cpu_us,sleep_us,cpu2_us,code": compute, sleep, compute, then answer
 //! with that gRPC status code. WORKERS 0 runs a current-thread runtime.
 //!
-//! On SIGTERM it writes one line per call:
+//! On SIGTERM it writes one line per call whose headers it read, and one per
+//! call its handler answered:
 //!
+//!     H <trace id> <method path>
 //!     T <trace id> <method path> <status> <task id> <start> <end> <cpu ns> <client port> 0
 //!
 //! The trace id is from the call's traceparent header; start and end are
@@ -76,13 +78,7 @@ impl Greeter for Hello {
         &self,
         request: Request<pb::HelloRequest>,
     ) -> Result<Response<pb::HelloReply>, Status> {
-        let trace = request
-            .metadata()
-            .get("traceparent")
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.split('-').nth(1))
-            .unwrap_or("-")
-            .to_string();
+        let trace = trace_of(&request);
         let port = request.remote_addr().map_or(0, |addr| addr.port());
         let task: u64 = tokio::task::id().to_string().parse().unwrap_or(0);
         let name = request.into_inner().name;
@@ -104,6 +100,27 @@ impl Greeter for Hello {
         }
         Ok(Response::new(pb::HelloReply { message: "ok".into() }))
     }
+}
+
+/// The trace id of a call's traceparent header, or "-".
+fn trace_of<T>(request: &Request<T>) -> String {
+    request
+        .metadata()
+        .get("traceparent")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split('-').nth(1))
+        .unwrap_or("-")
+        .to_string()
+}
+
+/// Logs every call whose headers reached the server, before its handler: a
+/// call the client gave up on before sending them was on no connection, and
+/// no one could have seen it. No time: this runs after the headers were
+/// decoded, by however long hyper took to hand the call over.
+fn heard(request: Request<()>) -> Result<Request<()>, Status> {
+    let trace = trace_of(&request);
+    LOG.lock().unwrap().push(format!("H {trace} /helloworld.Greeter/SayHello"));
+    Ok(request)
 }
 
 fn main() {
@@ -137,7 +154,7 @@ fn main() {
                 .expect("TLS");
         }
         builder
-            .add_service(GreeterServer::new(Hello))
+            .add_service(GreeterServer::with_interceptor(Hello, heard))
             .serve(format!("127.0.0.1:{}", args[1]).parse().unwrap())
             .await
             .unwrap();
