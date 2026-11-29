@@ -17,8 +17,8 @@ use super::{
     proc_cpu::ProcCpu,
 };
 use crate::{
-    h2meta::Meta,
     hist::{Hist, summary},
+    proto::h2meta::Meta,
     stats::Counters,
 };
 

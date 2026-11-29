@@ -16,8 +16,8 @@ use blame_common::{
 };
 
 use crate::{
-    h2meta::Meta,
     hist::{Hist, fmt_opt, fmt_us, summary},
+    proto::h2meta::Meta,
 };
 
 /// Paths summed up separately per service; the rest share one row. A gRPC

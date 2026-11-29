@@ -8,9 +8,9 @@ use blame_common::{
 use super::methods::OffThread;
 use crate::{
     clock::format_wall_clock,
-    h2meta::Meta,
     hist::{fmt_opt, fmt_us},
     identity::UNATTRIBUTED,
+    proto::h2meta::Meta,
 };
 
 pub(super) fn fmt_ns(ns: u64) -> String {

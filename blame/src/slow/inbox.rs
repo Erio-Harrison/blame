@@ -10,7 +10,7 @@ use libbpf_rs::{MapCore, MapFlags};
 use super::{json, methods::Methods};
 use crate::{
     bpf::{Skel, percpu_u64_sum},
-    h2meta::{H2Meta, Meta},
+    proto::h2meta::{H2Meta, Meta},
     runtime::tasks::{Calibrator, Found},
 };
 
