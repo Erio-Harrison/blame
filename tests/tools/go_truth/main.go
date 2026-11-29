@@ -10,7 +10,8 @@
 // Query parameters: size=N body bytes, cpu=US spin, sleep=US (time.Sleep: the
 // goroutine parks, its thread goes on to other goroutines), d=US (a call to
 // the backend, an http_truth server, on a connection of the goroutine's own),
-// cpu2=US spin after those, in that order.
+// cpu2=US spin after those, in that order. alloc=KB, after cpu: short-lived
+// memory, for the garbage collector to have work (not logged).
 //
 // Parking, after sleep and before d: pch=US waits on a channel a timer closes US
 // later, pmu=US for a mutex a timer unlocks US later. For requests that
@@ -316,10 +317,24 @@ func spin(us int) uint64 {
 // Longer than an interrupt takes, shorter than any wait for a thread.
 const spinGap = 100 * time.Microsecond
 
+// Where alloc= keeps its last pieces, so the compiler cannot drop them.
+var allocSink atomic.Pointer[[][]byte]
+
 func handle(w http.ResponseWriter, r *http.Request) {
 	c := r.Context().Value(connKey{}).(*conn)
 	var did work
 	did.cpu = spin(param(r, "cpu"))
+	// Allocates KB of short-lived memory in 1 KB pieces: with a small GOGC
+	// the goroutine helps the garbage collector, and waits for a cycle to
+	// end, with no wait of its own. Not logged: what the collector took is
+	// the runtime's, not this server's to know.
+	if kb := param(r, "alloc"); kb > 0 {
+		pieces := make([][]byte, 0, kb)
+		for i := 0; i < kb; i++ {
+			pieces = append(pieces, make([]byte, 1024))
+		}
+		allocSink.Store(&pieces)
+	}
 	if us := param(r, "sleep"); us > 0 {
 		t0 := time.Now()
 		time.Sleep(time.Duration(us) * time.Microsecond)

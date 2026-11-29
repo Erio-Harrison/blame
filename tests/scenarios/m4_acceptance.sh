@@ -1734,6 +1734,23 @@ if [[ -n "$PK_GO" ]]; then
         pk_expect go
     }
     pk_run go-busy "$WORK/go_truth" 2 32 0 "$PK_PATHS" && pk_expect go-busy
+    # Requests that allocate, with the collector run often: they help it and
+    # wait for its cycles to end on the runtime's own semaphores, with the
+    # reason package sync's waits have too. That is the collector's time,
+    # not a sync wait the server never made.
+    SP_ENV="GOGC=5" pk_run go-gc "$WORK/go_truth" 2 16 0 \
+        "/c?size=200&cpu=300&pch=500&alloc=1024,/s?size=200&cpu=300&sleep=500&alloc=1024" && {
+        pk_expect go-gc "channel sleep"
+        gc_us=$(python3 - "$WORK/p_go-gc.log" <<'PY'
+import re, sys
+print(sum(int(m) for line in open(sys.argv[1]) if line.startswith("req ")
+          for m in re.findall(r" parked_gc_ns=(\d+)", line)) // 1000)
+PY
+)
+        (( gc_us > 100000 )) \
+            && ok "go-gc: the collector's waits are the collector's (${gc_us}us)" \
+            || bad "go-gc: parked_gc ${gc_us}us (wanted the collector's waits)"
+    }
     # One scheduler thread and requests that compute 15 ms, past Go's 10 ms
     # time slice: they take turns, and the time off the thread is time
     # waiting to be run again.
