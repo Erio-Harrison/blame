@@ -8,7 +8,7 @@
 #ifndef BLAME_H
 #define BLAME_H
 
-#define EVENT_VERSION 2
+#define EVENT_VERSION 3
 #define COMM_LEN 16
 #define FILENAME_LEN 128
 #define CGROUP_PATH_LEN 512
@@ -349,6 +349,13 @@ struct request_event {
 	 */
 	u64 parked_task_ns;
 	u64 parked_blocking_ns;
+	/*
+	 * Go and tokio, with PROC_F_PARK: of the time the request's own unit was
+	 * on no thread, after what it waited for was there, what the units and
+	 * threads that had to wake it waited to be run or for a CPU (enum park,
+	 * PARK_WAKER): its process was short of CPU, not what it waited for.
+	 */
+	u64 parked_waker_ns;
 };
 
 /* h2_headers_event.bits */
@@ -574,7 +581,7 @@ ASSERT_OFFSET(struct proc_cfg, tokio_task_id, 12);
 ASSERT_OFFSET(struct proc_cfg, grpc_id_off, 18);
 ASSERT_OFFSET(struct proc_cfg, rs_entries_ptr, 20);
 ASSERT_OFFSET(struct proc_cfg, rs_entries_len, 22);
-ASSERT_LAYOUT(struct request_event, 488);
+ASSERT_LAYOUT(struct request_event, 496);
 ASSERT_OFFSET(struct request_event, req_id, 40);
 ASSERT_OFFSET(struct request_event, first_unit, 64);
 ASSERT_OFFSET(struct request_event, cpu_ns, 96);
@@ -592,6 +599,7 @@ ASSERT_OFFSET(struct request_event, blocked_fsvc_lock_ns, 424);
 ASSERT_OFFSET(struct request_event, before_handler_ns, 440);
 ASSERT_OFFSET(struct request_event, trace, 456);
 ASSERT_OFFSET(struct request_event, parked_task_ns, 472);
+ASSERT_OFFSET(struct request_event, parked_waker_ns, 488);
 ASSERT_LAYOUT(struct h2_headers_event, 320);
 ASSERT_OFFSET(struct h2_headers_event, data, 64);
 ASSERT_LAYOUT(struct h2_fields_event, 208);

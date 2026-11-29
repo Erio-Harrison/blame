@@ -74,10 +74,16 @@ enum park {
 	 */
 	PARK_TASK,
 	PARK_BLOCKING,
+	/*
+	 * Of a wait, after what it waited for was there: the units and threads
+	 * that had to wake it waited to be run or for a CPU (request/path.h).
+	 * The rest of the wait stays with its reason.
+	 */
+	PARK_WAKER,
 	PARK_MAX,
 };
 /* The first seven are request_event.parked_ns, the rest come after it. */
-_Static_assert(PARK_MAX == 9, "request_event.parked_ns, parked_task_ns, parked_blocking_ns");
+_Static_assert(PARK_MAX == 10, "request_event.parked_ns, parked_task_ns, parked_blocking_ns, parked_waker_ns");
 
 /* What woke a sleeping thread. */
 enum { WAKE_OTHER = 0, WAKE_CLIENT, WAKE_LISTEN, WAKE_DOWN };
@@ -115,6 +121,8 @@ struct conn {
 	u64 answer_ns;
 	/* The latest bytes of its answer arrived at. */
 	u64 arrived_ns;
+	/* Any socket: the latest bytes arrived at, whatever they were (0: none seen). */
+	u64 rx_ns;
 	/* The request has been charged up to this read; 0 = nothing read yet. */
 	u64 read_ns;
 	/* ... and up to this arrival. */
@@ -299,6 +307,10 @@ struct carrier {
 	/* Its last wait for a CPU: from when it was runnable to when it ran. */
 	u64 rq_from;
 	u64 rq_to;
+	/* The socket of the last call that found nothing to do (would_block). */
+	u64 wb_sk;
+	/* The socket of the unit's last socket call that did something (0: none since it came on). */
+	u64 last_sk;
 	/*
 	 * OpenMP (runtime/omp.h): the thread whose team it was last seen working
 	 * in (0: none), and whether it is inside a piece of that team's work now.
@@ -404,6 +416,38 @@ struct binding {
 	 */
 	u32 on_tid;
 	u32 _pad2;
+};
+
+/*
+ * The path that led to a unit running (request/path.h): when, on the way from
+ * what it waited for to it being run, the units and threads that had to wake
+ * it waited to be run or for a CPU. The latest PATH_IVLS stretches; older
+ * ones are dropped, so what is added up from them can only be short.
+ */
+#define PATH_IVLS 6
+
+struct unit_path {
+	u64 from[PATH_IVLS];
+	u64 to[PATH_IVLS];
+	/* It left its thread to wait since (0: not waiting, or not seen to leave). */
+	u64 park_ns;
+	/* Made runnable since, after that (0: not yet). */
+	u64 woken_ns;
+	/* The socket its last call found nothing on, before it left (0: none). */
+	u64 parked_sk;
+	/*
+	 * What it read last, or was woken for, had all arrived by then: what
+	 * it hands on from before is not a wait for that.
+	 */
+	u64 data_clip;
+	u8 n;
+	/*
+	 * parked_sk is only the socket it used last, not one it found nothing
+	 * on (tokio does not ask a socket again that it saw drained): taken
+	 * only if data arrived on it after the unit began to wait.
+	 */
+	u8 sk_guess;
+	u8 _pad[6];
 };
 
 /* An HTTP/2 stream in flight: which request it is. */
@@ -698,6 +742,14 @@ struct {
 	__type(key, u32);
 	__type(value, u64);
 } GO_PARK_BASE SEC(".maps");
+
+/* Every unit of a runtime whose processes have PROC_F_PARK: its path (request/path.h). */
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, 65536);
+	__type(key, struct unit_key);
+	__type(value, struct unit_path);
+} UNIT_PATH SEC(".maps");
 
 /* Filesystems, by the address of their super_block: FSVC_* once looked at. */
 struct {

@@ -26,6 +26,8 @@ const FN_NEWPROC1: &str = "runtime.newproc1";
 const FN_GOPARK: &str = "runtime.gopark";
 const FN_SEMACQUIRE1: &str = "runtime.semacquire1";
 const FN_SEMACQUIRE: &str = "runtime.semacquire";
+const FN_READY: &str = "runtime.ready";
+const FN_INJECTGLIST: &str = "runtime.injectglist";
 /// Where a goroutine that has returned leaves its thread (see `bpf/runtime/go_park.h`).
 const FN_GOEXIT0: &str = "runtime.goexit0";
 
@@ -572,6 +574,28 @@ fn follow_spawned(elf: &Elf, minor: u32, found: &mut Inspected, plain_cfg: ProcC
     ) {
         (Some(offset), Some(kinds)) => {
             note.push_str("; why goroutines park followed");
+            // What woke each goroutine, and what that waited for a CPU
+            // (request/path.h of the kernel side): attached before the park
+            // probe, so that no park is seen whose wake would not be.
+            let [ready, inject] = go_functions(elf, [FN_READY, FN_INJECTGLIST]);
+            match (
+                ready.and_then(|a| go_probe_offset(elf, a)),
+                inject.and_then(|a| go_probe_offset(elf, a)),
+            ) {
+                (Some(ready), Some(inject)) => {
+                    found.probes.push(Probe {
+                        at: ProbeAt::GoReady,
+                        offset: ready,
+                    });
+                    found.probes.push(Probe {
+                        at: ProbeAt::GoInject,
+                        offset: inject,
+                    });
+                }
+                _ => note.push_str(
+                    " (what woke them not: runtime.ready or runtime.injectglist not found)",
+                ),
+            }
             found.probes.push(Probe {
                 at: ProbeAt::GoPark,
                 offset,

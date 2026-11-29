@@ -62,7 +62,7 @@ static __always_inline int tokio_poll_enter(u64 header, bool blocking)
 {
 	struct carrier *cr = carrier_of_current(true);
 	struct unit_key unit;
-	u64 id;
+	u64 id, now, woken;
 
 	if (!cr)
 		return 0;
@@ -75,7 +75,11 @@ static __always_inline int tokio_poll_enter(u64 header, bool blocking)
 	if (!blocking && (cr->rt.flags & PROC_F_TOKIO_BLOCKING) &&
 	    bpf_map_lookup_elem(&TOKIO_BLOCKING, &unit))
 		cr->in_blocking = 1;
-	unit_set(cr, &unit, bpf_ktime_get_boot_ns());
+	now = bpf_ktime_get_boot_ns();
+	/* Its wait to be run since it was woken is on its path (request/path.h). */
+	if (cr->rt.flags & PROC_F_PARK)
+		path_run(&unit, now, &woken);
+	unit_set(cr, &unit, now);
 	return 0;
 }
 
@@ -83,12 +87,17 @@ static __always_inline int tokio_poll_leave(void)
 {
 	struct carrier *cr = carrier_of_current(false);
 	struct unit_key unit;
+	u64 now;
 
 	if (!cr)
 		return 0;
 	cr->in_blocking = 0;
+	now = bpf_ktime_get_boot_ns();
+	/* Done with this poll: it waits for whatever wakes it (request/path.h). */
+	if ((cr->rt.flags & PROC_F_PARK) && cr->unit.kind == UNIT_TOKIO_TASK && cr->unit.id)
+		path_park(&cr->unit, now, cr->would_block ? cr->wb_sk : cr->last_sk, !cr->would_block);
 	unit = tokio_task(cr->unit.tgid, 0);
-	unit_set(cr, &unit, bpf_ktime_get_boot_ns());
+	unit_set(cr, &unit, now);
 	return 0;
 }
 
@@ -293,6 +302,7 @@ SEC("uprobe")
 int up_tokio_wake(struct pt_regs *ctx)
 {
 	struct carrier *cr = carrier_of_current(false);
+	struct unit_path *p;
 	struct req_state *req;
 	struct binding *b;
 	struct unit_key unit;
@@ -304,6 +314,20 @@ int up_tokio_wake(struct pt_regs *ctx)
 	if (!id)
 		return 0;
 	unit = tokio_task(tgid, id);
+	now = bpf_ktime_get_boot_ns();
+	/*
+	 * Every task's path (request/path.h): woken by the task this thread
+	 * polls, or by the I/O driver this thread runs for a socket.
+	 */
+	p = NULL;
+	if (cr && (cr->rt.flags & PROC_F_PARK)) {
+		if (cr->drv == DRV_IO)
+			p = path_wake(&unit, NULL, cr, now);
+		else if (!cr->drv && cr->unit.kind == UNIT_TOKIO_TASK && cr->unit.id)
+			p = path_wake(&unit, &cr->unit, NULL, now);
+		else
+			p = path_wake(&unit, NULL, NULL, now);
+	}
 	b = bpf_map_lookup_elem(&UNIT_BINDING, &unit);
 	/* Only a request's own task, while it is off every thread. */
 	if (!b || b->source == SRC_SPAWN || !b->off_ns || b->woke)
@@ -318,10 +342,11 @@ int up_tokio_wake(struct pt_regs *ctx)
 		why = cr->in_blocking ? PARK_BLOCKING : PARK_TASK;
 	else
 		why = PARK_OTHER;
-	now = bpf_ktime_get_boot_ns();
 	req = bpf_map_lookup_elem(&REQ_TABLE, &b->req_id);
+	/* Of the wait, what its waker's path waited for a CPU is not `why`'s. */
 	if (req && now > b->off_ns)
-		__sync_fetch_and_add(&req->park[why], now - b->off_ns);
+		__sync_fetch_and_add(&req->park[why], now - b->off_ns -
+						  (p && p->woken_ns == now ? path_waker(req, p, b->off_ns, now) : 0));
 	b->off_ns = now;
 	b->off_why = PARK_QUEUE;
 	b->woke = 1;

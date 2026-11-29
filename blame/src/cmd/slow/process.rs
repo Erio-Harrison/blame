@@ -91,6 +91,8 @@ fn attach_probes(skel: &Skel, pid: u32, probes: &[Probe]) -> Result<Vec<Link>> {
             ProbeAt::TokioSpawn => at(&progs.up_tokio_spawn, false)?,
             ProbeAt::TokioSpawnBlocking => at(&progs.up_tokio_spawn_blocking, false)?,
             ProbeAt::GoPark => at(&progs.up_go_park, false)?,
+            ProbeAt::GoReady => at(&progs.up_go_ready, false)?,
+            ProbeAt::GoInject => at(&progs.up_go_inject, false)?,
             ProbeAt::GoExit => at(&progs.up_go_exit, false)?,
             ProbeAt::GoSpawn => {
                 at(&progs.up_go_newproc, false)?;

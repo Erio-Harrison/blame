@@ -210,12 +210,39 @@ static __always_inline void go_request_fields(struct pt_regs *ctx, const struct 
 	bump(EVENTS_PRODUCED);
 }
 
+/*
+ * A goroutine is put on this thread at `now` (request/path.h). One that parked
+ * and was made runnable by no probe was the first netpoll found ready, run
+ * by the thread that ran netpoll right away: it was woken by this thread. If
+ * it is a request's, what its waker's path waited for a CPU before the wake
+ * is taken out of its reason's part (unit_on counts the rest, its wait to
+ * be run once woken included, as the reason's). Not for the garbage
+ * collector: its workers short of a CPU are the collector's time.
+ */
+static __always_inline void go_run_path(struct carrier *cr, const struct unit_key *unit, u64 now)
+{
+	struct unit_path *p = path_of(unit, false);
+	struct binding *b;
+	u64 woken;
+
+	if (p && p->park_ns && !p->woken_ns)
+		path_wake(unit, NULL, cr, now);
+	p = path_run(unit, now, &woken);
+	if (!p || !woken)
+		return;
+	b = bpf_map_lookup_elem(&UNIT_BINDING, unit);
+	if (!b || b->source == SRC_SPAWN || !b->off_ns || woken <= b->off_ns ||
+	    b->off_why == PARK_QUEUE || b->off_why == PARK_GC)
+		return;
+	b->off_ns += path_waker(bpf_map_lookup_elem(&REQ_TABLE, &b->req_id), p, b->off_ns, woken);
+}
+
 SEC("uprobe")
 int up_go_execute(struct pt_regs *ctx)
 {
 	struct carrier *cr = carrier_of_current(true);
 	struct unit_key unit;
-	u64 gp, goid;
+	u64 gp, goid, now;
 
 	if (!cr)
 		return 0;
@@ -227,7 +254,10 @@ int up_go_execute(struct pt_regs *ctx)
 	if (!goid)
 		return 0;
 	unit = goroutine(cr->unit.tgid, goid);
-	unit_set(cr, &unit, bpf_ktime_get_boot_ns());
+	now = bpf_ktime_get_boot_ns();
+	if (cr->rt.flags & PROC_F_PARK)
+		go_run_path(cr, &unit, now);
+	unit_set(cr, &unit, now);
 	/* Its memory names the goroutine a few instructions from here (units.h). */
 	cr->go_execute_pc = go_probe_pc(ctx);
 	return 0;

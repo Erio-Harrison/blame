@@ -128,9 +128,32 @@ static __always_inline void call_would_block(struct carrier *cr)
 	if (!unit_moves(&cr->unit))
 		return;
 	cr->would_block = 1;
+	cr->wb_sk = (u64)fd_to_sk((int)cr->sc_fd);
 	b = cr->req_id ? bpf_map_lookup_elem(&UNIT_BINDING, &cr->unit) : NULL;
 	if (b)
 		b->io_parked = 1;
+}
+
+/*
+ * A unit read data from `sk` (request/path.h): what it wakes from here on
+ * was not delayed before that data had all arrived (its latest arrival; now,
+ * if that is not known).
+ */
+static __always_inline void path_read(const struct carrier *cr, u64 sk)
+{
+	struct unit_path *p;
+	u64 arrived;
+
+	if (!(cr->rt.flags & PROC_F_PARK) || !unit_moves(&cr->unit))
+		return;
+	p = path_of(&cr->unit, false);
+	if (!p)
+		return;
+	arrived = sk_arrived(sk);
+	if (!arrived)
+		arrived = bpf_ktime_get_boot_ns();
+	if (arrived > p->data_clip)
+		p->data_clip = arrived;
 }
 
 /*
@@ -260,6 +283,7 @@ static __always_inline int call_exit(struct trace_event_raw_sys_exit *ctx, u8 nr
 	sk = fd_to_sk((int)cr->sc_fd);
 	if (!sk)
 		return 0;
+	cr->last_sk = (u64)sk;
 	/* Inside a TLS library's call: the socket its session is on (tls/tls.h). */
 	if (cr->tls_fn)
 		cr->tls_sk = (u64)sk;
@@ -268,6 +292,7 @@ static __always_inline int call_exit(struct trace_event_raw_sys_exit *ctx, u8 nr
 	if (nr <= NR_RECVMSG) {
 		cr->rs_rd_sk = (u64)sk;
 		cr->rs_rd_unit = cr->unit;
+		path_read(cr, (u64)sk);
 	}
 	/* rustls: the plaintext it was handed goes out in this write, or is not seen. */
 	if (cr->rs_tx && rs_tx_take(cr, nr_is_write(nr) ? (u64)sk : 0, &d))
