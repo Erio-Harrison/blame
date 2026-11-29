@@ -1,5 +1,7 @@
 //! `blame top`: run-queue latency per service.
 
+mod runq;
+
 use std::{
     cell::RefCell,
     collections::HashMap,
@@ -14,11 +16,12 @@ use blame_common::{
 use clap::Args;
 use tokio::signal::unix::{SignalKind, signal};
 
+use runq::{kernel_line, print_bpf_cost, read_hist};
+
 use crate::{
     bpf::{self, Events, Skel},
     hist::{self, Hist, delta, fmt_opt, fmt_us, summary},
     identity::{Resolver, UNATTRIBUTED},
-    runq::{self, kernel_line, print_bpf_cost, read_hist},
     stats::{Counters, UsageTracker, human_bytes},
 };
 

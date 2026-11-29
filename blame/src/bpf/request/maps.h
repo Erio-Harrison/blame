@@ -561,7 +561,7 @@ struct proc_cpu {
 };
 
 /*
- * Sized by user space for the machine's CPUs (slow/attach.rs), which also
+ * Sized by user space for the machine's CPUs (cmd/slow/attach.rs), which also
  * removes the entries of processes that are gone once it has read them.
  */
 struct {

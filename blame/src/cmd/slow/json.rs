@@ -497,7 +497,7 @@ pub fn fields() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::slow::methods::Methods;
+    use crate::cmd::slow::methods::Methods;
     use blame_common::REQ_F_TRACE;
 
     fn event(flags: u8) -> RequestEvent {
@@ -661,7 +661,7 @@ mod tests {
         );
         let mut methods = Methods::default();
         methods.add(&e, None);
-        let rows = crate::slow::methods::rows(methods.total(), |_| "s".to_string());
+        let rows = crate::cmd::slow::methods::rows(methods.total(), |_| "s".to_string());
         keys(&method(None, Some("s"), &rows[0]), &mut written);
         let counters = Counters::zero();
         keys(&health(None, &counters, 1, 2, Some((1.0, 2))), &mut written);
