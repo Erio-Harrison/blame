@@ -20,6 +20,11 @@ step "cargo clippy"
 cargo clippy --workspace --all-targets -- -D warnings
 
 step "cargo test"
+# The tests run under `sudo -E` (.cargo/config.toml), whose PATH has no go:
+# the ones that read the go command find it by GOROOT.
+if [[ -z "${GOROOT:-}" ]] && command -v go >/dev/null; then
+    export GOROOT="$(go env GOROOT)"
+fi
 cargo test --workspace
 
 if [[ "${1:-}" == "--full" ]]; then
