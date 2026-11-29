@@ -88,8 +88,9 @@ pub struct Inspected {
     /// What to fall back to, and what to tell the user then.
     pub fallback: Option<(ProcCfg, String)>,
     /// Go, following spawned goroutines: link-time addresses. The first is
-    /// `runtime.newproc1`'s, from which the kernel side works out where the
-    /// binary is loaded; the others are functions of the runtime itself that
+    /// where `runtime.newproc1`'s probe is (past its stack check, not its
+    /// entry), from which the kernel side works out where the binary is
+    /// loaded; the others are functions of the runtime itself that
     /// a goroutine can start at (the garbage collector's workers, the
     /// finalizer and cleanup goroutines, ...). A request that happens to
     /// start one of those does not get it as a helper. Empty: none.
