@@ -25,6 +25,7 @@ const FN_NEWPROC1: &str = "runtime.newproc1";
 /// Where a goroutine parks, and why (see `bpf/runtime/go_park.h`).
 const FN_GOPARK: &str = "runtime.gopark";
 const FN_SEMACQUIRE1: &str = "runtime.semacquire1";
+const FN_SEMACQUIRE: &str = "runtime.semacquire";
 /// Where a goroutine that has returned leaves its thread (see `bpf/runtime/go_park.h`).
 const FN_GOEXIT0: &str = "runtime.goexit0";
 
@@ -259,14 +260,19 @@ fn past_stack_check(elf: &Elf, addr: u64) -> u64 {
 /// function table is not understood or semacquire1 is not found.
 ///
 /// Found by the calls in the code: `bl` on arm64, `call rel32` on x86-64,
-/// whose target is semacquire1. A run of bytes that only looks like one
-/// lists an address that nothing returns to, which is harmless.
+/// whose target is semacquire1, or its wrapper `runtime.semacquire` where
+/// that was not inlined (built with -gcflags=-l): the kernel side looks a
+/// few frames up for the first of them. The wrapper's own call of
+/// semacquire1 is left out, so that the frame above it is the one that
+/// tells. A run of bytes that only looks like a call lists an address that
+/// nothing returns to, which is harmless.
 fn runtime_sema_callers(elf: &Elf) -> Vec<(u64, u8)> {
     const PARK_GC: u8 = 5;
     const PARK_OTHER: u8 = 6;
-    let [Some(sema)] = go_functions(elf, [FN_SEMACQUIRE1]) else {
+    let [Some(sema1), wrapper] = go_functions(elf, [FN_SEMACQUIRE1, FN_SEMACQUIRE]) else {
         return Vec::new();
     };
+    let is_target = |addr: u64| addr == sema1 || Some(addr) == wrapper;
     let mut all = Vec::new();
     if walk_functions(elf, |name, addr| all.push((addr, name.to_vec()))).is_none() {
         return Vec::new();
@@ -279,6 +285,9 @@ fn runtime_sema_callers(elf: &Elf) -> Vec<(u64, u8)> {
         let Some(fname) = name.strip_prefix(b"runtime.") else {
             continue;
         };
+        if fname == b"semacquire" {
+            continue;
+        }
         let Some(code) = usize::try_from(end - start)
             .ok()
             .and_then(|n| elf.bytes_at(*start, n))
@@ -298,7 +307,7 @@ fn runtime_sema_callers(elf: &Elf) -> Vec<(u64, u8)> {
                 }
                 let pc = start + 4 * i as u64;
                 let delta = (((w & 0x03ff_ffff) << 6) as i32 >> 6) as i64 * 4;
-                if pc.wrapping_add_signed(delta) == sema {
+                if is_target(pc.wrapping_add_signed(delta)) {
                     found.push((pc + 4, kind));
                 }
             }
@@ -309,7 +318,7 @@ fn runtime_sema_callers(elf: &Elf) -> Vec<(u64, u8)> {
                 }
                 let rel = i32::from_le_bytes([code[i + 1], code[i + 2], code[i + 3], code[i + 4]]);
                 let pc = start + i as u64;
-                if (pc + 5).wrapping_add_signed(rel as i64) == sema {
+                if is_target((pc + 5).wrapping_add_signed(rel as i64)) {
                     found.push((pc + 5, kind));
                 }
             }
