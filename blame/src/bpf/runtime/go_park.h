@@ -22,24 +22,41 @@
 #define BLAME_RUNTIME_GO_PARK_H
 
 /*
- * A park for `semacquire`: runtime.semacquire1 calls gopark itself, so the
- * frame pointer at the probe is semacquire1's, and the word above it where
- * semacquire1 returns to, in its caller. The runtime's own callers are in
- * GO_SEMA_CALLER (at link-time addresses: shifted by where the probe is
- * against where it was linked); any other is a sync primitive's.
+ * Frames looked at above gopark for a `semacquire` park: semacquire1 calls
+ * gopark itself and is called by the runtime's code with its wrapper
+ * semacquire inlined, so the first is the one; built without inlining
+ * (-gcflags=-l, as debuggers want), goparkunlock and semacquire are frames
+ * of their own, and the third.
+ */
+#define GO_SEMA_FRAMES 3
+
+/*
+ * A park for `semacquire`: what it waits for is told by where the call that
+ * led to it was made. Up the frame pointers (Go keeps them; at the probe the
+ * frame pointer is the caller's, and each frame's return address the word
+ * above it), the first return address that is one of the runtime's own calls
+ * of semacquire1 or semacquire (GO_SEMA_CALLER, at link-time addresses:
+ * shifted by where the probe is against where it was linked) says what;
+ * none in those frames is a sync primitive's.
  */
 static __always_inline u8 go_sema_kind(struct pt_regs *ctx, u32 tgid)
 {
 	struct go_sema_key key = { .tgid = tgid };
 	u64 *base = bpf_map_lookup_elem(&GO_PARK_BASE, &tgid);
-	u64 ret = go_caller_return(ctx);
+	u64 fp = go_frame_pointer(ctx), shift;
 	u8 *kind;
 
-	if (!base || !ret)
+	if (!base || !fp)
 		return PARK_SYNC;
-	key.ret = ret - (go_probe_pc(ctx) - *base);
-	kind = bpf_map_lookup_elem(&GO_SEMA_CALLER, &key);
-	return kind ? *kind : PARK_SYNC;
+	shift = go_probe_pc(ctx) - *base;
+	for (int i = 0; i < GO_SEMA_FRAMES && fp; i++) {
+		key.ret = user_u64(fp + 8) - shift;
+		kind = bpf_map_lookup_elem(&GO_SEMA_CALLER, &key);
+		if (kind)
+			return *kind;
+		fp = user_u64(fp);
+	}
+	return PARK_SYNC;
 }
 
 SEC("uprobe")
