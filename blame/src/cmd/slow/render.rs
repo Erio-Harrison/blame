@@ -389,7 +389,7 @@ pub(super) fn render_raw(event: &RequestEvent, what: Option<&Meta>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::slow::test_event::event;
+    use crate::cmd::slow::test_event::event;
     use blame_common::REQ_F_TRACE;
 
     #[test]

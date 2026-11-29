@@ -175,7 +175,7 @@ static __always_inline int fsvc_leave(void)
 /*
  * Programs named req_fsvc_<function> (entry) and req_fsvcx_<function>
  * (return). Those in modules (sunrpc, nfs, fuse, cifs, 9p, ceph) are loaded
- * only when the module is (user space, slow/attach.rs).
+ * only when the module is (user space, cmd/slow/attach.rs).
  */
 #define FSVC_HOOK(fn, how)                                                     \
 	SEC("fentry/" #fn)                                                     \

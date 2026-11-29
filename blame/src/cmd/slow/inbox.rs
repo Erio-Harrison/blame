@@ -182,7 +182,7 @@ pub(super) fn place_stream_ids(inbox: &mut Inbox, skel: &Skel, json: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::slow::test_event::event;
+    use crate::cmd::slow::test_event::event;
 
     #[test]
     fn records_of_other_versions_or_kinds_are_rejected() {
