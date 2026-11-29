@@ -122,15 +122,10 @@ mod tests {
     /// fetches modules over HTTPS, so its crypto/tls is found, with returns.
     #[test]
     fn a_go_binary_has_its_crypto_tls_found() {
-        let Ok(go) = std::process::Command::new("go")
-            .args(["env", "GOROOT"])
-            .output()
-        else {
+        let Some(go) = crate::runtime::go::tests::go_command() else {
             return;
         };
-        let root = String::from_utf8_lossy(&go.stdout).trim().to_owned();
-        let bin = std::path::Path::new(&root).join("bin/go");
-        let image = std::fs::read(bin).expect("read");
+        let image = std::fs::read(go).expect("read");
         let elf = Elf::parse(&image).expect("ELF");
         if elf.machine != EM_AARCH64 {
             assert!(find(&elf).is_err());
