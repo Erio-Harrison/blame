@@ -477,7 +477,10 @@ fn follow_spawned(elf: &Elf, minor: u32, found: &mut Inspected, plain_cfg: ProcC
         offset,
     });
     found.cfg.flags |= PROC_F_SPAWN;
-    found.spawn_skip = newproc.into_iter().chain(runtime_starts).collect();
+    // The kernel side takes the probe's address, not newproc1's, from where
+    // it fires to find where the binary is loaded.
+    let probed = newproc.map(|addr| addr + past_stack_check(elf, addr));
+    found.spawn_skip = probed.into_iter().chain(runtime_starts).collect();
     // Why goroutines park: the reasons of this version must be known.
     let [gopark] = go_functions(elf, [FN_GOPARK]);
     match (
@@ -638,7 +641,7 @@ pub(super) fn inspect(elf: &Elf, spawned: bool) -> Option<Inspected> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn buildinfo(flags: u8, version: &str) -> Vec<u8> {
@@ -736,19 +739,39 @@ mod tests {
         assert_eq!(go_offsets(28), None);
     }
 
+    /// The go command of this machine's toolchain: under `$GOROOT`, which
+    /// tests/check.sh sets (the tests run under `sudo -E`, whose PATH has
+    /// no go), else the one on PATH. None, said on stderr, if there is none:
+    /// the test that needs it is then skipped, not passed in silence.
+    pub(crate) fn go_command() -> Option<std::path::PathBuf> {
+        let root = std::env::var("GOROOT")
+            .ok()
+            .filter(|r| !r.is_empty())
+            .or_else(|| {
+                let out = std::process::Command::new("go")
+                    .args(["env", "GOROOT"])
+                    .output()
+                    .ok()?;
+                Some(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+            });
+        let go = root
+            .map(|r| std::path::Path::new(&r).join("bin/go"))
+            .filter(|p| p.exists());
+        if go.is_none() {
+            eprintln!("skipped: no Go toolchain (set GOROOT)");
+        }
+        go
+    }
+
     /// The go command of this machine's toolchain, if there is one: the
     /// runtime functions probed are probed at their stack check's b.ls, and
     /// a function without the check (assembly, no frame) at its entry.
     #[test]
     fn go_entries_are_probed_past_the_stack_check() {
-        let Ok(go) = std::process::Command::new("go")
-            .args(["env", "GOROOT"])
-            .output()
-        else {
+        let Some(go) = go_command() else {
             return;
         };
-        let root = String::from_utf8_lossy(&go.stdout).trim().to_owned();
-        let image = std::fs::read(std::path::Path::new(&root).join("bin/go")).expect("read");
+        let image = std::fs::read(go).expect("read");
         let elf = Elf::parse(&image).expect("ELF");
         let found = go_functions(
             &elf,
@@ -757,7 +780,7 @@ mod tests {
                 FN_NEWPROC1,
                 FN_GOPARK,
                 FN_GOEXIT0,
-                "runtime.gogo.abi0",
+                "runtime.gogo",
             ],
         );
         let word = |addr: u64| {
@@ -779,5 +802,17 @@ mod tests {
         let gogo = found[4].expect("runtime.gogo");
         assert_ne!(word(gogo), 0xf940_0b90);
         assert_eq!(go_probe_offset(&elf, gogo), elf.file_offset(gogo));
+        // Where the binary is loaded is worked out from where the newproc1
+        // probe fires: the address handed over must be the probe's. Off by
+        // the stack check, none of the runtime's own goroutines was told
+        // apart, and the first GC's workers became a request's helpers.
+        let mut spawned = Inspected::threads(None);
+        follow_spawned(&elf, 27, &mut spawned, ProcCfg::threads(), "");
+        let probe = spawned
+            .probes
+            .iter()
+            .find(|p| p.at == ProbeAt::GoSpawn)
+            .expect("probe");
+        assert_eq!(elf.file_offset(spawned.spawn_skip[0]), Some(probe.offset));
     }
 }
