@@ -86,12 +86,18 @@ are within PAIR_TOL of the server's. Prints one `check key=value ...` line:
                       records) and task, blocking, sleep and network (tokio,
                       type 5): pairs where the server's goroutine or task
                       waited on that, and how the agent's parked_<kind>_ns
-                      compares (as for CPU); for tokio, with
-                      parked_runnable_ns added, on pairs that waited on one
-                      kind only (its kinds end at the wake)
+                      compares (as for CPU), with parked_waker_cpu_ns added
+                      on pairs that waited on one kind only; for tokio,
+                      parked_runnable_ns too (its kinds end at the wake)
   why_wrong_us        what the agent put under one of those kinds where the
                       server waited on no such thing (only pairs with a park
                       or wait record)
+  chain_n, chain_net_us, chain_truth_us, chain_waker_us, chain_over
+                      with NET_FLOOR_US (a backend that takes that long
+                      itself): pairs whose only wait was the call; the
+                      agent's mean parked_network_ns, the server's wait, the
+                      agent's parked_waker_cpu_ns; pairs where that is more
+                      than the wait less the floor (+50 us); Go and tokio
   spawn_plain_n, spawn_plain_exact_pct
                       those pairs, and the share where the agent counted just
                       the framework's own
@@ -102,6 +108,7 @@ by itself, which the server cannot log.
 --after-ns drops requests that started before that boot-clock time, on both
 sides (used when the agent attaches to a server that is already busy).
 """
+import os
 import struct
 import sys
 
@@ -232,17 +239,34 @@ def main():
     pool_wait = []
     why = {name: [] for name in list(WHY) + [n for n in WHY_TOKIO if n not in WHY]}
     why_wrong = 0
+    net_floor = int(os.environ.get("NET_FLOOR_US", "0")) * 1000
+    chain_n = chain_net = chain_truth = chain_waker = chain_over = 0
     for t, k in pairs:
         key = (t["port"], t["seq"])
         w = waited.get(key)
         if w:
+            # The agent takes out of a wait what the units and threads that
+            # woke it waited for a CPU (waker_cpu). The server times the
+            # whole wait: with one kind waited on, the two are added.
+            # (Waits of a few us, as for an uncontended lock, are not kinds.)
+            kinds = [name for name, field in WHY.items() if w[field] > 20_000]
+            after = k.get("parked_waker_cpu_ns", 0)
             for name, field in WHY.items():
                 truth_ns = w[field]
                 kernel_ns = k.get(f"parked_{name}_ns", 0)
                 if truth_ns:
-                    why[name].append((kernel_ns, truth_ns))
+                    why[name].append((kernel_ns + (after if len(kinds) == 1 else 0), truth_ns))
                 else:
                     why_wrong += kernel_ns
+            # A call to a backend that takes NET_FLOOR_US itself: the reason's
+            # part should be that, what the process's lack of CPU added
+            # after the answer was there goes to waker_cpu and no more.
+            if net_floor and w["tdown"] and len(kinds) == 1:
+                chain_n += 1
+                chain_net += k.get("parked_network_ns", 0)
+                chain_truth += w["tdown"]
+                chain_waker += k.get("parked_waker_cpu_ns", 0)
+                chain_over += k.get("parked_waker_cpu_ns", 0) > w["tdown"] - net_floor + 50_000
         w = waited_tokio.get(key)
         if w:
             # tokio's kinds end at the wake; the server's await, at its next
@@ -252,9 +276,15 @@ def main():
                 truth_ns = w[field]
                 kernel_ns = k.get(f"parked_{name}_ns", 0)
                 if truth_ns and len(kinds) == 1:
-                    why[name].append((kernel_ns + k.get("parked_runnable_ns", 0), truth_ns))
+                    why[name].append((kernel_ns + k.get("parked_runnable_ns", 0) + k.get("parked_waker_cpu_ns", 0), truth_ns))
                 elif not truth_ns:
                     why_wrong += kernel_ns
+            if net_floor and w["tdown"] and len(kinds) == 1:
+                chain_n += 1
+                chain_net += k.get("parked_network_ns", 0)
+                chain_truth += w["tdown"]
+                chain_waker += k.get("parked_waker_cpu_ns", 0)
+                chain_over += k.get("parked_waker_cpu_ns", 0) > w["tdown"] - net_floor + 50_000
         h = helped.get(key)
         if h:
             spawn.append((k.get("helpers", 0), h["tdeq"] + framework_spawns, k.get("helper_cpu_ns", 0), h["cpu"],
@@ -344,6 +374,9 @@ def main():
         + spawn_summary(spawn, spawn_extra, client_ok, ok_pct, err_pct)
         + "".join(f" why_{name}_n={len(v)} why_{name}_ok_pct={ok_pct(v):.2f} why_{name}_err_pct={err_pct(v):.2f}" for name, v in why.items())
         + f" why_wrong_us={why_wrong // 1000}"
+        + f" chain_n={chain_n} chain_net_us={chain_net // max(chain_n, 1) // 1000}"
+        + f" chain_truth_us={chain_truth // max(chain_n, 1) // 1000} chain_waker_us={chain_waker // max(chain_n, 1) // 1000}"
+        + f" chain_over={chain_over}"
         + f" spawn_plain_n={len(spawn_plain)} spawn_plain_exact_pct={pct(sum(d == 0 for d in spawn_plain), len(spawn_plain)):.2f}"
         + f" pool_wait_n={len(pool_wait)}"
         + f" pool_wait_bounded_pct={pct(sum(pool_wait_bounded(*w) for w in pool_wait), len(pool_wait)):.2f}"
