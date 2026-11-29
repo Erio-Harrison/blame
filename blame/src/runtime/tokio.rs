@@ -477,6 +477,8 @@ pub(super) fn inspect(elf: &Elf, spawned: bool) -> Option<Inspected> {
                     fallback: None,
                     spawn_skip: Vec::new(),
                     go_wait_kinds: Vec::new(),
+                    go_park_base: 0,
+                    go_sema_callers: Vec::new(),
                     http2_handlers: false,
                     unsupported,
                 }
@@ -566,6 +568,8 @@ pub(super) fn inspect(elf: &Elf, spawned: bool) -> Option<Inspected> {
                     )),
                     spawn_skip: Vec::new(),
                     go_wait_kinds: Vec::new(),
+                    go_park_base: 0,
+                    go_sema_callers: Vec::new(),
                     http2_handlers: h2,
                     unsupported,
                 }

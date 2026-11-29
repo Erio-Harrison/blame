@@ -227,6 +227,7 @@ struct pt_regs {
 /* ... x86_64 by name. */
 struct pt_regs___x86 {
 	unsigned long r14;
+	unsigned long bp;
 	unsigned long sp;
 	unsigned long ax;
 	unsigned long bx;

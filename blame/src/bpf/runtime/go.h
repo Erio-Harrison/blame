@@ -35,6 +35,23 @@ static __always_inline u64 go_probe_pc(struct pt_regs *ctx)
 	return BPF_CORE_READ((struct pt_regs___x86 *)ctx, ip);
 }
 
+/*
+ * Where the function that called the probed one returns to: Go keeps frame
+ * pointers, and at a probe on an entry (or, arm64, on the branch of the
+ * stack check, before the frame is made) the frame pointer is the caller's,
+ * whose return address is the word above it (arm64 R29, x86-64 BP).
+ */
+static __always_inline u64 go_caller_return(struct pt_regs *ctx)
+{
+	u64 fp;
+
+	if (bpf_core_field_exists(ctx->regs))
+		fp = BPF_CORE_READ(ctx, regs[29]);
+	else
+		fp = BPF_CORE_READ((struct pt_regs___x86 *)ctx, bp);
+	return fp ? user_u64(fp + 8) : 0;
+}
+
 /* The same for a thread caught anywhere; `task` must be current. */
 static __always_inline u64 go_user_pc(struct task_struct *task)
 {

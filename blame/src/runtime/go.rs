@@ -24,6 +24,7 @@ const FN_EXECUTE: &str = "runtime.execute";
 const FN_NEWPROC1: &str = "runtime.newproc1";
 /// Where a goroutine parks, and why (see `bpf/runtime/go_park.h`).
 const FN_GOPARK: &str = "runtime.gopark";
+const FN_SEMACQUIRE1: &str = "runtime.semacquire1";
 /// Where a goroutine that has returned leaves its thread (see `bpf/runtime/go_park.h`).
 const FN_GOEXIT0: &str = "runtime.goexit0";
 
@@ -35,7 +36,9 @@ const GRPC_MINORS: std::ops::RangeInclusive<u32> = 40..=85;
 
 /// What each `waitReason` of a Go minor version is, one letter per value
 /// from 0: c a channel, s a sync primitive (Mutex, RWMutex, Cond,
-/// WaitGroup, semacquire), z asleep, n the network poller, g the garbage
+/// WaitGroup), S `semacquire`, which the runtime's own semaphores share
+/// with some sync primitives and is told apart by its caller
+/// ([`runtime_sema_callers`]), z asleep, n the network poller, g the garbage
 /// collector or a stop of the world, o anything else. Read from the
 /// `waitReason` constants and their strings in `runtime/runtime2.go` of the
 /// latest patch release of each (the values move: `chan receive` is 14 up to
@@ -43,13 +46,13 @@ const GRPC_MINORS: std::ops::RangeInclusive<u32> = 40..=85;
 /// a WaitGroup does up to 1.23).
 fn go_wait_reasons(minor: u32) -> Option<&'static str> {
     Some(match minor {
-        18..=19 => "ognoogggocogggccogszsoogggo",
-        20..=21 => "ognoogggocogggccogszssssoggggogg",
-        22 => "ognoogggocogggccogszssssoggggogggoooo",
-        23 => "ognoogggocogggccogszssssoggggogggoooog",
-        24 => "ognoogggocogggccogszsssssoggggogggoooogooccc",
-        25 => "ognoogggocogggccogoszsssssoggggogggoooogoocccso",
-        26..=27 => "ogngggogggogoszooocccsssssoggggogggoooogoocccso",
+        18..=19 => "ognoogggocogggccogSzsoogggo",
+        20..=21 => "ognoogggocogggccogSzssssoggggogg",
+        22 => "ognoogggocogggccogSzssssoggggogggoooo",
+        23 => "ognoogggocogggccogSzssssoggggogggoooog",
+        24 => "ognoogggocogggccogSzsssssoggggogggoooogooccc",
+        25 => "ognoogggocogggccogoSzsssssoggggogggoooogoocccso",
+        26..=27 => "ogngggogggogoSzooocccsssssoggggogggoooogoocccso",
         _ => return None,
     })
 }
@@ -66,6 +69,8 @@ fn go_wait_kinds(minor: u32) -> Option<Vec<u8>> {
                 b'z' => 3,
                 b'n' => 4,
                 b'g' => 5,
+                // GO_WAIT_SEMACQUIRE of the kernel side.
+                b'S' => 0xff,
                 _ => 6,
             })
             .collect(),
@@ -242,6 +247,75 @@ fn past_stack_check(elf: &Elf, addr: u64) -> u64 {
         return 12;
     }
     0
+}
+
+/// The calls of `runtime.semacquire1` from the runtime itself, by the
+/// link-time address each returns to, with what such a wait is: the kernel
+/// side's PARK_GC for the garbage collector's and stopping the world's
+/// (`runtime.gc*`, `runtime.stopTheWorld*`), PARK_OTHER for the rest
+/// (tracing, profiles, metrics). They park for the reason `semacquire`, as
+/// a few sync primitives' do (`sync.runtime_Semacquire`, internal/poll's),
+/// which are left out: a call not listed is a sync wait. Empty if the
+/// function table is not understood or semacquire1 is not found.
+///
+/// Found by the calls in the code: `bl` on arm64, `call rel32` on x86-64,
+/// whose target is semacquire1. A run of bytes that only looks like one
+/// lists an address that nothing returns to, which is harmless.
+fn runtime_sema_callers(elf: &Elf) -> Vec<(u64, u8)> {
+    const PARK_GC: u8 = 5;
+    const PARK_OTHER: u8 = 6;
+    let [Some(sema)] = go_functions(elf, [FN_SEMACQUIRE1]) else {
+        return Vec::new();
+    };
+    let mut all = Vec::new();
+    if walk_functions(elf, |name, addr| all.push((addr, name.to_vec()))).is_none() {
+        return Vec::new();
+    }
+    all.sort_unstable();
+    let arm64 = elf.machine == EM_AARCH64;
+    let mut found = Vec::new();
+    for pair in all.windows(2) {
+        let ((start, name), (end, _)) = (&pair[0], &pair[1]);
+        let Some(fname) = name.strip_prefix(b"runtime.") else {
+            continue;
+        };
+        let Some(code) = usize::try_from(end - start)
+            .ok()
+            .and_then(|n| elf.bytes_at(*start, n))
+        else {
+            continue;
+        };
+        let kind = if fname.starts_with(b"gc") || fname.starts_with(b"stopTheWorld") {
+            PARK_GC
+        } else {
+            PARK_OTHER
+        };
+        if arm64 {
+            for (i, w) in code.chunks_exact(4).enumerate() {
+                let w = u32::from_le_bytes([w[0], w[1], w[2], w[3]]);
+                if w & 0xfc00_0000 != 0x9400_0000 {
+                    continue;
+                }
+                let pc = start + 4 * i as u64;
+                let delta = (((w & 0x03ff_ffff) << 6) as i32 >> 6) as i64 * 4;
+                if pc.wrapping_add_signed(delta) == sema {
+                    found.push((pc + 4, kind));
+                }
+            }
+        } else {
+            for i in 0..code.len().saturating_sub(4) {
+                if code[i] != 0xe8 {
+                    continue;
+                }
+                let rel = i32::from_le_bytes([code[i + 1], code[i + 2], code[i + 3], code[i + 4]]);
+                let pc = start + i as u64;
+                if (pc + 5).wrapping_add_signed(rel as i64) == sema {
+                    found.push((pc + 5, kind));
+                }
+            }
+        }
+    }
+    found
 }
 
 /// Where the functions `names` start and end (the next function's start),
@@ -495,6 +569,13 @@ fn follow_spawned(elf: &Elf, minor: u32, found: &mut Inspected, plain_cfg: ProcC
             });
             found.cfg.flags |= PROC_F_PARK;
             found.go_wait_kinds = kinds;
+            // A `semacquire` park is the garbage collector's when the
+            // runtime's own code waits (gcMarkDone, gcStart, stopTheWorld):
+            // goroutines that allocate wait there while a GC cycle ends.
+            if let Some(addr) = gopark {
+                found.go_park_base = addr + past_stack_check(elf, addr);
+                found.go_sema_callers = runtime_sema_callers(elf);
+            }
         }
         (None, _) => note.push_str("; why goroutines park not followed: runtime.gopark not found"),
         (_, None) => {
@@ -575,6 +656,8 @@ pub(super) fn inspect(elf: &Elf, spawned: bool) -> Option<Inspected> {
             )),
             spawn_skip: Vec::new(),
             go_wait_kinds: Vec::new(),
+            go_park_base: 0,
+            go_sema_callers: Vec::new(),
             http2_handlers: true,
             unsupported: Vec::new(),
         },
@@ -585,6 +668,8 @@ pub(super) fn inspect(elf: &Elf, spawned: bool) -> Option<Inspected> {
             fallback: None,
             spawn_skip: Vec::new(),
             go_wait_kinds: Vec::new(),
+            go_park_base: 0,
+            go_sema_callers: Vec::new(),
             http2_handlers: false,
             unsupported: Vec::new(),
         },
@@ -595,6 +680,8 @@ pub(super) fn inspect(elf: &Elf, spawned: bool) -> Option<Inspected> {
             fallback: None,
             spawn_skip: Vec::new(),
             go_wait_kinds: Vec::new(),
+            go_park_base: 0,
+            go_sema_callers: Vec::new(),
             http2_handlers: false,
             unsupported: Vec::new(),
         },
@@ -806,6 +893,31 @@ pub(crate) mod tests {
         // probe fires: the address handed over must be the probe's. Off by
         // the stack check, none of the runtime's own goroutines was told
         // apart, and the first GC's workers became a request's helpers.
+        // The runtime's own semaphore waits: the garbage collector's are
+        // found as such, and none of package sync's or internal/poll's.
+        let callers = runtime_sema_callers(&elf);
+        let caller_of = |ret: u64| {
+            let mut name = Vec::new();
+            let mut best = 0;
+            walk_functions(&elf, |n, a| {
+                if a < ret && a > best {
+                    best = a;
+                    name = n.to_vec();
+                }
+            });
+            String::from_utf8_lossy(&name).into_owned()
+        };
+        let named: Vec<(String, u8)> = callers.iter().map(|&(r, k)| (caller_of(r), k)).collect();
+        for wanted in ["runtime.gcMarkDone", "runtime.gcStart"] {
+            assert!(
+                named.contains(&(wanted.to_owned(), 5)),
+                "{wanted} in {named:?}"
+            );
+        }
+        assert!(
+            named.iter().all(|(n, _)| n.starts_with("runtime.")),
+            "{named:?}"
+        );
         let mut spawned = Inspected::threads(None);
         follow_spawned(&elf, 27, &mut spawned, ProcCfg::threads(), "");
         let probe = spawned
