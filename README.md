@@ -57,7 +57,14 @@ spawns (tokio's `spawn_blocking` too) and shows their time apart, and why the
 request's goroutine or task was on no thread: for Go, why it parked (a
 channel, a lock, a timer, the network, the garbage collector, or waiting to
 be run); for tokio's multi-thread and current-thread runtimes, what woke it (the network, a
-timer, another task, the blocking pool, or waiting to be polled). It costs
+timer, another task, the blocking pool, or waiting to be polled). Of such a
+wait, once what it waited for was there, what the goroutines, tasks and
+threads that had to wake it waited for a CPU is shown apart (`waker_cpu`): the
+answer had arrived, and the process was short of CPU to pass it on (the
+goroutine or task that reads the connection waiting to run, Go's netpoll or
+tokio's I/O driver waiting for a CPU). It is a lower bound: where data of
+several HTTP/2 streams is read together, the wait before the last of it
+arrived is not counted. It costs
 some 10-13% of throughput on light Go requests (the default mode some 6-8%).
 In a process attributed by thread that computes in parallel with GNU's OpenMP
 runtime (libgomp: PyTorch's Linux wheels bring their own), `--deep` follows
@@ -82,9 +89,10 @@ hypervisor took from the CPUs the process used (steal, as `/proc/stat` says
 it; 0 also where the hypervisor does not say), and the most its control
 groups were throttled by a CPU limit (`cpu.stat`), which is what tells of a
 limit on kernels older than 6.6. That is where a Go or tokio service robbed
-of its CPU, or out of its limit, shows: a request's own wait for a CPU stays
-near zero there, because the runtime's thread that could not run was not yet
-working for it, and the request only waits longer on a channel or a lock
+of its CPU, or out of its limit, shows without `--deep`: a request's own wait
+for a CPU stays near zero there, because the runtime's thread that could not
+run was not yet working for it, and the request only waits longer on a
+channel, a lock or the network; with `--deep`, most of that is `waker_cpu`
 (`examples/pay-demo`). The figures are the process's, not divided among
 requests; another process of the same service is "something else".
 A request's `on_cpu` is all the time its thread, goroutine or task was on a

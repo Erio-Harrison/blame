@@ -37,7 +37,7 @@ and gRPC alike. Each service writes what it measured itself when it stops.
 | `lock` | account computes 1 ms under its balances' lock | Debit waits for a lock (Go's `sync`) |
 | `nfs` | NFS requests get 5 ms more on the network | account waits for the file service, not the disk |
 | `disk` | another process writes and flushes on the same disk | ledger and the gateway's blocking pool wait for the disk |
-| `cpu-payment` | two processes spin on the CPU payment runs on | not in the request; in payment's own line: its threads wait for a CPU others have |
+| `cpu-payment` | two processes spin on the CPU payment runs on | Charge waits for what wakes it to get a CPU (`waker_cpu`); in payment's own line: its threads wait for a CPU others have |
 | `cpu-gateway` | two processes spin on the two CPUs the gateway shares with account, ledger and the load | Debit and the entry wait for a CPU; in the lines of the gateway, account and ledger: their threads wait for a CPU others have |
 | `docker` | nothing; payment runs in a container, on Docker's bridge network | the same as `normal` |
 | `docker-cpu` | the same, the container limited to a quarter of a CPU | not in the request; in payment's own line: its threads wait for a CPU that a limit keeps them off |
@@ -157,6 +157,25 @@ handler from 93 to 514. The services it waits for were not that much slower
 1,474 to 2,043). An answer that has arrived wakes a thread of the Go runtime,
 which waits for a CPU before it can read it and make the goroutine runnable:
 that thread works for no request yet, and its wait is counted for none.
+
+With `--deep` that wait is found, along the wake-up: the thread that ran
+netpoll, the goroutine that reads the gRPC connection, the helper that ends
+the WaitGroup, each waiting for a CPU once the answer was there, before
+Charge's goroutine was woken. It is shown as `waker_cpu` ("waiting: what
+wakes it waited for CPU"), out of the lock and channel waits. In a later run
+(without risk, so the numbers are not those above; mean per Charge, us):
+
+| scenario | channel | lock | what wakes it waited for CPU |
+|---|---|---|---|
+| `normal` | 2,360 | 1,555 | 37 |
+| `cpu-payment` | 3,180 | 2,385 | 3,981 |
+
+The three grew by 5.6 ms in all, 3.9 ms of it `waker_cpu`. Of the 1.7 ms more
+on the channel and the lock, Debit and the entry took some 0.75 ms more
+themselves (p50); the rest grew while payment's threads were on a CPU, busy
+with other goroutines before they got to this one: not a wait for a CPU, and
+not counted as one. The three still add up to what payment measured itself
+for the debit, the score and the entry (+0.2%).
 
 The process's own line says it. What all the threads of each process waited
 for a CPU, in ms per second, by what the CPU they were queued on did meanwhile
