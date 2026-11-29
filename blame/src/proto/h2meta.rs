@@ -29,7 +29,7 @@ use blame_common::{
     H2F_PATH_LEN, H2F_REQUEST, H2F_RESPONSE, H2Fields, H2H_FRAME_START, H2H_FROM_START, H2Headers,
 };
 
-use crate::hpack::Decoder;
+use super::hpack::Decoder;
 
 const FRAME_HEADERS: u8 = 1;
 const FLAG_END_STREAM: u8 = 0x1;
@@ -420,7 +420,7 @@ mod tests {
     use blame_common::EventHeader;
     use fluke_hpack::Encoder;
 
-    use crate::hpack::TestEncoder;
+    use crate::proto::hpack::TestEncoder;
 
     fn head(conn: u64, seq: u32, sid: u32, tx: bool, flags: u8, bits: u8, left: u16) -> H2Headers {
         // SAFETY: plain integers; all zeroes is a valid value.

@@ -35,7 +35,7 @@
  * name and the value as `Bytes` (vtable, pointer, length, data) at fixed
  * places, 104 bytes apart. Where the Vec is inside the map depends on the
  * compiler (proc_cfg.rs_entries_ptr / rs_entries_len). What is read here is
- * checked again by user space (h2meta.rs) before it is used.
+ * checked again by user space (proto/h2meta.rs) before it is used.
  */
 #ifndef BLAME_RUNTIME_RUST_H2_H
 #define BLAME_RUNTIME_RUST_H2_H
