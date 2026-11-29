@@ -142,14 +142,17 @@ __noinline int req_end_of(u64 id)
 			 * A handler the runtime pointed out can be on its thread
 			 * still when another unit writes the last of its response:
 			 * what it is doing there since that thread last said so is
-			 * the request's up to here.
+			 * the request's up to here, and followed: a handler that
+			 * never left its thread has no other time.
 			 */
+			u64 open = 0;
+
 			if (unit_moves(&req->first_unit)) {
 				struct binding *hb = bpf_map_lookup_elem(&UNIT_BINDING, &req->first_unit);
 
 				if (hb && hb->req_id == id && hb->source == SRC_RUNTIME && !hb->off_ns &&
 				    hb->since && end_ns > hb->since) {
-					u64 open = end_ns - hb->since;
+					open = end_ns - hb->since;
 
 					if (hb->doing == BIND_RUNNING)
 						req->acc.ns[SEG_CPU] += open;
@@ -157,6 +160,8 @@ __noinline int req_end_of(u64 id)
 						req->acc.ns[SEG_RUNQ] += open;
 					else if (hb->doing == BIND_ASLEEP)
 						req->acc.ns[SEG_BLK_OTHER] += open;
+					else
+						open = 0;
 				}
 			}
 			event->cpu_ns = req->acc.ns[SEG_CPU];
@@ -168,7 +173,7 @@ __noinline int req_end_of(u64 id)
 			event->blocked_other_ns = req->acc.ns[SEG_BLK_OTHER];
 			event->blocked_fsvc_ns = req->acc.ns[SEG_BLK_FSVC] + req->acc.ns[SEG_BLK_FSVC_LOCK];
 			event->blocked_fsvc_lock_ns = req->acc.ns[SEG_BLK_FSVC_LOCK];
-			event->observed_ns = req->observed_ns;
+			event->observed_ns = req->observed_ns + open;
 			event->retro_ns = req->retro_ns;
 			event->down_wait_ns = req->down_wait_ns;
 			event->down_service_ns = req->down_service_ns;
