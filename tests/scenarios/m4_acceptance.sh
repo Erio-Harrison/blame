@@ -1737,20 +1737,35 @@ if [[ -n "$PK_GO" ]]; then
     # Requests that allocate, with the collector run often: they help it and
     # wait for its cycles to end on the runtime's own semaphores, with the
     # reason package sync's waits have too. That is the collector's time,
-    # not a sync wait the server never made.
-    SP_ENV="GOGC=5" pk_run go-gc "$WORK/go_truth" 2 16 0 \
-        "/c?size=200&cpu=300&pch=500&alloc=1024,/s?size=200&cpu=300&sleep=500&alloc=1024" && {
-        pk_expect go-gc "channel sleep"
-        gc_us=$(python3 - "$WORK/p_go-gc.log" <<'PY'
+    # not a sync wait the server never made; a mutex the server does wait on
+    # beside it stays a sync wait. Also built without inlining (as for a
+    # debugger), where the runtime's call is frames further up.
+    gc_case() {
+        local name=$1 server=$2 gc_us other_us
+        SP_ENV="GOGC=5" pk_run "$name" "$server" 2 16 0 \
+            "/c?size=200&cpu=300&pch=500&alloc=1024,/s?size=200&cpu=300&sleep=500&alloc=1024,/m?size=200&cpu=300&pmu=500&alloc=1024" \
+            || return
+        pk_expect "$name" "channel sync sleep"
+        read -r gc_us other_us < <(python3 - "$WORK/p_$name.log" <<'PY'
 import re, sys
-print(sum(int(m) for line in open(sys.argv[1]) if line.startswith("req ")
-          for m in re.findall(r" parked_gc_ns=(\d+)", line)) // 1000)
+gc = other = 0
+for line in open(sys.argv[1]):
+    if line.startswith("req "):
+        gc += int(re.search(r" parked_gc_ns=(\d+)", line).group(1))
+        other += int(re.search(r" parked_other_ns=(\d+)", line).group(1))
+print(gc // 1000, other // 1000)
 PY
 )
-        (( gc_us > 100000 )) \
-            && ok "go-gc: the collector's waits are the collector's (${gc_us}us)" \
-            || bad "go-gc: parked_gc ${gc_us}us (wanted the collector's waits)"
+        (( gc_us > 100000 && other_us * 100 < gc_us )) \
+            && ok "$name: the collector's waits are the collector's (${gc_us}us, ${other_us}us put elsewhere)" \
+            || bad "$name: parked_gc ${gc_us}us, parked_other ${other_us}us (wanted the collector's waits as its own)"
     }
+    gc_case go-gc "$WORK/go_truth"
+    if (cd "$SCN_DIR/../tools/go_truth" && GOTOOLCHAIN=local "$PK_GO" build -gcflags=all=-l -o "$WORK/go_truth_noinline" .); then
+        gc_case go-gc-noinline "$WORK/go_truth_noinline"
+    else
+        bad "go-gc-noinline: the test server did not build"
+    fi
     # One scheduler thread and requests that compute 15 ms, past Go's 10 ms
     # time slice: they take turns, and the time off the thread is time
     # waiting to be run again.
