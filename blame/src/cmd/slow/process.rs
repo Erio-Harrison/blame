@@ -341,6 +341,7 @@ fn inspect_and_attach_runtime(skel: &Skel, opt: &SlowOpt, pid: u32) -> (Inspecte
     // before they are there would take the runtime's own goroutines for a
     // request's, or every park for one of another kind.
     if let Err(err) = write_spawn_skip(skel, pid, &found.spawn_skip)
+        .and_then(|()| write_go_sema_callers(skel, pid, found.go_park_base, &found.go_sema_callers))
         .and_then(|()| write_go_wait_kinds(skel, pid, &found.go_wait_kinds))
         && let Some(note) = &mut found.note
     {
@@ -368,6 +369,29 @@ fn write_go_wait_kinds(skel: &Skel, pid: u32, kinds: &[u8]) -> Result<()> {
             .context("the table of Go wait reasons is full")?;
     }
     Ok(())
+}
+
+/// Tell the kernel side which `semacquire` waits of `pid` are the runtime's
+/// own (see [`runtime::Inspected::go_sema_callers`]). Written before the
+/// wait kinds: a `semacquire` park looked up before this is there is taken
+/// for a sync wait.
+fn write_go_sema_callers(skel: &Skel, pid: u32, base: u64, callers: &[(u64, u8)]) -> Result<()> {
+    if base == 0 || callers.is_empty() {
+        return Ok(());
+    }
+    for &(ret, kind) in callers {
+        let mut key = [0u8; 16];
+        key[..8].copy_from_slice(&ret.to_ne_bytes());
+        key[8..12].copy_from_slice(&pid.to_ne_bytes());
+        skel.maps
+            .GO_SEMA_CALLER
+            .update(&key, &[kind], MapFlags::ANY)
+            .context("the table of the Go runtime's semaphore waits is full")?;
+    }
+    skel.maps
+        .GO_PARK_BASE
+        .update(&pid.to_ne_bytes(), &base.to_ne_bytes(), MapFlags::ANY)
+        .context("GO_PARK_BASE")
 }
 
 /// Tell the kernel side which goroutine starts of `pid` are the runtime's
@@ -401,6 +425,8 @@ fn inspect(opt: &SlowOpt, pid: u32) -> Inspected {
             fallback: None,
             spawn_skip: Vec::new(),
             go_wait_kinds: Vec::new(),
+            go_park_base: 0,
+            go_sema_callers: Vec::new(),
             http2_handlers: false,
             unsupported: Vec::new(),
         }

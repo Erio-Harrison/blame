@@ -99,6 +99,14 @@ pub struct Inspected {
     /// binary's Go version is, by reason (`enum park` of the kernel side).
     /// Empty: none.
     pub go_wait_kinds: Vec<u8>,
+    /// Go, following why goroutines park: the link-time address of the
+    /// `runtime.gopark` probe, from which the kernel side works out where
+    /// the binary is loaded. 0: none.
+    pub go_park_base: u64,
+    /// Go, following why goroutines park: the runtime's own calls of
+    /// `runtime.semacquire1`, by where each returns to, and what such a
+    /// wait is (`enum park`); any other is a sync primitive's. Empty: none.
+    pub go_sema_callers: Vec<(u64, u8)>,
     /// Probes find the goroutine or task that serves each HTTP/2 stream
     /// (if they can be attached).
     pub http2_handlers: bool,
@@ -116,6 +124,8 @@ impl Inspected {
             fallback: None,
             spawn_skip: Vec::new(),
             go_wait_kinds: Vec::new(),
+            go_park_base: 0,
+            go_sema_callers: Vec::new(),
             http2_handlers: false,
             unsupported: Vec::new(),
         }
@@ -139,6 +149,8 @@ impl Inspected {
                 fallback: None,
                 spawn_skip: Vec::new(),
                 go_wait_kinds: Vec::new(),
+                go_park_base: 0,
+                go_sema_callers: Vec::new(),
                 http2_handlers: false,
                 unsupported: self.unsupported,
             },
@@ -146,6 +158,8 @@ impl Inspected {
                 probes: Vec::new(),
                 spawn_skip: Vec::new(),
                 go_wait_kinds: Vec::new(),
+                go_park_base: 0,
+                go_sema_callers: Vec::new(),
                 http2_handlers: false,
                 ..self
             },

@@ -663,6 +663,42 @@ struct {
 	__type(value, u8);
 } GO_WAIT_KIND SEC(".maps");
 
+/*
+ * In GO_WAIT_KIND: the wait reason `semacquire`, which the runtime's own
+ * semaphores (the garbage collector's, stopping the world, tracing) share
+ * with a few of package sync's and internal/poll's. What it is, is told by
+ * where runtime.semacquire1 was called from (GO_SEMA_CALLER).
+ */
+#define GO_WAIT_SEMACQUIRE 0xff
+
+/*
+ * Go: the calls of runtime.semacquire1 that are the runtime's own, by the
+ * link-time address they return to: PARK_GC (the garbage collector,
+ * stopping the world) or PARK_OTHER (tracing, profiles, metrics). Any
+ * other call is a sync primitive's (PARK_SYNC).
+ */
+struct go_sema_key {
+	u64 ret;
+	u32 tgid;
+	u32 _pad;
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 16384);
+	__type(key, struct go_sema_key);
+	__type(value, u8);
+} GO_SEMA_CALLER SEC(".maps");
+
+/* Go: the link-time address of the runtime.gopark probe, by process, from
+ * which where the binary is loaded is worked out. */
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 4096);
+	__type(key, u32);
+	__type(value, u64);
+} GO_PARK_BASE SEC(".maps");
+
 /* Filesystems, by the address of their super_block: FSVC_* once looked at. */
 struct {
 	__uint(type, BPF_MAP_TYPE_LRU_HASH);
