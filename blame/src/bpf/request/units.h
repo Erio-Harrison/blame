@@ -445,6 +445,7 @@ static __always_inline void unit_set(struct carrier *cr, const struct unit_key *
 	if (unit->kind != cr->unit.kind || unit->id != cr->unit.id)
 		acc_clear(&cr->pend);
 	cr->would_block = 0;
+	cr->last_sk = 0;
 	cr->unit = *unit;
 	cr->req_id = req_id;
 	cr->req_sk = b ? b->req_sk : 0;
@@ -616,6 +617,7 @@ static __always_inline void unit_sync(struct carrier *cr, struct task_struct *ta
 		}
 	}
 	cr->would_block = 0;
+	cr->last_sk = 0;
 	/* What was settled stays with the unit seen before; a binding to a request that is gone is dropped. */
 	if (cr->req_id && !req_add(cr->req_id, &cr->acc, cr->source) && unit_moves(&cr->unit))
 		bpf_map_delete_elem(&UNIT_BINDING, &cr->unit);

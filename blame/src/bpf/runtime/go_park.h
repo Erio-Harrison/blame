@@ -85,10 +85,96 @@ int up_go_park(struct pt_regs *ctx)
 	else
 		why = kind && *kind < PARK_MAX ? *kind : PARK_OTHER;
 	unit_off(cr, now, why);
+	path_park(&cr->unit, now, cr->would_block ? cr->wb_sk : 0, false);
 	unit = cr->unit;
 	unit.kind = UNIT_RUNTIME;
 	unit.id = 0;
 	unit_set(cr, &unit, now);
+	return 0;
+}
+
+/*
+ * The goroutine running on the thread of a probe on the system stack (g is
+ * then the thread's g0): its m's curg. 0 if none (the scheduler's own work).
+ */
+static __always_inline u64 go_curg_goid(struct pt_regs *ctx, const struct proc_cfg *cfg)
+{
+	u64 g, m, curg;
+
+	if (bpf_core_field_exists(ctx->regs))
+		g = BPF_CORE_READ(ctx, regs[28]);
+	else
+		g = BPF_CORE_READ((struct pt_regs___x86 *)ctx, r14);
+	m = g ? user_u64(g + cfg->go_g_m) : 0;
+	curg = m ? user_u64(m + cfg->go_m_curg) : 0;
+	return curg ? user_u64(curg + cfg->go_g_goid) : 0;
+}
+
+/*
+ * runtime.ready(gp, ...) makes a parked goroutine runnable: a channel, a lock,
+ * a timer, a WaitGroup. It runs on the system stack of the thread of whatever
+ * readies it: the goroutine its m runs (a channel send, an unlock), or none
+ * (timers fired by the scheduler). That one's path is the new one's
+ * (request/path.h).
+ */
+SEC("uprobe")
+int up_go_ready(struct pt_regs *ctx)
+{
+	struct carrier *cr = carrier_of_current(false);
+	struct unit_key wakee, waker = {};
+	u64 gp, goid, by;
+
+	if (!cr)
+		return 0;
+	carrier_cfg(cr);
+	if (cr->rt.runtime != RT_GO || !(cr->rt.flags & PROC_F_PARK))
+		return 0;
+	gp = go_arg(ctx, 0);
+	goid = gp ? user_u64(gp + cr->rt.go_g_goid) : 0;
+	if (!goid)
+		return 0;
+	wakee = goroutine(cr->unit.tgid, goid);
+	by = go_curg_goid(ctx, &cr->rt);
+	if (by)
+		waker = goroutine(cr->unit.tgid, by);
+	/* Timers and the like: no unit woke it, and no socket. */
+	path_wake(&wakee, by ? &waker : NULL, NULL, bpf_ktime_get_boot_ns());
+	return 0;
+}
+
+/* Goroutines of one list made runnable by one call: as many as are looked at. */
+#define GO_INJECT_MAX 16
+
+/*
+ * runtime.injectglist(glist) makes runnable the goroutines whose sockets (or
+ * timers) netpoll found ready, linked through g.schedlink (right after
+ * g.goid, in every version followed). The thread doing it is the one that
+ * ran netpoll: what it waited for a CPU since the data arrived is their path.
+ * The first goroutine netpoll returns is run by that thread at once, without
+ * this (up_go_execute).
+ */
+SEC("uprobe")
+int up_go_inject(struct pt_regs *ctx)
+{
+	struct carrier *cr = carrier_of_current(false);
+	u64 g, now = bpf_ktime_get_boot_ns();
+
+	if (!cr)
+		return 0;
+	carrier_cfg(cr);
+	if (cr->rt.runtime != RT_GO || !(cr->rt.flags & PROC_F_PARK))
+		return 0;
+	g = user_u64(go_arg(ctx, 0));
+	for (int i = 0; i < GO_INJECT_MAX && g; i++) {
+		u64 goid = user_u64(g + cr->rt.go_g_goid);
+		struct unit_key wakee;
+
+		if (!goid)
+			break;
+		wakee = goroutine(cr->unit.tgid, goid);
+		path_wake(&wakee, NULL, cr, now);
+		g = user_u64(g + cr->rt.go_g_goid + 8);
+	}
 	return 0;
 }
 

@@ -42,6 +42,7 @@
 
 #include "maps.h"
 #include "units.h"
+#include "path.h"
 #include "conn.h"
 #include "core.h"
 #include "http1.h"

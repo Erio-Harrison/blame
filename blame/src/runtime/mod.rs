@@ -59,6 +59,12 @@ pub enum ProbeAt {
     GoSpawn,
     /// Go: `runtime.gopark`, where a goroutine parks, and why.
     GoPark,
+    /// Go: `runtime.ready`, where a parked goroutine is made runnable by
+    /// another (a channel, a lock) or a timer.
+    GoReady,
+    /// Go: `runtime.injectglist`, where the goroutines netpoll found ready
+    /// are made runnable.
+    GoInject,
     /// Go: `runtime.goexit0`, where a goroutine that has returned leaves its thread.
     GoExit,
     /// Rust h2: `server::Peer::convert_poll_message`, with a request's

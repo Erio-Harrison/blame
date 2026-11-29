@@ -12,7 +12,7 @@
 ///
 /// The agent rejects records carrying a version it does not know rather than
 /// reinterpreting their bytes. Bump this on any layout change.
-pub const EVENT_VERSION: u16 = 2;
+pub const EVENT_VERSION: u16 = 3;
 
 /// Length of a `comm` string, matching the kernel's `TASK_COMM_LEN`.
 pub const COMM_LEN: usize = 16;
@@ -181,10 +181,21 @@ pub const PROC_F_TLS_READ: u8 = 32;
 pub const PROC_F_GO_TLS: u8 = 64;
 
 /// [`RequestEvent::parked`], by index: why the request's goroutine or task
-/// was on no thread. The last two are tokio's: woken by another task, and
-/// by the blocking pool.
-pub const PARKED: [&str; 9] = [
-    "runnable", "channel", "sync", "sleep", "network", "gc", "other", "task", "blocking",
+/// was on no thread. `task` and `blocking` are tokio's: woken by another
+/// task, and by the blocking pool. `waker_cpu`, Go's and tokio's: what was
+/// waited for was there, and what had to wake the unit waited to be run or
+/// for a CPU.
+pub const PARKED: [&str; 10] = [
+    "runnable",
+    "channel",
+    "sync",
+    "sleep",
+    "network",
+    "gc",
+    "other",
+    "task",
+    "blocking",
+    "waker_cpu",
 ];
 
 pub const GRPC_ID_NONE: u8 = 0;
@@ -360,6 +371,10 @@ pub struct RequestEvent {
     /// pool did.
     pub parked_task_ns: u64,
     pub parked_blocking_ns: u64,
+    /// Go and tokio, with [`PROC_F_PARK`]: of the time the request's own
+    /// unit was on no thread, after what it waited for was there, what the
+    /// units and threads that had to wake it waited to be run or for a CPU.
+    pub parked_waker_ns: u64,
 }
 
 /// Bytes of an HTTP/2 header block carried by one event.
@@ -771,7 +786,7 @@ const _: () = {
     assert!(offset_of!(ProcCfg, tokio_task_id) == 12);
     assert!(size_of::<UnitKey>() == 16);
     assert!(offset_of!(UnitKey, id) == 8);
-    assert!(size_of::<RequestEvent>() == 488);
+    assert!(size_of::<RequestEvent>() == 496);
     assert!(offset_of!(RequestEvent, parked_task_ns) == 472);
     assert!(offset_of!(RequestEvent, trace) == 456);
     assert!(offset_of!(RequestEvent, before_handler_ns) == 440);
@@ -861,7 +876,7 @@ impl RequestEvent {
 
     /// Why the request's own goroutine or task was on no thread, by
     /// [`PARKED`].
-    pub fn parked(&self) -> [u64; 9] {
+    pub fn parked(&self) -> [u64; 10] {
         let p = self.parked_ns;
         [
             p[0],
@@ -873,6 +888,7 @@ impl RequestEvent {
             p[6],
             self.parked_task_ns,
             self.parked_blocking_ns,
+            self.parked_waker_ns,
         ]
     }
 

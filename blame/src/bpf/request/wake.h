@@ -21,6 +21,7 @@ int BPF_PROG(req_readable, struct sock *sk)
 	}
 	if (!c)
 		return 0;
+	c->rx_ns = bpf_ktime_get_boot_ns();
 	if (c->cls == CONN_CLIENT) {
 		if (!c->ready_ns)
 			c->ready_ns = bpf_ktime_get_boot_ns();
@@ -554,6 +555,13 @@ int BPF_PROG(req_switch, bool preempt, struct task_struct *prev, struct task_str
 		}
 		wait = cr->taken ? 0 : now - runnable;
 		add_time(cr, SEG_RUNQ, wait);
+		/* The unit on it waited for a CPU: on the path of what it wakes (request/path.h). */
+		if (wait && (cr->rt.flags & PROC_F_PARK) && unit_moves(&cr->unit)) {
+			struct unit_path *p = path_of(&cr->unit, false);
+
+			if (p && !p->park_ns)
+				path_add(p, runnable, now);
+		}
 		unit_doing(cr, now, BIND_RUNNING);
 		proc_wait_end(cr, next, cpu, now, now - runnable);
 		cr->rq_from = runnable;

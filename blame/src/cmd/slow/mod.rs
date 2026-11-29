@@ -602,6 +602,7 @@ mod test_event {
             trace: [0; 16],
             parked_task_ns: 0,
             parked_blocking_ns: 0,
+            parked_waker_ns: 0,
             lport: 8080,
             rport: 51234,
             status: 200,
