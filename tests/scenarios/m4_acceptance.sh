@@ -1679,6 +1679,40 @@ pk_expect() {
         && ok "$name: next to none put under a kind the server did not wait on ($(val why_wrong_us)us over $(val kernel) requests)" \
         || bad "$name: $(val why_wrong_us)us put under a kind the server did not wait on ($(val kernel) requests)"
 }
+# A server short of CPU: two processes spin on the one CPU it runs on.
+# Its handler calls a backend that takes 500 us itself; once the answer
+# is there, the thread that wakes the goroutine or task waits for that CPU.
+# That is its process's lack of CPU (waker_cpu), not the network's: the
+# network's part stays near what the backend took, and what goes to
+# waker_cpu is never more than the server waited past it.
+hog_case() {
+    local name=$1 server=$2 hog_cpu=$(( $(nproc) - 1 ))
+    start_server tpc "$BACKEND_PORT" "$WORK/be.bin"
+    spawn taskset -c "$hog_cpu" "$server" "$PORT" "$WORK/p_$name.bin" -b "$BACKEND_PORT" -p 1
+    SERVER_PID="${_TRACKED[-1]}"
+    spawn taskset -c "$hog_cpu" sh -c 'while :; do :; done'
+    spawn taskset -c "$hog_cpu" sh -c 'while :; do :; done'
+    sleep 0.5
+    if start_agent "$WORK/p_$name.log" --pid "$SERVER_PID" --deep; then
+        load 4 "$DUR" 2000 "/d?size=200&cpu=200&d=500"
+        stop_agent
+        stop_servers
+        NET_FLOOR_US=500 check "$WORK/p_$name.bin" "$WORK/p_$name.log" && {
+            pk_expect "$name" network
+            # What stays the network's past the backend's 500 us: the wake-up
+            # and, once woken, the wait to be run (as for every reason),
+            # not what the waker waited for a CPU.
+            (( $(val chain_n) > 100 && ($(val chain_net_us) - 500) * 3 <= $(val chain_truth_us) - 500 )) \
+                && ok "$name: the network's part is near what the backend took ($(val chain_net_us)us of $(val chain_truth_us)us waited, 500us the backend's)" \
+                || bad "$name: network $(val chain_net_us)us of $(val chain_truth_us)us waited (backend 500us), $(val chain_n) calls"
+            (( $(val chain_waker_us) * 2 >= $(val chain_truth_us) - 800 && $(val chain_over) * 1000 <= $(val chain_n) )) \
+                && ok "$name: the rest is what woke it waiting for a CPU ($(val chain_waker_us)us), never more than was waited ($(val chain_over) of $(val chain_n) over)" \
+                || bad "$name: waker_cpu $(val chain_waker_us)us of $(val chain_truth_us)us waited; over the wait: $(val chain_over) of $(val chain_n)"
+        }
+    else
+        stop_servers
+    fi
+}
 # tokio: what woke the task tells what it waited for; the server logs what
 # it awaited: tasks it spawned, the blocking pool, a timer, the backend.
 TK_PATHS="/n?size=200&cpu=600,/s?size=200&cpu=300&sleep=1500,/d?size=200&cpu=300&d=1500,/k?size=200&cpu=300&kids=2&kcpu=800,/bk?size=200&cpu=300&blk=2&bcpu=800"
@@ -1700,6 +1734,7 @@ if { tk_build --offline 2>/dev/null || tk_build; }; then
             || bad "tokio-ct: $(grep '^blame: pid' "$WORK/p_tokio-ct.log")"
         pk_expect tokio-ct "task blocking sleep network"
     }
+    hog_case tokio-hogs "$TK_TT/release/tokio_truth"
 else
     bad "tokio: the test server did not build"
 fi
@@ -1761,6 +1796,7 @@ PY
             || bad "$name: parked_gc ${gc_us}us, parked_other ${other_us}us (wanted the collector's waits as its own)"
     }
     gc_case go-gc "$WORK/go_truth"
+    hog_case go-hogs "$WORK/go_truth"
     if (cd "$SCN_DIR/../tools/go_truth" && GOTOOLCHAIN=local "$PK_GO" build -gcflags=all=-l -o "$WORK/go_truth_noinline" .); then
         gc_case go-gc-noinline "$WORK/go_truth_noinline"
     else
