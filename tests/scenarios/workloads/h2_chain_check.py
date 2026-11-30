@@ -11,7 +11,12 @@ Prints key=value:
   waker_us      mean parked_waker_cpu_ns, late_us: mean parked_late_ns
   explained_pct (waker + late) / after, in total
   over          requests where waker + late is more than the call less the
-                handler, 50 us of slack: time counted that was the backend's
+                handler, 50 us of slack: time counted that was the backend's.
+                When the backend sent the headers first (an H line), the
+                body later: more than the call took to reach the handler,
+                from the headers' sending to when the front had them, and
+                from the later of that and the handler's end to the call's
+                end.
 """
 import re
 import sys
@@ -21,10 +26,14 @@ front = {}
 for line in open(front_log):
     f = line.split()
     if f and f[0] == "C":
-        front[f[1]] = (int(f[2]), int(f[3]))
+        front[f[1]] = (int(f[2]), int(f[3]), int(f[4]) if len(f) > 4 else 0)
 back = {}
+headers = {}
 for line in open(back_log):
     f = line.split()
+    # The h2c backend's H trace sent (grpc_go_truth's server has H lines of its own).
+    if len(f) == 3 and f[0] == "H":
+        headers[f[1]] = int(f[2])
     if f and f[0] == "T":
         # grpc_go_truth's server: T trace method status goroutine start end ...;
         # the h2c backend: T trace start end.
@@ -41,7 +50,7 @@ for line in open(agent_log, errors="replace"):
     if t not in front or t not in back:
         continue
     d = {k: int(v) for k, v in re.findall(r" (\w+)=(-?\d+)", head)}
-    (c0, c1), (b0, b1) = front[t], back[t]
+    (c0, c1, got), (b0, b1) = front[t], back[t]
     if c1 <= b1:
         continue
     w, l = d.get("parked_waker_cpu_ns", 0), d.get("parked_late_ns", 0)
@@ -49,7 +58,11 @@ for line in open(agent_log, errors="replace"):
     after += c1 - b1
     waker += w
     late += l
-    over += w + l > (c1 - c0) - (b1 - b0) + 50_000
+    if t in headers and got:
+        allowed = (b0 - c0) + max(got - headers[t], 0) + max(c1 - max(got, b1), 0)
+    else:
+        allowed = (c1 - c0) - (b1 - b0)
+    over += w + l > allowed + 50_000
 if not n:
     sys.exit("no request joined")
 print(f"n={n} after_us={after // n // 1000} waker_us={waker // n // 1000} late_us={late // n // 1000} "
