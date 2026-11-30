@@ -318,6 +318,14 @@ struct carrier {
 	/* The socket of the unit's last socket call that did something (0: none since it came on). */
 	u64 last_sk;
 	/*
+	 * Go's HTTP/2 clients (grpc-go, net/http): the goroutine reading a
+	 * connection handles a stream's frame, whose data had all arrived by
+	 * h2c_clip (request/h2c.h); what it wakes meanwhile waited for that.
+	 * 0: none.
+	 */
+	u64 h2c_clip;
+	u64 h2c_goid;
+	/*
 	 * OpenMP (runtime/omp.h): the thread whose team it was last seen working
 	 * in (0: none), and whether it is inside a piece of that team's work now.
 	 */
@@ -755,6 +763,49 @@ struct {
 	__type(key, u32);
 	__type(value, u64);
 } GO_PARK_BASE SEC(".maps");
+
+/*
+ * A connection an HTTP/2 client of a probed library (grpc-go, net/http) reads
+ * (request/h2c.h): when its latest arrivals came, by how far into the byte
+ * stream they reached, and where its frames are, to tell when each
+ * stream's data arrived.
+ */
+#define H2C_ARR 16
+#define H2C_FRAMES 64
+
+struct h2c {
+	u64 arr_t[H2C_ARR];
+	u32 arr_seq[H2C_ARR];
+	u32 arr_i;
+	/* Bytes of the frame being read still to come in the next reads. */
+	u32 skip;
+	/* In step with its frames. */
+	u8 synced;
+	u8 _pad[7];
+	/* The first arrival since the last read (0: none). */
+	u64 first_ns;
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, 4096);
+	__type(key, u64);
+	__type(value, struct h2c);
+} H2C_CONNS SEC(".maps");
+
+/* A stream of such a connection: where in the byte stream its latest DATA or HEADERS frame ends. */
+struct h2c_key {
+	u64 sk;
+	u32 sid;
+	u32 _pad;
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, 65536);
+	__type(key, struct h2c_key);
+	__type(value, u32);
+} H2C_STREAMS SEC(".maps");
 
 /* Every unit of a runtime whose processes have PROC_F_PARK: its path (request/path.h). */
 struct {

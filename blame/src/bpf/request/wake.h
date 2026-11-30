@@ -22,6 +22,7 @@ int BPF_PROG(req_readable, struct sock *sk)
 	if (!c)
 		return 0;
 	c->rx_ns = bpf_ktime_get_boot_ns();
+	h2c_arrived(key, c->rx_ns);
 	if (c->cls == CONN_CLIENT) {
 		if (!c->ready_ns)
 			c->ready_ns = bpf_ktime_get_boot_ns();

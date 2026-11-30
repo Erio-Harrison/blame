@@ -89,10 +89,16 @@ static __always_inline u64 path_sum(const struct unit_path *p, u64 from, u64 to)
  * `clip` on (when it began to wait), and from when the data `src` read last
  * had all arrived.
  */
-static __always_inline void path_inherit(struct unit_path *dst, const struct unit_path *src, u64 clip)
+static __always_inline void path_inherit(struct unit_path *dst, const struct unit_path *src, u64 clip,
+					u64 over)
 {
-	if (src->data_clip > clip)
+	/* `over`: when the data it was woken for arrived, where known better than `src` knows. */
+	if (over) {
+		if (over > clip)
+			clip = over;
+	} else if (src->data_clip > clip) {
 		clip = src->data_clip;
+	}
 	dst->n = 0;
 #pragma unroll
 	for (int i = 0; i < PATH_IVLS; i++) {
@@ -142,7 +148,14 @@ static __always_inline void path_from_thread(struct unit_path *dst, const struct
 	if (dst->parked_sk == cr->wake_sk) {
 		arrived = cr->rq_from;
 	} else {
-		arrived = sk_arrived(dst->parked_sk);
+		/*
+		 * A connection whose streams are told apart (request/h2c.h): from
+		 * the first data since it was last read; each stream's wake is
+		 * cut to its own data's arrival further on.
+		 */
+		struct h2c *h = bpf_map_lookup_elem(&H2C_CONNS, &dst->parked_sk);
+
+		arrived = h && h->first_ns ? h->first_ns : sk_arrived(dst->parked_sk);
 		/*
 		 * A socket it only used last: data came on it after it began to
 		 * wait, so that is what it was woken for; older data was not.
@@ -198,7 +211,7 @@ static __always_inline void path_park(const struct unit_key *unit, u64 now, u64 
  */
 static __always_inline struct unit_path *path_wake(const struct unit_key *wakee,
 						   const struct unit_key *waker,
-						   const struct carrier *cr, u64 now)
+						   const struct carrier *cr, u64 now, u64 over)
 {
 	struct unit_path *p = path_of(wakee, false), *w;
 
@@ -208,7 +221,7 @@ static __always_inline struct unit_path *path_wake(const struct unit_key *wakee,
 	if (waker && waker->kind) {
 		w = path_of(waker, false);
 		if (w)
-			path_inherit(p, w, p->park_ns);
+			path_inherit(p, w, p->park_ns, over);
 		else
 			p->n = 0;
 	} else if (cr) {
