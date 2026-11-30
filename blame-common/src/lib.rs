@@ -179,6 +179,9 @@ pub const PROC_F_TLS_READ: u8 = 32;
 /// Go's `crypto/tls` is read: its calls in flight are kept by goroutine, and
 /// a socket call made inside one shows its connection.
 pub const PROC_F_GO_TLS: u8 = 64;
+/// Go's HTTP/2 clients are probed where they handle a stream's frame: a
+/// client connection is followed from its preface on.
+pub const PROC_F_H2C: u8 = 128;
 
 /// [`RequestEvent::parked`], by index: why the request's goroutine or task
 /// was on no thread. `task` and `blocking` are tokio's: woken by another
@@ -588,10 +591,18 @@ pub enum Counter {
     /// Client connections that began with a TLS handshake and that kernel TLS
     /// then took up: their plaintext goes through the socket calls.
     TlsKernel = 40,
+    /// Reads of an HTTP/2 client connection followed by stream whose frames
+    /// were not all placed (out of step: a frame header cut between reads,
+    /// more frames than are walked, attached in the middle). Until in step
+    /// again, its streams' waits are cut at the read's latest arrival.
+    H2cUnsynced = 41,
+    /// Frames such a client handled whose arrival was not known: the wait
+    /// they end is cut at the read's latest arrival, short of their own.
+    H2cUnplaced = 42,
 }
 
 /// Number of slots in the counter array.
-pub const COUNTER_MAX: u32 = 41;
+pub const COUNTER_MAX: u32 = 43;
 
 impl Counter {
     pub const ALL: [Self; COUNTER_MAX as usize] = [
@@ -636,6 +647,8 @@ impl Counter {
         Self::TlsNoSocket,
         Self::TlsUnread,
         Self::TlsKernel,
+        Self::H2cUnsynced,
+        Self::H2cUnplaced,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -681,6 +694,8 @@ impl Counter {
             Self::TlsNoSocket => "tls_no_socket",
             Self::TlsUnread => "tls_unread",
             Self::TlsKernel => "tls_kernel",
+            Self::H2cUnsynced => "h2c_unsynced",
+            Self::H2cUnplaced => "h2c_unplaced",
         }
     }
 
@@ -729,7 +744,9 @@ impl Counter {
             | Self::GrpcHandoffUnmatched
             | Self::H2ProcessUnread
             | Self::TlsNoSocket
-            | Self::TlsUnread => true,
+            | Self::TlsUnread
+            | Self::H2cUnsynced
+            | Self::H2cUnplaced => true,
         }
     }
 }

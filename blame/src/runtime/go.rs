@@ -9,8 +9,8 @@
 //! its id.
 
 use blame_common::{
-    GRPC_ID_BEHIND_PTR, GRPC_ID_DIRECT, PROC_F_GO_EXECUTE, PROC_F_PARK, PROC_F_SPAWN, ProcCfg,
-    RT_GO,
+    GRPC_ID_BEHIND_PTR, GRPC_ID_DIRECT, PROC_F_GO_EXECUTE, PROC_F_H2C, PROC_F_PARK, PROC_F_SPAWN,
+    ProcCfg, RT_GO,
 };
 
 use super::{
@@ -641,6 +641,7 @@ fn follow_spawned(elf: &Elf, minor: u32, found: &mut Inspected, plain_cfg: ProcC
                         }
                     }
                     if !libs.is_empty() {
+                        found.cfg.flags |= PROC_F_H2C;
                         note.push_str(&format!(
                             " (and {}'s HTTP/2 client streams)",
                             libs.join(", ")

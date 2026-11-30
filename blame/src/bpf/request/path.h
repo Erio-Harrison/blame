@@ -89,16 +89,10 @@ static __always_inline u64 path_sum(const struct unit_path *p, u64 from, u64 to)
  * `clip` on (when it began to wait), and from when the data `src` read last
  * had all arrived.
  */
-static __always_inline void path_inherit(struct unit_path *dst, const struct unit_path *src, u64 clip,
-					u64 over)
+static __always_inline void path_inherit(struct unit_path *dst, const struct unit_path *src, u64 clip)
 {
-	/* `over`: when the data it was woken for arrived, where known better than `src` knows. */
-	if (over) {
-		if (over > clip)
-			clip = over;
-	} else if (src->data_clip > clip) {
+	if (src->data_clip > clip)
 		clip = src->data_clip;
-	}
 	dst->n = 0;
 #pragma unroll
 	for (int i = 0; i < PATH_IVLS; i++) {
@@ -211,7 +205,7 @@ static __always_inline void path_park(const struct unit_key *unit, u64 now, u64 
  */
 static __always_inline struct unit_path *path_wake(const struct unit_key *wakee,
 						   const struct unit_key *waker,
-						   const struct carrier *cr, u64 now, u64 over)
+						   const struct carrier *cr, u64 now)
 {
 	struct unit_path *p = path_of(wakee, false), *w;
 
@@ -221,7 +215,7 @@ static __always_inline struct unit_path *path_wake(const struct unit_key *wakee,
 	if (waker && waker->kind) {
 		w = path_of(waker, false);
 		if (w)
-			path_inherit(p, w, p->park_ns, over);
+			path_inherit(p, w, p->park_ns);
 		else
 			p->n = 0;
 	} else if (cr) {

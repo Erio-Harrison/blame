@@ -228,7 +228,7 @@ static __always_inline void go_run_path(struct carrier *cr, const struct unit_ke
 	u8 why;
 
 	if (p && p->park_ns && !p->woken_ns)
-		path_wake(unit, NULL, cr, now, 0);
+		path_wake(unit, NULL, cr, now);
 	p = path_run(unit, now, &woken);
 	if (!p || !woken)
 		return;
@@ -300,7 +300,7 @@ static __always_inline int go_grpc_client_frame(struct pt_regs *ctx, bool header
 		f = f ? user_u64(f) : 0;
 	if (!f || !goid || !cr->rs_rd_sk || cr->rs_rd_unit.kind != UNIT_GOROUTINE || cr->rs_rd_unit.id != goid)
 		return 0;
-	h2c_handle(cr, cr->rs_rd_sk, (u32)user_u64(f + 8) & 0x7fffffff, goid);
+	h2c_handle(&cr->rs_rd_unit, cr->rs_rd_sk, (u32)user_u64(f + 8) & 0x7fffffff);
 	return 0;
 }
 

@@ -188,6 +188,11 @@ struct proc_cfg {
  * (GO_TLS_CALLS), and a socket call made inside one shows its connection.
  */
 #define PROC_F_GO_TLS 64
+/*
+ * Go's HTTP/2 clients are probed where they handle a stream's frame
+ * (request/h2c.h): a client connection is followed from its preface on.
+ */
+#define PROC_F_H2C 128
 
 enum {
 	GRPC_ID_NONE = 0,
@@ -557,7 +562,21 @@ enum counter {
 	 */
 	TLS_UNREAD = 39,
 	TLS_KERNEL = 40,
-	COUNTER_MAX = 41,
+	/*
+	 * Reads of an HTTP/2 client connection followed by stream (request/h2c.h)
+	 * whose frames were not all placed: out of step with its frames (a frame
+	 * header cut between reads, more frames than are walked, attached in the
+	 * middle). Until it is in step again, its streams' waits are cut at the
+	 * read's latest arrival.
+	 */
+	H2C_UNSYNCED = 41,
+	/*
+	 * Frames such a client handled whose arrival was not known (the read
+	 * that brought them was not walked): the wait it ends is cut at the
+	 * read's latest arrival, short of the frame's own.
+	 */
+	H2C_UNPLACED = 42,
+	COUNTER_MAX = 43,
 };
 
 struct runq_hist {

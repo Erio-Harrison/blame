@@ -138,8 +138,7 @@ int up_go_ready(struct pt_regs *ctx)
 	if (by)
 		waker = goroutine(cr->unit.tgid, by);
 	/* Timers and the like: no unit woke it, and no socket. */
-	path_wake(&wakee, by ? &waker : NULL, NULL, bpf_ktime_get_boot_ns(),
-		  by && by == cr->h2c_goid ? cr->h2c_clip : 0);
+	path_wake(&wakee, by ? &waker : NULL, NULL, bpf_ktime_get_boot_ns());
 	return 0;
 }
 
@@ -173,7 +172,7 @@ int up_go_inject(struct pt_regs *ctx)
 		if (!goid)
 			break;
 		wakee = goroutine(cr->unit.tgid, goid);
-		path_wake(&wakee, NULL, cr, now, 0);
+		path_wake(&wakee, NULL, cr, now);
 		g = user_u64(g + cr->rt.go_g_goid + 8);
 	}
 	return 0;

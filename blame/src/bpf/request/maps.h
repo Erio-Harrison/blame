@@ -318,14 +318,6 @@ struct carrier {
 	/* The socket of the unit's last socket call that did something (0: none since it came on). */
 	u64 last_sk;
 	/*
-	 * Go's HTTP/2 clients (grpc-go, net/http): the goroutine reading a
-	 * connection handles a stream's frame, whose data had all arrived by
-	 * h2c_clip (request/h2c.h); what it wakes meanwhile waited for that.
-	 * 0: none.
-	 */
-	u64 h2c_clip;
-	u64 h2c_goid;
-	/*
 	 * OpenMP (runtime/omp.h): the thread whose team it was last seen working
 	 * in (0: none), and whether it is inside a piece of that team's work now.
 	 */
@@ -771,7 +763,7 @@ struct {
  * stream's data arrived.
  */
 #define H2C_ARR 16
-#define H2C_FRAMES 64
+#define H2C_FRAMES 4096
 
 struct h2c {
 	u64 arr_t[H2C_ARR];
@@ -781,7 +773,17 @@ struct h2c {
 	u32 skip;
 	/* In step with its frames. */
 	u8 synced;
-	u8 _pad[7];
+	/* The walk's last DATA/HEADERS/CONTINUATION frame so far was of stream last_sid. */
+	u8 last;
+	u8 _pad[2];
+	u32 last_sid;
+	u32 _pad2;
+	/*
+	 * Bumped by every read whose frames were not all placed: a stream's
+	 * place from before it may be older than its frame that read brought.
+	 * Random to begin with (h2c_new).
+	 */
+	u32 gen;
 	/* The first arrival since the last read (0: none). */
 	u64 first_ns;
 };
@@ -793,18 +795,35 @@ struct {
 	__type(value, struct h2c);
 } H2C_CONNS SEC(".maps");
 
-/* A stream of such a connection: where in the byte stream its latest DATA or HEADERS frame ends. */
+/* Where a new struct h2c is made: too big for the stack of the calls that make one. */
+struct {
+	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, u32);
+	__type(value, struct h2c);
+} H2C_NEW SEC(".maps");
+
+/*
+ * A stream of such a connection: where in the byte stream its latest DATA,
+ * HEADERS or CONTINUATION frame ends, placed while the connection's gen was
+ * `gen`.
+ */
 struct h2c_key {
 	u64 sk;
 	u32 sid;
 	u32 _pad;
 };
 
+struct h2c_place {
+	u32 end;
+	u32 gen;
+};
+
 struct {
 	__uint(type, BPF_MAP_TYPE_LRU_HASH);
 	__uint(max_entries, 65536);
 	__type(key, struct h2c_key);
-	__type(value, u32);
+	__type(value, struct h2c_place);
 } H2C_STREAMS SEC(".maps");
 
 /* Every unit of a runtime whose processes have PROC_F_PARK: its path (request/path.h). */
