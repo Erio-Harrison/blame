@@ -1797,6 +1797,50 @@ PY
     }
     gc_case go-gc "$WORK/go_truth"
     hog_case go-hogs "$WORK/go_truth"
+    # The same short of CPU, the backend called over one HTTP/2 connection
+    # all requests share (grpc-go's client, then net/http's): one goroutine
+    # reads the answers of many calls at once, some of which came earlier.
+    # Each request's waker_cpu counts from when its own stream's data
+    # arrived, not the read's first or last arrival: it is most of what the
+    # request waited past the backend, and never time the backend took.
+    # (Cut at the read's last arrival instead, it was 87% for grpc-go and
+    # 38% for net/http; at the first, it counts the backend's time.)
+    h2_case() {
+        local name=$1 mode=$2 lib=$3 hog_cpu=$(( $(nproc) - 1 ))
+        spawn taskset -c "0-$(( hog_cpu - 1 ))" "${@:4}" "$BACKEND_PORT" "$WORK/h_$name.back"
+        spawn env GOMAXPROCS=1 taskset -c "$hog_cpu" "$WORK/h2_front" "$mode" "$PORT" "$BACKEND_PORT" "$WORK/h_$name.front"
+        SERVER_PID="${_TRACKED[-1]}"
+        spawn taskset -c "$hog_cpu" sh -c 'while :; do :; done'
+        spawn taskset -c "$hog_cpu" sh -c 'while :; do :; done'
+        sleep 0.5
+        if ! start_agent "$WORK/h_$name.log" --pid "$SERVER_PID" --deep; then
+            stop_servers
+            return
+        fi
+        HTTP_LOAD_TRACE=1 load 16 "$DUR" 0 "/c?cpu=300&d=500"
+        stop_agent
+        stop_servers
+        grep -q "^blame: pid $SERVER_PID: .*why goroutines park followed (and [^)]*$lib[^)]*HTTP/2 client streams)" "$WORK/h_$name.log" \
+            && ok "$name: says it follows $lib's HTTP/2 client streams" \
+            || bad "$name: $(grep '^blame: pid' "$WORK/h_$name.log")"
+        run_checker CHECK "$WORKLOADS/h2_chain_check.py" "$WORK/h_$name.front" "$WORK/h_$name.back" "$WORK/h_$name.log"
+        [[ -n "$CHECK" ]] || return
+        note "$CHECK"
+        (( $(val n) > 500 )) && ge "$(val explained_pct)" 93 \
+            && ok "$name: what woke it waiting for a CPU is most of the wait past the backend ($(val explained_pct)% of $(val after_us)us, $(val n) requests)" \
+            || bad "$name: waker_cpu + late $(val explained_pct)% of $(val after_us)us past the backend, $(val n) requests"
+        (( $(val over) * 1000 <= $(val n) )) \
+            && ok "$name: none of it is time the backend took ($(val over) of $(val n) over)" \
+            || bad "$name: $(val over) of $(val n) requests counted time the backend took"
+    }
+    if (cd "$SCN_DIR/../tools/grpc_go_truth" \
+        && GOTOOLCHAIN=local "$PK_GO" build -o "$WORK/h2_front" ./front \
+        && GOTOOLCHAIN=local "$PK_GO" build -o "$WORK/h2_grpc_back" ./server) 2>"$WORK/h2_build.log"; then
+        h2_case h2-grpc grpc grpc-go "$WORK/h2_grpc_back"
+        h2_case h2-http http net/http "$WORK/h2_front" back
+    else
+        bad "h2: the test servers did not build: $(tail -1 "$WORK/h2_build.log")"
+    fi
     if (cd "$SCN_DIR/../tools/go_truth" && GOTOOLCHAIN=local "$PK_GO" build -gcflags=all=-l -o "$WORK/go_truth_noinline" .); then
         gc_case go-gc-noinline "$WORK/go_truth_noinline"
     else
