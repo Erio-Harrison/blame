@@ -85,7 +85,7 @@ int up_go_park(struct pt_regs *ctx)
 	else
 		why = kind && *kind < PARK_MAX ? *kind : PARK_OTHER;
 	unit_off(cr, now, why);
-	path_park(&cr->unit, now, cr->would_block ? cr->wb_sk : 0, false);
+	path_park(&cr->unit, now, cr->would_block ? cr->wb_sk : 0, false, why == PARK_GC);
 	unit = cr->unit;
 	unit.kind = UNIT_RUNTIME;
 	unit.id = 0;

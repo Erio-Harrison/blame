@@ -12,7 +12,7 @@
 ///
 /// The agent rejects records carrying a version it does not know rather than
 /// reinterpreting their bytes. Bump this on any layout change.
-pub const EVENT_VERSION: u16 = 4;
+pub const EVENT_VERSION: u16 = 5;
 
 /// Length of a `comm` string, matching the kernel's `TASK_COMM_LEN`.
 pub const COMM_LEN: usize = 16;
@@ -189,7 +189,7 @@ pub const PROC_F_H2C: u8 = 128;
 /// waited for was there, and what had to wake the unit waited to be run or
 /// for a CPU. `late`, Go's and tokio's: the data was there, and the runtime
 /// had not looked for it yet.
-pub const PARKED: [&str; 11] = [
+pub const PARKED: [&str; 12] = [
     "runnable",
     "channel",
     "sync",
@@ -201,6 +201,7 @@ pub const PARKED: [&str; 11] = [
     "blocking",
     "waker_cpu",
     "late",
+    "waker_gc",
 ];
 
 pub const GRPC_ID_NONE: u8 = 0;
@@ -383,6 +384,9 @@ pub struct RequestEvent {
     /// Of the same: the runtime's thread that would pass the data on (Go's
     /// netpoll, tokio's I/O driver) had not looked for it yet.
     pub parked_busy_ns: u64,
+    /// Of the same: what had to wake it was itself stopped for the garbage
+    /// collector (Go).
+    pub parked_waker_gc_ns: u64,
 }
 
 /// Bytes of an HTTP/2 header block carried by one event.
@@ -813,7 +817,7 @@ const _: () = {
     assert!(offset_of!(ProcCfg, tokio_task_id) == 12);
     assert!(size_of::<UnitKey>() == 16);
     assert!(offset_of!(UnitKey, id) == 8);
-    assert!(size_of::<RequestEvent>() == 504);
+    assert!(size_of::<RequestEvent>() == 512);
     assert!(offset_of!(RequestEvent, parked_task_ns) == 472);
     assert!(offset_of!(RequestEvent, trace) == 456);
     assert!(offset_of!(RequestEvent, before_handler_ns) == 440);
@@ -903,7 +907,7 @@ impl RequestEvent {
 
     /// Why the request's own goroutine or task was on no thread, by
     /// [`PARKED`].
-    pub fn parked(&self) -> [u64; 11] {
+    pub fn parked(&self) -> [u64; 12] {
         let p = self.parked_ns;
         [
             p[0],
@@ -917,6 +921,7 @@ impl RequestEvent {
             self.parked_blocking_ns,
             self.parked_waker_ns,
             self.parked_busy_ns,
+            self.parked_waker_gc_ns,
         ]
     }
 
