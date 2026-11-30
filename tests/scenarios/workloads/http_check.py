@@ -255,7 +255,7 @@ def main():
                 truth_ns = w[field]
                 kernel_ns = k.get(f"parked_{name}_ns", 0)
                 if truth_ns:
-                    why[name].append((kernel_ns + (after if len(kinds) == 1 else 0), truth_ns))
+                    why[name].append((kernel_ns + (after if kinds == [name] else 0), truth_ns))
                 else:
                     why_wrong += kernel_ns
             # A call to a backend that takes NET_FLOOR_US itself: the reason's
