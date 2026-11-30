@@ -340,6 +340,8 @@ static __always_inline int call_exit(struct trace_event_raw_sys_exit *ctx, u8 nr
 	/* An HTTP/2 client's connection (request/h2c.h): where its frames are. */
 	if (nr <= NR_RECVMSG && (cr->rt.flags & PROC_F_PARK) && d.nseg == 1 && d.base[0] && d.len[0] == ret)
 		h2c_read((u64)sk, d.base[0], (u32)ret);
+	else if (nr > NR_RECVMSG && (cr->rt.flags & PROC_F_H2C) && d.nseg && d.base[0])
+		h2c_wrote((u64)sk, d.base[0], d.len[0]);
 	on_data(sk, cr, nr <= NR_RECVMSG, &d, plain);
 	return 0;
 }

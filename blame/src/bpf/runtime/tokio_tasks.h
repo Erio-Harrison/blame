@@ -322,11 +322,11 @@ int up_tokio_wake(struct pt_regs *ctx)
 	p = NULL;
 	if (cr && (cr->rt.flags & PROC_F_PARK)) {
 		if (cr->drv == DRV_IO)
-			p = path_wake(&unit, NULL, cr, now, 0);
+			p = path_wake(&unit, NULL, cr, now);
 		else if (!cr->drv && cr->unit.kind == UNIT_TOKIO_TASK && cr->unit.id)
-			p = path_wake(&unit, &cr->unit, NULL, now, 0);
+			p = path_wake(&unit, &cr->unit, NULL, now);
 		else
-			p = path_wake(&unit, NULL, NULL, now, 0);
+			p = path_wake(&unit, NULL, NULL, now);
 	}
 	b = bpf_map_lookup_elem(&UNIT_BINDING, &unit);
 	/* Only a request's own task, while it is off every thread. */

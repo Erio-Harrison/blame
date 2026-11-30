@@ -168,6 +168,14 @@ pub(super) fn kernel_line(counters: &Counters) -> String {
             render_counter(counters, Counter::TlsKernel)
         );
     }
+    // Only where an HTTP/2 client's streams were not all placed.
+    if counters.get(Counter::H2cUnsynced) > 0 || counters.get(Counter::H2cUnplaced) > 0 {
+        line += &format!(
+            "  {}  {}",
+            render_counter(counters, Counter::H2cUnsynced),
+            render_counter(counters, Counter::H2cUnplaced)
+        );
+    }
     line
 }
 
