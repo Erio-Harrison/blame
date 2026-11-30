@@ -599,10 +599,12 @@ pub enum Counter {
     /// Frames such a client handled whose arrival was not known: the wait
     /// they end is cut at the read's latest arrival, short of their own.
     H2cUnplaced = 42,
+    /// HTTP/2 client connections followed by stream.
+    H2cFollowed = 43,
 }
 
 /// Number of slots in the counter array.
-pub const COUNTER_MAX: u32 = 43;
+pub const COUNTER_MAX: u32 = 44;
 
 impl Counter {
     pub const ALL: [Self; COUNTER_MAX as usize] = [
@@ -649,6 +651,7 @@ impl Counter {
         Self::TlsKernel,
         Self::H2cUnsynced,
         Self::H2cUnplaced,
+        Self::H2cFollowed,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -696,6 +699,7 @@ impl Counter {
             Self::TlsKernel => "tls_kernel",
             Self::H2cUnsynced => "h2c_unsynced",
             Self::H2cUnplaced => "h2c_unplaced",
+            Self::H2cFollowed => "h2c_followed",
         }
     }
 
@@ -719,6 +723,7 @@ impl Counter {
             | Self::OmpTeamIdleCpuNs
             | Self::TlsFollowed
             | Self::TlsKernel
+            | Self::H2cFollowed
             | Self::HelperLateNs => false,
             Self::RingbufFull
             | Self::FilenameTruncated
