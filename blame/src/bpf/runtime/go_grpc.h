@@ -222,8 +222,10 @@ static __always_inline void go_request_fields(struct pt_regs *ctx, const struct 
 static __always_inline void go_run_path(struct carrier *cr, const struct unit_key *unit, u64 now)
 {
 	struct unit_path *p = path_of(unit, false);
+	struct req_state *req;
 	struct binding *b;
 	u64 woken;
+	u8 why;
 
 	if (p && p->park_ns && !p->woken_ns)
 		path_wake(unit, NULL, cr, now);
@@ -234,7 +236,18 @@ static __always_inline void go_run_path(struct carrier *cr, const struct unit_ke
 	if (!b || b->source == SRC_SPAWN || !b->off_ns || woken <= b->off_ns ||
 	    b->off_why == PARK_QUEUE || b->off_why == PARK_GC)
 		return;
-	b->off_ns += path_waker(bpf_map_lookup_elem(&REQ_TABLE, &b->req_id), p, b->off_ns, woken);
+	req = bpf_map_lookup_elem(&REQ_TABLE, &b->req_id);
+	b->off_ns += path_waker(req, p, b->off_ns, woken);
+	/*
+	 * Woken for data that had arrived (its arrival is known): its wait to be
+	 * run since is its process not getting to it either, not its reason's.
+	 */
+	why = b->off_why;
+	if (req && p->data_clip && now > woken && b->off_ns <= woken && why < PARK_MAX) {
+		__sync_fetch_and_add(&req->park[PARK_BUSY], now - woken);
+		__sync_fetch_and_add(&req->park[why], woken - b->off_ns);
+		b->off_ns = now;
+	}
 }
 
 SEC("uprobe")

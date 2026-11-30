@@ -151,7 +151,7 @@ pub struct Stats {
     pub spawned_other_ns: u64,
     /// Go, following why goroutines park: the handlers' time on no thread,
     /// by why (`blame_common::PARKED`).
-    pub parked_ns: [u64; 10],
+    pub parked_ns: [u64; 11],
 }
 
 impl Default for Stats {
@@ -183,7 +183,7 @@ impl Default for Stats {
             spawned_disk_ns: 0,
             spawned_memory_ns: 0,
             spawned_file_service_ns: 0,
-            parked_ns: [0; 10],
+            parked_ns: [0; 11],
             spawned_other_ns: 0,
         }
     }

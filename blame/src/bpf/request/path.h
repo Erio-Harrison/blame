@@ -105,6 +105,13 @@ static __always_inline void path_inherit(struct unit_path *dst, const struct uni
 		path_add(dst, f, src->to[i]);
 	}
 	dst->data_clip = clip;
+#pragma unroll
+	for (int i = 0; i < 2; i++) {
+		u64 f = src->bfrom[i] > clip ? src->bfrom[i] : clip;
+
+		dst->bfrom[i] = src->bto[i] > f ? f : 0;
+		dst->bto[i] = src->bto[i] > f ? src->bto[i] : 0;
+	}
 }
 
 /* When the latest data on `sk` arrived, as far as is known (0: not known). */
@@ -123,12 +130,13 @@ static __always_inline u64 sk_arrived(u64 sk)
  * from the socket's latest arrival. Nothing if the socket or its arrival is
  * not known.
  */
-static __always_inline void path_from_thread(struct unit_path *dst, const struct carrier *cr, u64 clip)
+static __always_inline void path_from_thread(struct unit_path *dst, const struct carrier *cr, u64 clip, u64 now)
 {
 	u64 arrived = 0;
 
 	dst->n = 0;
 	dst->data_clip = 0;
+	dst->bfrom[0] = dst->bto[0] = dst->bfrom[1] = dst->bto[1] = 0;
 	if (!dst->parked_sk)
 		return;
 	if (dst->parked_sk == cr->wake_sk) {
@@ -148,6 +156,20 @@ static __always_inline void path_from_thread(struct unit_path *dst, const struct
 		clip = arrived;
 	dst->data_clip = arrived;
 	path_add(dst, cr->rq_from > clip ? cr->rq_from : clip, cr->rq_to);
+	/*
+	 * The rest, from the arrival to now, outside that wait: the runtime had
+	 * not looked for the data yet (its thread ran other units first, or no
+	 * thread was looking). A thread woken by this very socket waited from
+	 * the arrival on: nothing before its wait.
+	 */
+	if (cr->rq_from > clip) {
+		dst->bfrom[0] = clip;
+		dst->bto[0] = cr->rq_from;
+	}
+	if (now > (cr->rq_to > clip ? cr->rq_to : clip)) {
+		dst->bfrom[1] = cr->rq_to > clip ? cr->rq_to : clip;
+		dst->bto[1] = now;
+	}
 }
 
 /*
@@ -190,7 +212,7 @@ static __always_inline struct unit_path *path_wake(const struct unit_key *wakee,
 		else
 			p->n = 0;
 	} else if (cr) {
-		path_from_thread(p, cr, p->park_ns);
+		path_from_thread(p, cr, p->park_ns, now);
 	} else {
 		p->n = 0;
 	}
@@ -221,22 +243,34 @@ static __always_inline struct unit_path *path_run(const struct unit_key *unit, u
 
 /*
  * A request's unit, woken at `woken` after it left its thread at `off`: of
- * that wait, what its waker's path waited for a CPU, which goes to
- * PARK_WAKER (and no longer to the wait's reason).
+ * that wait, what its waker's path waited for a CPU (PARK_WAKER), and what
+ * the runtime had not looked for the data yet (PARK_BUSY). Both are taken
+ * out of the wait's reason: what is returned.
  */
 static __always_inline u64 path_waker(struct req_state *req, const struct unit_path *p, u64 off,
 				      u64 woken)
 {
-	u64 waker;
+	u64 waker, busy = 0;
 
 	if (!req || woken <= off)
 		return 0;
 	waker = path_sum(p, off, woken);
 	if (waker > woken - off)
 		waker = woken - off;
+#pragma unroll
+	for (int i = 0; i < 2; i++) {
+		u64 f = p->bfrom[i] > off ? p->bfrom[i] : off, t = p->bto[i] < woken ? p->bto[i] : woken;
+
+		if (p->bto[i] && t > f)
+			busy += t - f;
+	}
+	if (busy > woken - off - waker)
+		busy = woken - off - waker;
 	if (waker)
 		__sync_fetch_and_add(&req->park[PARK_WAKER], waker);
-	return waker;
+	if (busy)
+		__sync_fetch_and_add(&req->park[PARK_BUSY], busy);
+	return waker + busy;
 }
 
 #endif
