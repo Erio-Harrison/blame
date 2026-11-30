@@ -65,6 +65,10 @@ pub enum ProbeAt {
     /// Go: `runtime.injectglist`, where the goroutines netpoll found ready
     /// are made runnable.
     GoInject,
+    /// A Go HTTP/2 client (grpc-go, net/http) handles a stream's DATA frame.
+    GoH2ClientData,
+    /// A Go HTTP/2 client (grpc-go, net/http) handles a stream's headers.
+    GoH2ClientHeaders,
     /// Go: `runtime.goexit0`, where a goroutine that has returned leaves its thread.
     GoExit,
     /// Rust h2: `server::Peer::convert_poll_message`, with a request's

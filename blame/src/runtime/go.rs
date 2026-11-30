@@ -27,6 +27,32 @@ const FN_GOPARK: &str = "runtime.gopark";
 const FN_SEMACQUIRE1: &str = "runtime.semacquire1";
 const FN_SEMACQUIRE: &str = "runtime.semacquire";
 const FN_READY: &str = "runtime.ready";
+/// HTTP/2 clients whose one goroutine reads a connection and hands each
+/// stream's frames on (request/h2c.h), as (library, DATA handler, HEADERS
+/// handler): grpc-go; net/http's own HTTP/2, in its package from Go 1.27 on
+/// and bundled into net/http before; golang.org/x/net/http2.
+const H2_CLIENT_FRAMES: [(&str, &str, &str); 4] = [
+    (
+        "grpc-go",
+        "google.golang.org/grpc/internal/transport.(*http2Client).handleData",
+        "google.golang.org/grpc/internal/transport.(*http2Client).operateHeaders",
+    ),
+    (
+        "net/http",
+        "net/http/internal/http2.(*clientConnReadLoop).processData",
+        "net/http/internal/http2.(*clientConnReadLoop).processHeaders",
+    ),
+    (
+        "net/http",
+        "net/http.(*http2clientConnReadLoop).processData",
+        "net/http.(*http2clientConnReadLoop).processHeaders",
+    ),
+    (
+        "x/net/http2",
+        "golang.org/x/net/http2.(*clientConnReadLoop).processData",
+        "golang.org/x/net/http2.(*clientConnReadLoop).processHeaders",
+    ),
+];
 const FN_INJECTGLIST: &str = "runtime.injectglist";
 /// Where a goroutine that has returned leaves its thread (see `bpf/runtime/go_park.h`).
 const FN_GOEXIT0: &str = "runtime.goexit0";
@@ -591,6 +617,35 @@ fn follow_spawned(elf: &Elf, minor: u32, found: &mut Inspected, plain_cfg: ProcC
                         at: ProbeAt::GoInject,
                         offset: inject,
                     });
+                    // Which stream's data the goroutine reading
+                    // an HTTP/2 client connection hands on (h2c.h).
+                    let names = H2_CLIENT_FRAMES.map(|(_, d, h)| [d, h]).concat();
+                    let addrs: [Option<u64>; 8] = go_functions(elf, names.try_into().unwrap());
+                    let mut libs: Vec<&str> = Vec::new();
+                    for (i, (lib, _, _)) in H2_CLIENT_FRAMES.iter().enumerate() {
+                        if let (Some(data), Some(hdr)) = (
+                            addrs[2 * i].and_then(|a| go_probe_offset(elf, a)),
+                            addrs[2 * i + 1].and_then(|a| go_probe_offset(elf, a)),
+                        ) {
+                            found.probes.push(Probe {
+                                at: ProbeAt::GoH2ClientData,
+                                offset: data,
+                            });
+                            found.probes.push(Probe {
+                                at: ProbeAt::GoH2ClientHeaders,
+                                offset: hdr,
+                            });
+                            if !libs.contains(lib) {
+                                libs.push(lib);
+                            }
+                        }
+                    }
+                    if !libs.is_empty() {
+                        note.push_str(&format!(
+                            " (and {}'s HTTP/2 client streams)",
+                            libs.join(", ")
+                        ));
+                    }
                 }
                 _ => note.push_str(
                     " (what woke them not: runtime.ready or runtime.injectglist not found)",

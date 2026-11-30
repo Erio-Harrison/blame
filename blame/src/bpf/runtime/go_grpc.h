@@ -228,7 +228,7 @@ static __always_inline void go_run_path(struct carrier *cr, const struct unit_ke
 	u8 why;
 
 	if (p && p->park_ns && !p->woken_ns)
-		path_wake(unit, NULL, cr, now);
+		path_wake(unit, NULL, cr, now, 0);
 	p = path_run(unit, now, &woken);
 	if (!p || !woken)
 		return;
@@ -274,6 +274,46 @@ int up_go_execute(struct pt_regs *ctx)
 	/* Its memory names the goroutine a few instructions from here (units.h). */
 	cr->go_execute_pc = go_probe_pc(ctx);
 	return 0;
+}
+
+/*
+ * A Go HTTP/2 client handles a frame (request/h2c.h): grpc-go's
+ * (*http2Client).handleData(f *http2.DataFrame) and operateHeaders(frame
+ * *http2.MetaHeadersFrame), net/http's (*clientConnReadLoop).processData and
+ * processHeaders (the same frame types), in the goroutine reading the
+ * connection, which made the last read on its thread. The stream id is at 8 in the frame header (DataFrame starts with
+ * it; MetaHeadersFrame with a pointer to the HeadersFrame that does).
+ */
+static __always_inline int go_grpc_client_frame(struct pt_regs *ctx, bool headers)
+{
+	struct carrier *cr = carrier_of_current(false);
+	u64 f, goid;
+
+	if (!cr)
+		return 0;
+	carrier_cfg(cr);
+	if (cr->rt.runtime != RT_GO || !(cr->rt.flags & PROC_F_PARK))
+		return 0;
+	goid = go_current_goid(ctx, &cr->rt);
+	f = go_arg(ctx, 1);
+	if (headers)
+		f = f ? user_u64(f) : 0;
+	if (!f || !goid || !cr->rs_rd_sk || cr->rs_rd_unit.kind != UNIT_GOROUTINE || cr->rs_rd_unit.id != goid)
+		return 0;
+	h2c_handle(cr, cr->rs_rd_sk, (u32)user_u64(f + 8) & 0x7fffffff, goid);
+	return 0;
+}
+
+SEC("uprobe")
+int up_go_h2c_data(struct pt_regs *ctx)
+{
+	return go_grpc_client_frame(ctx, false);
+}
+
+SEC("uprobe")
+int up_go_h2c_hdr(struct pt_regs *ctx)
+{
+	return go_grpc_client_frame(ctx, true);
 }
 
 SEC("uprobe")
