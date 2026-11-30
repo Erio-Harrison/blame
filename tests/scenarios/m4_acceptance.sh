@@ -1806,12 +1806,16 @@ PY
     # (Cut at the read's last arrival instead, it was 87% for grpc-go and
     # 38% for net/http; at the first, it counts the backend's time.)
     #
-    # h2_case NAME MODE LIB CONNS QUERY [MOST] -- BACKEND...: MOST, the
-    # share of the wait past the backend waker_cpu + late must explain (none
-    # asked: the backend sends the headers first, and the request's wait
+    # h2_case NAME MODE LIB CONNS QUERY MOST -- BACKEND...: MOST, the share
+    # of the wait past the backend waker_cpu + late must explain; "" for
+    # none (the backend sends the headers first, and the request's wait
     # between them and the body is its own).
     h2_case() {
         local name=$1 mode=$2 lib=$3 conns=$4 query=$5 most=$6 hog_cpu=$(( $(nproc) - 1 ))
+        if [[ $# -lt 8 || $7 != -- ]]; then
+            bad "$name: h2_case called wrong: $*"
+            return
+        fi
         shift 7
         spawn taskset -c "0-$(( hog_cpu - 1 ))" "$@" "$BACKEND_PORT" "$WORK/h_$name.back"
         spawn env GOMAXPROCS=1 taskset -c "$hog_cpu" "$WORK/h2_front" "$mode" "$PORT" "$BACKEND_PORT" "$WORK/h_$name.front"
@@ -1832,6 +1836,10 @@ PY
         run_checker CHECK "$WORKLOADS/h2_chain_check.py" "$WORK/h_$name.front" "$WORK/h_$name.back" "$WORK/h_$name.log"
         [[ -n "$CHECK" ]] || return
         note "$CHECK"
+        # Every call the front made is a request blame reported, by its trace id.
+        (( $(val calls) > 500 && $(val n) * 100 >= $(val calls) * 99 )) \
+            && ok "$name: the calls are its requests ($(val n) of $(val calls) joined)" \
+            || bad "$name: $(val n) of $(val calls) calls joined to a request"
         if [[ -n "$most" ]]; then
             (( $(val n) > 500 )) && ge "$(val explained_pct)" "$most" \
                 && ok "$name: what woke it waiting for a CPU is most of the wait past the backend ($(val explained_pct)% of $(val after_us)us, $(val n) requests)" \
@@ -1840,14 +1848,17 @@ PY
         (( $(val n) > 500 && $(val over) * 1000 <= $(val n) )) \
             && ok "$name: none of it is time the backend took ($(val over) of $(val n) over)" \
             || bad "$name: $(val over) of $(val n) requests counted time the backend took"
-        # Every read of the connection walked to its end, every frame the
-        # client handled placed (a few at the start, read before it was followed).
-        local unsynced unplaced
+        # The connection followed from its preface, every read of it walked
+        # to its end, every frame the client handled placed (a handful at
+        # most). Counters that are not printed fail: they are not zero.
+        local followed unsynced unplaced
+        followed=$(kernel_counter "$WORK/h_$name.log" h2c_followed)
         unsynced=$(kernel_counter "$WORK/h_$name.log" h2c_unsynced)
         unplaced=$(kernel_counter "$WORK/h_$name.log" h2c_unplaced)
-        (( ${unsynced:-0} == 0 && ${unplaced:-0} * 100 <= $(val n) )) \
-            && ok "$name: every frame's arrival is known (h2c_unplaced=${unplaced:-0})" \
-            || bad "$name: h2c_unsynced=${unsynced:-0} h2c_unplaced=${unplaced:-0} of $(val n) requests"
+        isnum "$followed" && isnum "$unsynced" && isnum "$unplaced" \
+            && (( followed > 0 && unsynced == 0 && unplaced * 100 <= $(val n) )) \
+            && ok "$name: every frame's arrival is known (h2c_followed=$followed h2c_unplaced=$unplaced)" \
+            || bad "$name: h2c_followed=${followed:-none} h2c_unsynced=${unsynced:-none} h2c_unplaced=${unplaced:-none} of $(val n) requests"
     }
     if (cd "$SCN_DIR/../tools/grpc_go_truth" \
         && GOTOOLCHAIN=local "$PK_GO" build -o "$WORK/h2_front" ./front \
