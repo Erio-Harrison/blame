@@ -8,11 +8,15 @@
 //	front back PORT LOGFILE                an h2c server
 //
 // Query parameters of the front: cpu=US spin before the call, d=US what the
-// backend sleeps. The request's traceparent is passed on. On SIGTERM or
+// backend sleeps; to `front back`, hd=US: send the response's headers first,
+// then sleep that long before the body, and size=N: the body's length. The
+// request's traceparent is passed on. On SIGTERM or
 // SIGINT each role writes one line per request (CLOCK_BOOTTIME ns):
 //
-//	C <trace id> <call start> <call end>         the front
-//	T <trace id> <handler start> <handler end>   the h2c backend
+//	C <trace id> <call start> <call end> <headers>   the front (headers: when
+//	                                                 the response's headers were in)
+//	T <trace id> <handler start> <handler end>       the h2c backend
+//	H <trace id> <headers sent>                      the h2c backend, with hd=
 package main
 
 import (
@@ -96,14 +100,25 @@ func main() {
 			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				t0 := boot()
 				time.Sleep(time.Duration(param(r, "d")) * time.Microsecond)
-				w.Write([]byte("ok"))
+				if hd := param(r, "hd"); hd > 0 {
+					w.WriteHeader(200)
+					w.(http.Flusher).Flush()
+					record("H %s %d\n", traceOf(r.Header.Get("traceparent")), boot())
+					time.Sleep(time.Duration(hd) * time.Microsecond)
+				}
+				if n := param(r, "size"); n > 0 {
+					w.Write([]byte(strings.Repeat("y", n)))
+				} else {
+					w.Write([]byte("ok"))
+				}
 				record("T %s %d %d\n", traceOf(r.Header.Get("traceparent")), t0, boot())
 			})}
 		fmt.Fprintln(os.Stderr, srv.ListenAndServe())
 		os.Exit(1)
 	}
 	backend := "127.0.0.1:" + os.Args[3]
-	var call func(tp string, us int) error
+	// Returns when the response's headers were in.
+	var call func(tp string, r *http.Request) (int64, error)
 	switch os.Args[1] {
 	case "grpc":
 		cc, err := grpc.NewClient(backend, grpc.WithTransportCredentials(insecure.NewCredentials()))
@@ -111,27 +126,29 @@ func main() {
 			panic(err)
 		}
 		co := grpc.ForceCodec(raw{})
-		call = func(tp string, us int) error {
+		call = func(tp string, r *http.Request) (int64, error) {
 			ctx := context.Background()
 			if tp != "" {
 				ctx = metadata.AppendToOutgoingContext(ctx, "traceparent", tp)
 			}
-			msg, rep := []byte("0,"+strconv.Itoa(us)+",0,0"), []byte(nil)
-			return cc.Invoke(ctx, "/x.S/U", &msg, &rep, co)
+			msg, rep := []byte("0,"+strconv.Itoa(param(r, "d"))+",0,0"), []byte(nil)
+			err := cc.Invoke(ctx, "/x.S/U", &msg, &rep, co)
+			return boot(), err
 		}
 	case "http":
 		cl := &http.Client{Transport: &http.Transport{Protocols: &h2c}}
-		call = func(tp string, us int) error {
-			req, _ := http.NewRequest("GET", "http://"+backend+"/b?d="+strconv.Itoa(us), nil)
+		call = func(tp string, r *http.Request) (int64, error) {
+			req, _ := http.NewRequest("GET", "http://"+backend+"/b?"+r.URL.RawQuery, nil)
 			if tp != "" {
 				req.Header.Set("traceparent", tp)
 			}
 			resp, err := cl.Do(req)
 			if err != nil {
-				return err
+				return 0, err
 			}
+			h := boot()
 			io.Copy(io.Discard, resp.Body)
-			return resp.Body.Close()
+			return h, resp.Body.Close()
 		}
 	default:
 		fmt.Fprintln(os.Stderr, "front: grpc, http or back")
@@ -143,13 +160,13 @@ func main() {
 		}
 		tp := r.Header.Get("traceparent")
 		t0 := boot()
-		err := call(tp, param(r, "d"))
+		h, err := call(tp, r)
 		t1 := boot()
 		if err != nil {
 			http.Error(w, err.Error(), 500)
 			return
 		}
-		record("C %s %d %d\n", traceOf(tp), t0, t1)
+		record("C %s %d %d %d\n", traceOf(tp), t0, t1, h)
 		w.Write([]byte("ok"))
 	})
 	fmt.Fprintln(os.Stderr, http.ListenAndServe("127.0.0.1:"+os.Args[2], nil))

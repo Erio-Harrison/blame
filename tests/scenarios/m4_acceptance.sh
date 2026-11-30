@@ -1805,9 +1805,15 @@ PY
     # request waited past the backend, and never time the backend took.
     # (Cut at the read's last arrival instead, it was 87% for grpc-go and
     # 38% for net/http; at the first, it counts the backend's time.)
+    #
+    # h2_case NAME MODE LIB CONNS QUERY [MOST] -- BACKEND...: MOST, the
+    # share of the wait past the backend waker_cpu + late must explain (none
+    # asked: the backend sends the headers first, and the request's wait
+    # between them and the body is its own).
     h2_case() {
-        local name=$1 mode=$2 lib=$3 hog_cpu=$(( $(nproc) - 1 ))
-        spawn taskset -c "0-$(( hog_cpu - 1 ))" "${@:4}" "$BACKEND_PORT" "$WORK/h_$name.back"
+        local name=$1 mode=$2 lib=$3 conns=$4 query=$5 most=$6 hog_cpu=$(( $(nproc) - 1 ))
+        shift 7
+        spawn taskset -c "0-$(( hog_cpu - 1 ))" "$@" "$BACKEND_PORT" "$WORK/h_$name.back"
         spawn env GOMAXPROCS=1 taskset -c "$hog_cpu" "$WORK/h2_front" "$mode" "$PORT" "$BACKEND_PORT" "$WORK/h_$name.front"
         SERVER_PID="${_TRACKED[-1]}"
         spawn taskset -c "$hog_cpu" sh -c 'while :; do :; done'
@@ -1817,7 +1823,7 @@ PY
             stop_servers
             return
         fi
-        HTTP_LOAD_TRACE=1 load 16 "$DUR" 0 "/c?cpu=300&d=500"
+        HTTP_LOAD_TRACE=1 load "$conns" "$DUR" 0 "$query"
         stop_agent
         stop_servers
         grep -q "^blame: pid $SERVER_PID: .*why goroutines park followed (and [^)]*$lib[^)]*HTTP/2 client streams)" "$WORK/h_$name.log" \
@@ -1826,18 +1832,32 @@ PY
         run_checker CHECK "$WORKLOADS/h2_chain_check.py" "$WORK/h_$name.front" "$WORK/h_$name.back" "$WORK/h_$name.log"
         [[ -n "$CHECK" ]] || return
         note "$CHECK"
-        (( $(val n) > 500 )) && ge "$(val explained_pct)" 93 \
-            && ok "$name: what woke it waiting for a CPU is most of the wait past the backend ($(val explained_pct)% of $(val after_us)us, $(val n) requests)" \
-            || bad "$name: waker_cpu + late $(val explained_pct)% of $(val after_us)us past the backend, $(val n) requests"
-        (( $(val over) * 1000 <= $(val n) )) \
+        if [[ -n "$most" ]]; then
+            (( $(val n) > 500 )) && ge "$(val explained_pct)" "$most" \
+                && ok "$name: what woke it waiting for a CPU is most of the wait past the backend ($(val explained_pct)% of $(val after_us)us, $(val n) requests)" \
+                || bad "$name: waker_cpu + late $(val explained_pct)% of $(val after_us)us past the backend, $(val n) requests"
+        fi
+        (( $(val n) > 500 && $(val over) * 1000 <= $(val n) )) \
             && ok "$name: none of it is time the backend took ($(val over) of $(val n) over)" \
             || bad "$name: $(val over) of $(val n) requests counted time the backend took"
+        # Every read of the connection walked to its end, every frame the
+        # client handled placed (a few at the start, read before it was followed).
+        local unsynced unplaced
+        unsynced=$(kernel_counter "$WORK/h_$name.log" h2c_unsynced)
+        unplaced=$(kernel_counter "$WORK/h_$name.log" h2c_unplaced)
+        (( ${unsynced:-0} == 0 && ${unplaced:-0} * 100 <= $(val n) )) \
+            && ok "$name: every frame's arrival is known (h2c_unplaced=${unplaced:-0})" \
+            || bad "$name: h2c_unsynced=${unsynced:-0} h2c_unplaced=${unplaced:-0} of $(val n) requests"
     }
     if (cd "$SCN_DIR/../tools/grpc_go_truth" \
         && GOTOOLCHAIN=local "$PK_GO" build -o "$WORK/h2_front" ./front \
         && GOTOOLCHAIN=local "$PK_GO" build -o "$WORK/h2_grpc_back" ./server) 2>"$WORK/h2_build.log"; then
-        h2_case h2-grpc grpc grpc-go "$WORK/h2_grpc_back"
-        h2_case h2-http http net/http "$WORK/h2_front" back
+        h2_case h2-grpc grpc grpc-go 16 "/c?cpu=300&d=500" 93 -- "$WORK/h2_grpc_back"
+        h2_case h2-http http net/http 16 "/c?cpu=300&d=500" 93 -- "$WORK/h2_front" back
+        # 128 calls in flight, the headers of each answer sent 3 ms before
+        # its body: a read of the connection brings the frames of a hundred
+        # streams and more, the body of each in a later read than its headers.
+        h2_case h2-http-many http net/http 128 "/c?cpu=50&d=500&hd=3000" "" -- "$WORK/h2_front" back
     else
         bad "h2: the test servers did not build: $(tail -1 "$WORK/h2_build.log")"
     fi
