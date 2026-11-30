@@ -461,6 +461,11 @@ struct unit_path {
 	 */
 	u8 sk_guess;
 	u8 _pad[6];
+	/*
+	 * The socket it read last (0: none seen). Its own, not its thread's:
+	 * it may go on on another thread before it acts on what it read.
+	 */
+	u64 rd_sk;
 };
 
 /* An HTTP/2 stream in flight: which request it is. */

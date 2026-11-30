@@ -183,6 +183,20 @@ unplaced:
 	bump(H2C_UNSYNCED);
 }
 
+/* A read of `sk` whose bytes are not walked (not one piece that is seen): as one out of step. */
+static __always_inline void h2c_unread(u64 sk)
+{
+	struct h2c *h = bpf_map_lookup_elem(&H2C_CONNS, &sk);
+
+	if (!h)
+		return;
+	h->first_ns = 0;
+	h->synced = 0;
+	h->last = 0;
+	h->gen++;
+	bump(H2C_UNSYNCED);
+}
+
 /*
  * Follow `sk` from here (`synced`: its next read begins with a frame). Its
  * gen begins at random: places of an earlier connection on the same socket
