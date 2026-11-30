@@ -281,12 +281,16 @@ int up_go_execute(struct pt_regs *ctx)
  * (*http2Client).handleData(f *http2.DataFrame) and operateHeaders(frame
  * *http2.MetaHeadersFrame), net/http's (*clientConnReadLoop).processData and
  * processHeaders (the same frame types), in the goroutine reading the
- * connection, which made the last read on its thread. The stream id is at 8 in the frame header (DataFrame starts with
- * it; MetaHeadersFrame with a pointer to the HeadersFrame that does).
+ * connection: the socket that goroutine read last, on whichever thread (it
+ * may have moved to this one since). The stream id is at 8 in the frame
+ * header (DataFrame starts with it; MetaHeadersFrame with a pointer to the
+ * HeadersFrame that does).
  */
 static __always_inline int go_grpc_client_frame(struct pt_regs *ctx, bool headers)
 {
 	struct carrier *cr = carrier_of_current(false);
+	struct unit_key reader;
+	struct unit_path *p;
 	u64 f, goid;
 
 	if (!cr)
@@ -298,9 +302,16 @@ static __always_inline int go_grpc_client_frame(struct pt_regs *ctx, bool header
 	f = go_arg(ctx, 1);
 	if (headers)
 		f = f ? user_u64(f) : 0;
-	if (!f || !goid || !cr->rs_rd_sk || cr->rs_rd_unit.kind != UNIT_GOROUTINE || cr->rs_rd_unit.id != goid)
+	if (!f || !goid)
 		return 0;
-	h2c_handle(&cr->rs_rd_unit, cr->rs_rd_sk, (u32)user_u64(f + 8) & 0x7fffffff);
+	reader = goroutine(cr->unit.tgid, goid);
+	p = path_of(&reader, false);
+	/* Not seen to read since it was followed: nothing of its is cut short either. */
+	if (!p || !p->rd_sk) {
+		bump(H2C_UNPLACED);
+		return 0;
+	}
+	h2c_handle(&reader, p->rd_sk, (u32)user_u64(f + 8) & 0x7fffffff);
 	return 0;
 }
 
