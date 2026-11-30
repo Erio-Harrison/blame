@@ -576,7 +576,9 @@ enum counter {
 	 * read's latest arrival, short of the frame's own.
 	 */
 	H2C_UNPLACED = 42,
-	COUNTER_MAX = 43,
+	/* Client connections followed so (request/h2c.h). */
+	H2C_FOLLOWED = 43,
+	COUNTER_MAX = 44,
 };
 
 struct runq_hist {

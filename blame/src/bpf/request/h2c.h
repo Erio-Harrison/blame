@@ -198,7 +198,8 @@ static __always_inline void h2c_new(u64 sk, bool synced, u64 how)
 	__builtin_memset(h, 0, sizeof(*h));
 	h->synced = synced;
 	h->gen = bpf_get_prandom_u32();
-	bpf_map_update_elem(&H2C_CONNS, &sk, h, how);
+	if (!bpf_map_update_elem(&H2C_CONNS, &sk, h, how))
+		bump(H2C_FOLLOWED);
 }
 
 /*
