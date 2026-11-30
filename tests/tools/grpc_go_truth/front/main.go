@@ -28,7 +28,7 @@ import (
 	"os/signal"
 	"strconv"
 	"strings"
-	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unsafe"
@@ -56,15 +56,29 @@ func param(r *http.Request, name string) int {
 	return v
 }
 
+// What each role logs is kept without a lock and without allocating: handlers
+// that waited on each other for the log, or made the collector run, would
+// wait for something that is not what is measured.
+type rec struct {
+	kind  byte
+	n     byte
+	trace string
+	v     [3]int64
+}
+
 var (
-	mu  sync.Mutex
-	out strings.Builder
+	recs = make([]rec, 1<<20)
+	nrec atomic.Int64
 )
 
-func record(format string, a ...any) {
-	mu.Lock()
-	fmt.Fprintf(&out, format, a...)
-	mu.Unlock()
+func record(kind byte, trace string, v ...int64) {
+	i := nrec.Add(1) - 1
+	if i >= int64(len(recs)) {
+		return
+	}
+	r := &recs[i]
+	r.kind, r.n, r.trace = kind, byte(len(v)), trace
+	copy(r.v[:], v)
 }
 
 func logOnSignal(file string) {
@@ -72,7 +86,15 @@ func logOnSignal(file string) {
 	signal.Notify(sig, syscall.SIGTERM, syscall.SIGINT)
 	go func() {
 		<-sig
-		mu.Lock()
+		var out strings.Builder
+		for i := range min(nrec.Load(), int64(len(recs))) {
+			r := &recs[i]
+			fmt.Fprintf(&out, "%c %s", r.kind, r.trace)
+			for _, v := range r.v[:r.n] {
+				fmt.Fprintf(&out, " %d", v)
+			}
+			out.WriteByte('\n')
+		}
 		os.WriteFile(file, []byte(out.String()), 0o644)
 		os.Exit(0)
 	}()
@@ -103,7 +125,7 @@ func main() {
 				if hd := param(r, "hd"); hd > 0 {
 					w.WriteHeader(200)
 					w.(http.Flusher).Flush()
-					record("H %s %d\n", traceOf(r.Header.Get("traceparent")), boot())
+					record('H', traceOf(r.Header.Get("traceparent")), boot())
 					time.Sleep(time.Duration(hd) * time.Microsecond)
 				}
 				if n := param(r, "size"); n > 0 {
@@ -111,7 +133,7 @@ func main() {
 				} else {
 					w.Write([]byte("ok"))
 				}
-				record("T %s %d %d\n", traceOf(r.Header.Get("traceparent")), t0, boot())
+				record('T', traceOf(r.Header.Get("traceparent")), t0, boot())
 			})}
 		fmt.Fprintln(os.Stderr, srv.ListenAndServe())
 		os.Exit(1)
@@ -166,7 +188,7 @@ func main() {
 			http.Error(w, err.Error(), 500)
 			return
 		}
-		record("C %s %d %d %d\n", traceOf(tp), t0, t1, h)
+		record('C', traceOf(tp), t0, t1, h)
 		w.Write([]byte("ok"))
 	})
 	fmt.Fprintln(os.Stderr, http.ListenAndServe("127.0.0.1:"+os.Args[2], nil))

@@ -1806,22 +1806,28 @@ PY
     # (Cut at the read's last arrival instead, it was 87% for grpc-go and
     # 38% for net/http; at the first, it counts the backend's time.)
     #
-    # h2_case NAME MODE LIB CONNS QUERY MOST -- BACKEND...: MOST, the share
-    # of the wait past the backend waker_cpu + late must explain; "" for
-    # none (the backend sends the headers first, and the request's wait
-    # between them and the body is its own).
+    # h2_case NAME MODE LIB PROCS CONNS QUERY MOST -- BACKEND...: PROCS, the
+    # front's GOMAXPROCS: 1 on one CPU with two processes spinning on it, or
+    # more on two CPUs with two spinning on each (its goroutines change
+    # threads, the one reading the connection too). MOST, the share of the
+    # wait past the backend waker_cpu + late must explain; "" for none (the
+    # backend sends the headers first, and the request's wait between them
+    # and the body is its own).
     h2_case() {
-        local name=$1 mode=$2 lib=$3 conns=$4 query=$5 most=$6 hog_cpu=$(( $(nproc) - 1 ))
-        if [[ $# -lt 8 || $7 != -- ]]; then
+        local name=$1 mode=$2 lib=$3 procs=$4 conns=$5 query=$6 most=$7 last=$(( $(nproc) - 1 )) first cpu
+        if [[ $# -lt 9 || $8 != -- ]]; then
             bad "$name: h2_case called wrong: $*"
             return
         fi
-        shift 7
-        spawn taskset -c "0-$(( hog_cpu - 1 ))" "$@" "$BACKEND_PORT" "$WORK/h_$name.back"
-        spawn env GOMAXPROCS=1 taskset -c "$hog_cpu" "$WORK/h2_front" "$mode" "$PORT" "$BACKEND_PORT" "$WORK/h_$name.front"
+        shift 8
+        first=$(( procs > 1 ? last - 1 : last ))
+        spawn taskset -c "0-$(( first - 1 ))" "$@" "$BACKEND_PORT" "$WORK/h_$name.back"
+        spawn env GOMAXPROCS="$procs" taskset -c "$first-$last" "$WORK/h2_front" "$mode" "$PORT" "$BACKEND_PORT" "$WORK/h_$name.front"
         SERVER_PID="${_TRACKED[-1]}"
-        spawn taskset -c "$hog_cpu" sh -c 'while :; do :; done'
-        spawn taskset -c "$hog_cpu" sh -c 'while :; do :; done'
+        for cpu in $(seq "$first" "$last"); do
+            spawn taskset -c "$cpu" sh -c 'while :; do :; done'
+            spawn taskset -c "$cpu" sh -c 'while :; do :; done'
+        done
         sleep 0.5
         if ! start_agent "$WORK/h_$name.log" --pid "$SERVER_PID" --deep; then
             stop_servers
@@ -1863,12 +1869,20 @@ PY
     if (cd "$SCN_DIR/../tools/grpc_go_truth" \
         && GOTOOLCHAIN=local "$PK_GO" build -o "$WORK/h2_front" ./front \
         && GOTOOLCHAIN=local "$PK_GO" build -o "$WORK/h2_grpc_back" ./server) 2>"$WORK/h2_build.log"; then
-        h2_case h2-grpc grpc grpc-go 16 "/c?cpu=300&d=500" 93 -- "$WORK/h2_grpc_back"
-        h2_case h2-http http net/http 16 "/c?cpu=300&d=500" 93 -- "$WORK/h2_front" back
+        h2_case h2-grpc grpc grpc-go 1 16 "/c?cpu=300&d=500" 93 -- "$WORK/h2_grpc_back"
+        h2_case h2-http http net/http 1 16 "/c?cpu=300&d=500" 93 -- "$WORK/h2_front" back
         # 128 calls in flight, the headers of each answer sent 3 ms before
         # its body: a read of the connection brings the frames of a hundred
         # streams and more, the body of each in a later read than its headers.
-        h2_case h2-http-many http net/http 128 "/c?cpu=50&d=500&hd=3000" "" -- "$WORK/h2_front" back
+        h2_case h2-http-many http net/http 1 128 "/c?cpu=50&d=500&hd=3000" "" -- "$WORK/h2_front" back
+        # Four scheduler threads on two CPUs: the goroutine reading the
+        # connection is on another thread when it handles a frame than
+        # when it read it, a quarter of the time. (Told by its thread's last
+        # read instead of its own, those frames kept the frame before's
+        # arrival: 19 and 36 of 11000 requests over with net/http, 3 and 6
+        # with grpc-go.) What is explained was 86-90% and 82-86%.
+        h2_case h2-grpc-4p grpc grpc-go 4 32 "/c?cpu=300&d=500" 80 -- "$WORK/h2_grpc_back"
+        h2_case h2-http-4p http net/http 4 32 "/c?cpu=300&d=500" 75 -- "$WORK/h2_front" back
     else
         bad "h2: the test servers did not build: $(tail -1 "$WORK/h2_build.log")"
     fi
