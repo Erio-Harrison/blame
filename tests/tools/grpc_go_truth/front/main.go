@@ -7,8 +7,9 @@
 //	front http PORT BACKEND_PORT LOGFILE   GET over h2c, to `front back`
 //	front back PORT LOGFILE                an h2c server
 //
-// Query parameters of the front: cpu=US spin before the call, d=US what the
-// backend sleeps; to `front back`, hd=US: send the response's headers first,
+// Query parameters of the front: cpu=US spin before the call, alloc=KB of
+// garbage made before it (in 1 KB pieces: work for the collector), d=US what
+// the backend sleeps; to `front back`, hd=US: send the response's headers first,
 // then sleep that long before the body, and size=N: the body's length. The
 // request's traceparent is passed on. On SIGTERM or
 // SIGINT each role writes one line per request (CLOCK_BOOTTIME ns):
@@ -100,6 +101,9 @@ func logOnSignal(file string) {
 	}()
 }
 
+// Where the garbage of alloc= goes, so that it is made.
+var sink atomic.Value
+
 type raw struct{}
 
 func (raw) Marshal(v any) ([]byte, error) { return *v.(*[]byte), nil }
@@ -179,6 +183,9 @@ func main() {
 	logOnSignal(os.Args[4])
 	http.HandleFunc("/c", func(w http.ResponseWriter, r *http.Request) {
 		for s0 := boot(); boot()-s0 < int64(param(r, "cpu"))*1000; {
+		}
+		for i := param(r, "alloc"); i > 0; i-- {
+			sink.Store(make([]byte, 1024))
 		}
 		tp := r.Header.Get("traceparent")
 		t0 := boot()
