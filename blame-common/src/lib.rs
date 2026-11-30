@@ -12,7 +12,7 @@
 ///
 /// The agent rejects records carrying a version it does not know rather than
 /// reinterpreting their bytes. Bump this on any layout change.
-pub const EVENT_VERSION: u16 = 3;
+pub const EVENT_VERSION: u16 = 4;
 
 /// Length of a `comm` string, matching the kernel's `TASK_COMM_LEN`.
 pub const COMM_LEN: usize = 16;
@@ -184,8 +184,9 @@ pub const PROC_F_GO_TLS: u8 = 64;
 /// was on no thread. `task` and `blocking` are tokio's: woken by another
 /// task, and by the blocking pool. `waker_cpu`, Go's and tokio's: what was
 /// waited for was there, and what had to wake the unit waited to be run or
-/// for a CPU.
-pub const PARKED: [&str; 10] = [
+/// for a CPU. `late`, Go's and tokio's: the data was there, and the runtime
+/// had not looked for it yet.
+pub const PARKED: [&str; 11] = [
     "runnable",
     "channel",
     "sync",
@@ -196,6 +197,7 @@ pub const PARKED: [&str; 10] = [
     "task",
     "blocking",
     "waker_cpu",
+    "late",
 ];
 
 pub const GRPC_ID_NONE: u8 = 0;
@@ -375,6 +377,9 @@ pub struct RequestEvent {
     /// unit was on no thread, after what it waited for was there, what the
     /// units and threads that had to wake it waited to be run or for a CPU.
     pub parked_waker_ns: u64,
+    /// Of the same: the runtime's thread that would pass the data on (Go's
+    /// netpoll, tokio's I/O driver) had not looked for it yet.
+    pub parked_busy_ns: u64,
 }
 
 /// Bytes of an HTTP/2 header block carried by one event.
@@ -786,7 +791,7 @@ const _: () = {
     assert!(offset_of!(ProcCfg, tokio_task_id) == 12);
     assert!(size_of::<UnitKey>() == 16);
     assert!(offset_of!(UnitKey, id) == 8);
-    assert!(size_of::<RequestEvent>() == 496);
+    assert!(size_of::<RequestEvent>() == 504);
     assert!(offset_of!(RequestEvent, parked_task_ns) == 472);
     assert!(offset_of!(RequestEvent, trace) == 456);
     assert!(offset_of!(RequestEvent, before_handler_ns) == 440);
@@ -876,7 +881,7 @@ impl RequestEvent {
 
     /// Why the request's own goroutine or task was on no thread, by
     /// [`PARKED`].
-    pub fn parked(&self) -> [u64; 10] {
+    pub fn parked(&self) -> [u64; 11] {
         let p = self.parked_ns;
         [
             p[0],
@@ -889,6 +894,7 @@ impl RequestEvent {
             self.parked_task_ns,
             self.parked_blocking_ns,
             self.parked_waker_ns,
+            self.parked_busy_ns,
         ]
     }
 

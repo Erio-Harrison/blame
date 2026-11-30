@@ -80,10 +80,16 @@ enum park {
 	 * The rest of the wait stays with its reason.
 	 */
 	PARK_WAKER,
+	/*
+	 * Of a wait, after what it waited for was there: the runtime's thread
+	 * that would pass it on (Go's netpoll, tokio's I/O driver) had not
+	 * looked for it yet, busy with other units (request/path.h).
+	 */
+	PARK_BUSY,
 	PARK_MAX,
 };
 /* The first seven are request_event.parked_ns, the rest come after it. */
-_Static_assert(PARK_MAX == 10, "request_event.parked_ns, parked_task_ns, parked_blocking_ns, parked_waker_ns");
+_Static_assert(PARK_MAX == 11, "request_event.parked_ns, parked_task_ns, parked_blocking_ns, parked_waker_ns, parked_busy_ns");
 
 /* What woke a sleeping thread. */
 enum { WAKE_OTHER = 0, WAKE_CLIENT, WAKE_LISTEN, WAKE_DOWN };
@@ -440,6 +446,13 @@ struct unit_path {
 	 * it hands on from before is not a wait for that.
 	 */
 	u64 data_clip;
+	/*
+	 * The stretches of the path, after the data arrived, where the runtime's
+	 * thread that woke it from the socket had not looked for it yet (not
+	 * waiting for a CPU): at most two, before and after that thread's wait.
+	 */
+	u64 bfrom[2];
+	u64 bto[2];
 	u8 n;
 	/*
 	 * parked_sk is only the socket it used last, not one it found nothing

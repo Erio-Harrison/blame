@@ -250,7 +250,7 @@ def main():
             # whole wait: with one kind waited on, the two are added.
             # (Waits of a few us, as for an uncontended lock, are not kinds.)
             kinds = [name for name, field in WHY.items() if w[field] > 20_000]
-            after = k.get("parked_waker_cpu_ns", 0)
+            after = k.get("parked_waker_cpu_ns", 0) + k.get("parked_late_ns", 0)
             for name, field in WHY.items():
                 truth_ns = w[field]
                 kernel_ns = k.get(f"parked_{name}_ns", 0)
@@ -276,7 +276,7 @@ def main():
                 truth_ns = w[field]
                 kernel_ns = k.get(f"parked_{name}_ns", 0)
                 if truth_ns and len(kinds) == 1:
-                    why[name].append((kernel_ns + k.get("parked_runnable_ns", 0) + k.get("parked_waker_cpu_ns", 0), truth_ns))
+                    why[name].append((kernel_ns + k.get("parked_runnable_ns", 0) + k.get("parked_waker_cpu_ns", 0) + k.get("parked_late_ns", 0), truth_ns))
                 elif not truth_ns:
                     why_wrong += kernel_ns
             if net_floor and w["tdown"] and len(kinds) == 1:

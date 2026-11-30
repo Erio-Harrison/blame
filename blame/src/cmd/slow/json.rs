@@ -317,7 +317,7 @@ pub fn method(window_s: Option<u64>, service: Option<&str>, row: &Row) -> Value 
 
 /// Go, following why goroutines park: time on no thread by why, divided by
 /// `count`; `None` if none was seen.
-fn parked(ns: &[u64; 10], count: u64) -> Option<Value> {
+fn parked(ns: &[u64; 11], count: u64) -> Option<Value> {
     if ns.iter().sum::<u64>() == 0 || count == 0 {
         return None;
     }

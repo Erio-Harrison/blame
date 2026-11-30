@@ -9,7 +9,7 @@ import json
 import re
 import sys
 
-WHY = ["runnable", "channel", "sync", "sleep", "network", "gc", "other", "task", "blocking", "waker_cpu"]
+WHY = ["runnable", "channel", "sync", "sleep", "network", "gc", "other", "task", "blocking", "waker_cpu", "late"]
 
 
 def load(dirname):
@@ -77,7 +77,8 @@ def breakdown(calls):
             ("channel", "waiting: channel"), ("sync", "waiting: lock"), ("sleep", "waiting: sleep"),
             ("network", "waiting: network"), ("task", "waiting: another task"), ("blocking", "waiting: blocking pool"),
             ("other", "waiting: other"), ("runnable", "waiting to be run"),
-            ("waker_cpu", "waiting: what wakes it waited for CPU"), ("unknown", "waiting, reason not known"),
+            ("waker_cpu", "waiting: what wakes it waited for CPU"), ("late", "waiting: its process got to it late"),
+            ("unknown", "waiting, reason not known"),
             ("spawned", "helpers"), ("sp_cpu", "helpers: CPU"), ("sp_runq", "helpers: waiting for CPU"),
             ("sp_disk", "helpers: disk")]
     groups = collections.defaultdict(list)
@@ -128,7 +129,7 @@ def compare(calls, truth):
          "everything but the library before/after", lambda p: p["lat"] - p["hand"]),
         ("payment", "Charge", "the debit and the score, then the entry", lambda t: t["checks"] + t["ledger"],
          "waiting: lock (sync.WaitGroup) + channel (the gRPC client's), what woke it waited for CPU, then to be run",
-         lambda p: p["sync"] + p["channel"] + p["waker_cpu"] + p["runnable"]),
+         lambda p: p["sync"] + p["channel"] + p["waker_cpu"] + p["late"] + p["runnable"]),
         ("ledger", "Append", "the database transaction", lambda t: t["db"],
          "everything but the library before/after", lambda p: p["lat"] - p["hand"]),
         ("gateway", "POST /pay", "the audit write (tokio::fs)", lambda t: t["audit"],
