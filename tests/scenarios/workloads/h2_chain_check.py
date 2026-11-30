@@ -6,6 +6,7 @@ id: what the front waited past the backend's handler (its call's end less the
 handler's end) against what `blame slow --raw` put under waker_cpu and late.
 
 Prints key=value:
+  calls         calls the front logged
   n             requests joined
   after_us      mean time from the backend's handler end to the call's end
   waker_us      mean parked_waker_cpu_ns, late_us: mean parked_late_ns
@@ -17,6 +18,13 @@ Prints key=value:
                 from the headers' sending to when the front had them, and
                 from the later of that and the handler's end to the call's
                 end.
+
+What `over` cannot see: time put in the wrong place while the total stays
+within those bounds. The backend stamps the headers' and the handler's end
+when its Flush and Write return, a little before its connection's goroutine
+writes them: the bounds are that much wide, never narrow. With the headers
+sent first, explained_pct means little (its `after` is not where the
+request's last data came).
 """
 import re
 import sys
@@ -65,5 +73,5 @@ for line in open(agent_log, errors="replace"):
     over += w + l > allowed + 50_000
 if not n:
     sys.exit("no request joined")
-print(f"n={n} after_us={after // n // 1000} waker_us={waker // n // 1000} late_us={late // n // 1000} "
+print(f"calls={len(front)} n={n} after_us={after // n // 1000} waker_us={waker // n // 1000} late_us={late // n // 1000} "
       f"explained_pct={100 * (waker + late) / max(after, 1):.1f} over={over}")
