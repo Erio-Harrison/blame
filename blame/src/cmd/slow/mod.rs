@@ -604,6 +604,7 @@ mod test_event {
             parked_blocking_ns: 0,
             parked_waker_ns: 0,
             parked_busy_ns: 0,
+            parked_waker_gc_ns: 0,
             lport: 8080,
             rport: 51234,
             status: 200,

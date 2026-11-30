@@ -86,10 +86,17 @@ enum park {
 	 * looked for it yet, busy with other units (request/path.h).
 	 */
 	PARK_BUSY,
+	/*
+	 * Of a wait, after what it waited for was there: what had to wake it
+	 * was itself stopped for the garbage collector (Go: a goroutine that
+	 * allocates while a cycle ends waits for every P to stop), in the
+	 * middle of getting to it (request/path.h).
+	 */
+	PARK_WAKER_GC,
 	PARK_MAX,
 };
 /* The first seven are request_event.parked_ns, the rest come after it. */
-_Static_assert(PARK_MAX == 11, "request_event.parked_ns, parked_task_ns, parked_blocking_ns, parked_waker_ns, parked_busy_ns");
+_Static_assert(PARK_MAX == 12, "request_event.parked_ns, parked_task_ns, parked_blocking_ns, parked_waker_ns, parked_busy_ns, parked_waker_gc_ns");
 
 /* What woke a sleeping thread. */
 enum { WAKE_OTHER = 0, WAKE_CLIENT, WAKE_LISTEN, WAKE_DOWN };
@@ -431,6 +438,8 @@ struct binding {
  * ones are dropped, so what is added up from them can only be short.
  */
 #define PATH_IVLS 6
+/* The waits for the garbage collector a path keeps (the latest). */
+#define PATH_GCS 3
 
 struct unit_path {
 	u64 from[PATH_IVLS];
@@ -460,7 +469,15 @@ struct unit_path {
 	 * only if data arrived on it after the unit began to wait.
 	 */
 	u8 sk_guess;
-	u8 _pad[6];
+	/*
+	 * Parked for the garbage collector, in the middle of what it was
+	 * doing: its path so far stands for what it does next too.
+	 */
+	u8 gc_park;
+	u8 _pad[5];
+	/* The stretches it was stopped so, the latest PATH_GCS (to 0: none). */
+	u64 gfrom[PATH_GCS];
+	u64 gto[PATH_GCS];
 	/*
 	 * The socket it read last (0: none seen). Its own, not its thread's:
 	 * it may go on on another thread before it acts on what it read.
@@ -799,6 +816,14 @@ struct {
 	__type(key, u64);
 	__type(value, struct h2c);
 } H2C_CONNS SEC(".maps");
+
+/* Where a new struct unit_path is made: too big for the stack of the calls that make one. */
+struct {
+	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, u32);
+	__type(value, struct unit_path);
+} UNIT_PATH_NEW SEC(".maps");
 
 /* Where a new struct h2c is made: too big for the stack of the calls that make one. */
 struct {

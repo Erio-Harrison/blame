@@ -95,7 +95,7 @@ static __always_inline int tokio_poll_leave(void)
 	now = bpf_ktime_get_boot_ns();
 	/* Done with this poll: it waits for whatever wakes it (request/path.h). */
 	if ((cr->rt.flags & PROC_F_PARK) && cr->unit.kind == UNIT_TOKIO_TASK && cr->unit.id)
-		path_park(&cr->unit, now, cr->would_block ? cr->wb_sk : cr->last_sk, !cr->would_block);
+		path_park(&cr->unit, now, cr->would_block ? cr->wb_sk : cr->last_sk, !cr->would_block, false);
 	unit = tokio_task(cr->unit.tgid, 0);
 	unit_set(cr, &unit, now);
 	return 0;

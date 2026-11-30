@@ -33,11 +33,16 @@
 static __always_inline struct unit_path *path_of(const struct unit_key *unit, bool create)
 {
 	struct unit_path *p = bpf_map_lookup_elem(&UNIT_PATH, unit);
-	struct unit_path fresh = {};
+	struct unit_path *fresh;
+	u32 zero = 0;
 
 	if (p || !create)
 		return p;
-	bpf_map_update_elem(&UNIT_PATH, unit, &fresh, BPF_NOEXIST);
+	fresh = bpf_map_lookup_elem(&UNIT_PATH_NEW, &zero);
+	if (!fresh)
+		return NULL;
+	__builtin_memset(fresh, 0, sizeof(*fresh));
+	bpf_map_update_elem(&UNIT_PATH, unit, fresh, BPF_NOEXIST);
 	return bpf_map_lookup_elem(&UNIT_PATH, unit);
 }
 
@@ -106,6 +111,13 @@ static __always_inline void path_inherit(struct unit_path *dst, const struct uni
 	}
 	dst->data_clip = clip;
 #pragma unroll
+	for (int i = 0; i < PATH_GCS; i++) {
+		u64 f = src->gfrom[i] > clip ? src->gfrom[i] : clip;
+
+		dst->gfrom[i] = src->gto[i] > f ? f : 0;
+		dst->gto[i] = src->gto[i] > f ? src->gto[i] : 0;
+	}
+#pragma unroll
 	for (int i = 0; i < 2; i++) {
 		u64 f = src->bfrom[i] > clip ? src->bfrom[i] : clip;
 
@@ -137,6 +149,9 @@ static __always_inline void path_from_thread(struct unit_path *dst, const struct
 	dst->n = 0;
 	dst->data_clip = 0;
 	dst->bfrom[0] = dst->bto[0] = dst->bfrom[1] = dst->bto[1] = 0;
+#pragma unroll
+	for (int i = 0; i < PATH_GCS; i++)
+		dst->gfrom[i] = dst->gto[i] = 0;
 	if (!dst->parked_sk)
 		return;
 	if (dst->parked_sk == cr->wake_sk) {
@@ -182,14 +197,25 @@ static __always_inline void path_from_thread(struct unit_path *dst, const struct
 /*
  * `unit` leaves its thread to wait, at `now`, on the socket `sk` (0: none
  * known; `guess`: the one it used last, not one it found nothing on). Its
- * path so far led to this run, not the next.
+ * path so far led to this run, not the next. Unless it is the garbage
+ * collector that stops it (`gc`), in the middle of what it was doing: then
+ * its path stands, and the stop is added to it when it ends (path_wake).
  */
-static __always_inline void path_park(const struct unit_key *unit, u64 now, u64 sk, bool guess)
+static __always_inline void path_park(const struct unit_key *unit, u64 now, u64 sk, bool guess, bool gc)
 {
 	struct unit_path *p = path_of(unit, true);
 
 	if (!p)
 		return;
+	p->gc_park = gc;
+	if (gc) {
+		p->park_ns = now;
+		p->woken_ns = 0;
+		return;
+	}
+#pragma unroll
+	for (int i = 0; i < PATH_GCS; i++)
+		p->gfrom[i] = p->gto[i] = 0;
 	p->n = 0;
 	p->park_ns = now;
 	p->woken_ns = 0;
@@ -212,6 +238,17 @@ static __always_inline struct unit_path *path_wake(const struct unit_key *wakee,
 	if (!p || !p->park_ns || p->woken_ns)
 		return p;
 	p->woken_ns = now;
+	if (p->gc_park) {
+		/* Stopped for the collector: that stretch, apart from the waits for a CPU. */
+#pragma unroll
+		for (int i = 0; i < PATH_GCS - 1; i++) {
+			p->gfrom[i] = p->gfrom[i + 1];
+			p->gto[i] = p->gto[i + 1];
+		}
+		p->gfrom[PATH_GCS - 1] = p->park_ns;
+		p->gto[PATH_GCS - 1] = now;
+		return p;
+	}
 	if (waker && waker->kind) {
 		w = path_of(waker, false);
 		if (w)
@@ -257,7 +294,7 @@ static __always_inline struct unit_path *path_run(const struct unit_key *unit, u
 static __always_inline u64 path_waker(struct req_state *req, const struct unit_path *p, u64 off,
 				      u64 woken)
 {
-	u64 waker, busy = 0;
+	u64 waker, busy = 0, gc = 0;
 
 	if (!req || woken <= off)
 		return 0;
@@ -277,7 +314,18 @@ static __always_inline u64 path_waker(struct req_state *req, const struct unit_p
 		__sync_fetch_and_add(&req->park[PARK_WAKER], waker);
 	if (busy)
 		__sync_fetch_and_add(&req->park[PARK_BUSY], busy);
-	return waker + busy;
+#pragma unroll
+	for (int i = 0; i < PATH_GCS; i++) {
+		u64 f = p->gfrom[i] > off ? p->gfrom[i] : off, t = p->gto[i] < woken ? p->gto[i] : woken;
+
+		if (p->gto[i] && t > f)
+			gc += t - f;
+	}
+	if (gc > woken - off - waker - busy)
+		gc = woken - off - waker - busy;
+	if (gc)
+		__sync_fetch_and_add(&req->park[PARK_WAKER_GC], gc);
+	return waker + busy + gc;
 }
 
 #endif

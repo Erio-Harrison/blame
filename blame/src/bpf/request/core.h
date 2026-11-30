@@ -204,6 +204,7 @@ __noinline int req_end_of(u64 id)
 			event->parked_blocking_ns = req->park[PARK_BLOCKING];
 			event->parked_waker_ns = req->park[PARK_WAKER];
 			event->parked_busy_ns = req->park[PARK_BUSY];
+			event->parked_waker_gc_ns = req->park[PARK_WAKER_GC];
 			event->helpers = (u32)req->helpers;
 			event->_pad3 = 0;
 			event->before_handler_ns = before;
