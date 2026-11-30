@@ -1883,6 +1883,13 @@ PY
         # with grpc-go.) What is explained was 86-90% and 82-86%.
         h2_case h2-grpc-4p grpc grpc-go 4 32 "/c?cpu=300&d=500" 80 -- "$WORK/h2_grpc_back"
         h2_case h2-http-4p http net/http 4 32 "/c?cpu=300&d=500" 75 -- "$WORK/h2_front" back
+        # The same, every request making 2 MB of garbage: the collector's
+        # cycles end one after the other, and a goroutine that allocates
+        # while one ends is stopped until every P has stopped, some of
+        # them on threads that wait for a CPU. The goroutine reading the
+        # connection is stopped so as well, with answers waiting to be
+        # read: waker_gc. (86% explained with it, 56% without.)
+        h2_case h2-http-4p-gc http net/http 4 32 "/c?cpu=100&d=500&alloc=2048" 75 -- "$WORK/h2_front" back
     else
         bad "h2: the test servers did not build: $(tail -1 "$WORK/h2_build.log")"
     fi

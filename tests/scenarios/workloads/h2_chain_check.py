@@ -3,15 +3,17 @@
 A front whose requests call a backend over one shared HTTP/2 connection
 (tests/tools/grpc_go_truth/front), short of CPU. Per request, joined by trace
 id: what the front waited past the backend's handler (its call's end less the
-handler's end) against what `blame slow --raw` put under waker_cpu and late.
+handler's end) against what `blame slow --raw` put under waker_cpu, late and
+waker_gc.
 
 Prints key=value:
   calls         calls the front logged
   n             requests joined
   after_us      mean time from the backend's handler end to the call's end
-  waker_us      mean parked_waker_cpu_ns, late_us: mean parked_late_ns
-  explained_pct (waker + late) / after, in total
-  over          requests where waker + late is more than the call less the
+  waker_us      mean parked_waker_cpu_ns, late_us: mean parked_late_ns,
+                gc_us: mean parked_waker_gc_ns
+  explained_pct (waker + late + gc) / after, in total
+  over          requests where waker + late + gc is more than the call less the
                 handler, 50 us of slack: time counted that was the backend's.
                 When the backend sent the headers first (an H line), the
                 body later: more than the call took to reach the handler,
@@ -46,7 +48,7 @@ for line in open(back_log):
         # grpc_go_truth's server: T trace method status goroutine start end ...;
         # the h2c backend: T trace start end.
         back[f[1]] = (int(f[2]), int(f[3])) if len(f) == 4 else (int(f[5]), int(f[6]))
-n = after = waker = late = over = 0
+n = after = waker = late = gc = over = 0
 for line in open(agent_log, errors="replace"):
     if not line.startswith("req "):
         continue
@@ -61,17 +63,18 @@ for line in open(agent_log, errors="replace"):
     (c0, c1, got), (b0, b1) = front[t], back[t]
     if c1 <= b1:
         continue
-    w, l = d.get("parked_waker_cpu_ns", 0), d.get("parked_late_ns", 0)
+    w, l, g = d.get("parked_waker_cpu_ns", 0), d.get("parked_late_ns", 0), d.get("parked_waker_gc_ns", 0)
     n += 1
     after += c1 - b1
     waker += w
     late += l
+    gc += g
     if t in headers and got:
         allowed = (b0 - c0) + max(got - headers[t], 0) + max(c1 - max(got, b1), 0)
     else:
         allowed = (c1 - c0) - (b1 - b0)
-    over += w + l > allowed + 50_000
+    over += w + l + g > allowed + 50_000
 if not n:
     sys.exit("no request joined")
 print(f"calls={len(front)} n={n} after_us={after // n // 1000} waker_us={waker // n // 1000} late_us={late // n // 1000} "
-      f"explained_pct={100 * (waker + late) / max(after, 1):.1f} over={over}")
+      f"gc_us={gc // n // 1000} explained_pct={100 * (waker + late + gc) / max(after, 1):.1f} over={over}")
