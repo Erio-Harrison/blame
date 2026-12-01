@@ -280,6 +280,31 @@ static __always_inline bool switches_exact(const struct carrier *cr)
 	return cr->rt.flags & (PROC_F_UNIT_PROBES | PROC_F_GO_EXECUTE);
 }
 
+/*
+ * What a unit leaving its thread notes of its request, to tell when it is
+ * back what was its own wait (park_own) and whether it waited for its
+ * helpers (request/core.h). Out of line: unit_off is inlined into programs
+ * whose frames have no room to spare.
+ */
+static __noinline int unit_off_note(struct binding *b, const struct carrier *cr, u64 now)
+{
+	struct req_state *req;
+
+	if (!b || !cr)
+		return 0;
+	req = bpf_map_lookup_elem(&REQ_TABLE, &b->req_id);
+	/* With what this thread has for the request and has not handed it yet. */
+	b->cov0 = (req ? req_cov(req) : 0) + acc_total(&cr->acc) +
+		  (cr->on_ns && now > cr->on_ns ? now - cr->on_ns : 0);
+	b->hcov0 = req ? acc_total(&req->helper) : 0;
+	if (req && b->source == SRC_RUNTIME) {
+#pragma unroll
+		for (int k = 0; k < TL_KINDS; k++)
+			req->helper_wait0[k] = req->helper_wait[k];
+	}
+	return 0;
+}
+
 /* The thread's unit leaves it now (`why`: if no probe said it parked). */
 static __always_inline void unit_off(struct carrier *cr, u64 now, u8 why)
 {
@@ -317,15 +342,10 @@ static __always_inline void unit_off(struct carrier *cr, u64 now, u8 why)
 	if (other)
 		return;
 	if ((park && b->source != SRC_SPAWN) || (exact && b->source == SRC_RUNTIME)) {
-		struct req_state *req = bpf_map_lookup_elem(&REQ_TABLE, &b->req_id);
-
 		b->off_ns = now;
 		b->off_why = why;
 		b->doing = BIND_OFF;
-		/* With what this thread has for the request and has not handed it yet. */
-		b->cov0 = (req ? req_cov(req) : 0) + acc_total(&cr->acc) +
-			  (cr->on_ns && now > cr->on_ns ? now - cr->on_ns : 0);
-		b->hcov0 = req ? acc_total(&req->helper) : 0;
+		unit_off_note(b, cr, now);
 	}
 }
 

@@ -200,14 +200,18 @@ static __always_inline void path_from_thread(struct unit_path *dst, const struct
  * path so far led to this run, not the next. Unless it is the garbage
  * collector that stops it (`gc`), in the middle of what it was doing: then
  * its path stands, and the stop is added to it when it ends (path_wake).
+ * `why`: what its runtime said it parked for (enum park; 0 where it says
+ * nothing).
  */
-static __always_inline void path_park(const struct unit_key *unit, u64 now, u64 sk, bool guess, bool gc)
+static __always_inline void path_park(const struct unit_key *unit, u64 now, u64 sk, bool guess, bool gc,
+				      u8 why)
 {
 	struct unit_path *p = path_of(unit, true);
 
 	if (!p)
 		return;
 	p->gc_park = gc;
+	p->park_why = why;
 	if (gc) {
 		p->park_ns = now;
 		p->woken_ns = 0;
@@ -224,23 +228,26 @@ static __always_inline void path_park(const struct unit_key *unit, u64 now, u64 
 	p->data_clip = 0;
 }
 
-/* The timeline of a thread or a unit (struct disk_tl), made if asked. */
-static __always_inline struct disk_tl *dtl_of(const struct unit_key *key, bool create)
+/* The timeline of `kind` of a thread or a unit (struct wait_tl), made if asked. */
+static __always_inline struct wait_tl *tl_of(const struct unit_key *unit, u32 kind, bool create)
 {
-	struct disk_tl *tl = bpf_map_lookup_elem(&DISK_TL, key);
-	struct disk_tl *zero;
+	struct tl_key key = {};
+	struct wait_tl *tl, *zero;
 	u32 z = 0;
 
+	key.unit = *unit;
+	key.kind = kind;
+	tl = bpf_map_lookup_elem(&WAIT_TL, &key);
 	if (tl || !create)
 		return tl;
-	zero = bpf_map_lookup_elem(&DISK_TL_ZERO, &z);
+	zero = bpf_map_lookup_elem(&WAIT_TL_ZERO, &z);
 	if (!zero)
 		return NULL;
-	bpf_map_update_elem(&DISK_TL, key, zero, BPF_NOEXIST);
-	return bpf_map_lookup_elem(&DISK_TL, key);
+	bpf_map_update_elem(&WAIT_TL, &key, zero, BPF_NOEXIST);
+	return bpf_map_lookup_elem(&WAIT_TL, &key);
 }
 
-static __always_inline void dtl_ring_add(struct dtl_ring *r, u64 slice, u64 cum, u64 start, u64 dur)
+static __always_inline void tl_ring_add(struct dtl_ring *r, u64 slice, u64 cum, u64 start, u64 dur)
 {
 	u32 i = slice & (DTL_SLOTS - 1);
 
@@ -252,19 +259,59 @@ static __always_inline void dtl_ring_add(struct dtl_ring *r, u64 slice, u64 cum,
 	r->tag[i] = slice + 1;
 }
 
-/* A wait for the disk from `start` to `end`, of which `dur` counts. */
-static __always_inline void dtl_add(struct disk_tl *tl, u64 start, u64 end, u64 dur)
+/* A wait from `start` to `end`, of which `dur` counts. */
+static __always_inline void tl_add(struct wait_tl *tl, u64 start, u64 end, u64 dur)
 {
 	if (!dur || end <= start)
 		return;
-	dtl_ring_add(&tl->fine, end >> DTL_FINE, tl->cum, start, dur);
-	dtl_ring_add(&tl->coarse, end >> DTL_COARSE, tl->cum, start, dur);
+	u32 i = tl->rn & (DTL_RAW - 1);
+
+	tl_ring_add(&tl->fine, end >> DTL_FINE, tl->cum, start, dur);
+	tl_ring_add(&tl->coarse, end >> DTL_COARSE, tl->cum, start, dur);
+	tl->rs[i] = start;
+	tl->rd[i] = dur;
+	tl->rc[i] = tl->cum;
+	tl->re[i] = end;
+	tl->rn++;
 	tl->cum += dur;
 	tl->last_end = end;
 }
 
-static __always_inline u64 dtl_ring_query(const struct dtl_ring *r, u64 cum, u32 shift, u64 t0,
-					  u64 now)
+/*
+ * The same question as tl_ring_query, of the latest waits kept as they were,
+ * oldest first. `*whole`: they reach back to before t0 (one of them ended by
+ * then, or there never were more), so the answer is all there is.
+ */
+static __always_inline u64 tl_raw_query(const struct wait_tl *tl, u64 t0, bool *whole, u64 *from)
+{
+	u64 n = tl->rn;
+
+	*whole = n < DTL_RAW;
+	for (int j = 0; j < DTL_RAW; j++) {
+		u32 i = (n + j) & (DTL_RAW - 1);
+		u64 v, cut;
+
+		if (!tl->re[i])
+			continue;
+		if (tl->re[i] <= t0) {
+			*whole = true;
+			continue;
+		}
+		v = tl->cum > tl->rc[i] ? tl->cum - tl->rc[i] : 0;
+		if (tl->rs[i] < t0) {
+			cut = t0 - tl->rs[i];
+			if (cut > tl->rd[i])
+				cut = tl->rd[i];
+			v = v > cut ? v - cut : 0;
+		}
+		*from = tl->rs[i] > t0 ? tl->rs[i] : t0;
+		return v;
+	}
+	return 0;
+}
+
+static __always_inline u64 tl_ring_query(const struct dtl_ring *r, u64 cum, u32 shift, u64 t0,
+					 u64 now, u64 *from)
 {
 	u64 n0 = (t0 >> shift) + 1, n1 = now >> shift;
 
@@ -287,66 +334,186 @@ static __always_inline u64 dtl_ring_query(const struct dtl_ring *r, u64 cum, u32
 				cut = r->fd[i];
 			v = v > cut ? v - cut : 0;
 		}
+		*from = r->fs[i] > t0 ? r->fs[i] : t0;
 		return v;
 	}
 	return 0;
 }
 
-/* Of the timeline, what lies in [t0, now): never more than there was. */
-static __noinline u64 dtl_query(struct disk_tl *tl, u64 t0, u64 now)
+/*
+ * Of the timeline, what lies in [t0, now): never more than there was.
+ * `*from` is brought down to when the first wait counted began (no earlier
+ * than t0): what is counted lies between there and `now`.
+ */
+static __always_inline u64 tl_query(struct wait_tl *tl, u64 t0, u64 now, u64 *from)
 {
-	u64 fine, coarse;
+	u64 best, other, bf = now, of = now;
+	bool whole = false;
 
 	if (!tl || now <= t0 || tl->last_end <= t0)
 		return 0;
-	fine = dtl_ring_query(&tl->fine, tl->cum, DTL_FINE, t0, now);
-	coarse = dtl_ring_query(&tl->coarse, tl->cum, DTL_COARSE, t0, now);
-	if (coarse > fine)
-		fine = coarse;
-	return fine > now - t0 ? now - t0 : fine;
+	best = tl_raw_query(tl, t0, &whole, &bf);
+	if (!whole) {
+		other = tl_ring_query(&tl->fine, tl->cum, DTL_FINE, t0, now, &of);
+		if (other > best) {
+			best = other;
+			bf = of;
+		}
+		of = now;
+		other = tl_ring_query(&tl->coarse, tl->cum, DTL_COARSE, t0, now, &of);
+		if (other > best) {
+			best = other;
+			bf = of;
+		}
+	}
+	if (best && bf < *from)
+		*from = bf;
+	return best > now - t0 ? now - t0 : best;
+}
+
+/*
+ * What is asked of the timelines of one kind at a wake, and the answer: of
+ * those of the thread `thr` and of the unit `unit` (as has_thr, has_unit
+ * say), what lies in [t0, now) (`d`), and where the first wait counted began
+ * (`from`; `now` if none).
+ */
+struct tl_ask {
+	struct unit_key thr;
+	struct unit_key unit;
+	u64 t0;
+	u64 now;
+	u64 from;
+	u64 d;
+	u32 kind;
+	u8 has_thr;
+	u8 has_unit;
+	u8 _pad[2];
+};
+
+/*
+ * Not static: the verifier checks a global function once, on its own. Inlined
+ * into the wake of a thread, once for each kind, the loops over the rings were
+ * more than it would walk.
+ */
+__noinline int tl_window(struct tl_ask *ask)
+{
+	u64 from, d = 0;
+
+	if (!ask)
+		return 0;
+	from = ask->now;
+	if (ask->has_thr)
+		d = tl_query(tl_of(&ask->thr, ask->kind, false), ask->t0, ask->now, &from);
+	if (ask->has_unit)
+		d += tl_query(tl_of(&ask->unit, ask->kind, false), ask->t0, ask->now, &from);
+	ask->from = from;
+	ask->d = d;
+	return 0;
+}
+
+/*
+ * A wait of `kind` of `unit`, from `start` to `end`, of which `dur` counts:
+ * on its timeline, for what it wakes in turn, and for the request that
+ * spawned it, if one did (req_state.helper_wait).
+ */
+static __always_inline int tl_credit_here(const struct unit_key *unit, u32 kind, u64 start, u64 end,
+					  u64 dur)
+{
+	struct wait_tl *tl;
+
+	if (!unit || kind >= TL_KINDS || !dur || end <= start)
+		return 0;
+	tl = tl_of(unit, kind, true);
+	if (tl)
+		tl_add(tl, start, end, dur);
+	if (unit_moves(unit)) {
+		struct binding *b = bpf_map_lookup_elem(&UNIT_BINDING, unit);
+		struct req_state *req = b && b->source == SRC_SPAWN ?
+						bpf_map_lookup_elem(&REQ_TABLE, &b->req_id) : NULL;
+
+		if (req)
+			__sync_fetch_and_add(&req->helper_wait[kind & 3], dur);
+	}
+	return 0;
+}
+
+/* When the latest wait on any of a unit's timelines ended (0: it has none). */
+static __always_inline u64 tl_latest(const struct unit_path *p)
+{
+	u64 last = 0;
+
+#pragma unroll
+	for (int k = 0; k < TL_KINDS; k++)
+		if (p->tl_last[k] > last)
+			last = p->tl_last[k];
+	return last;
+}
+
+/* The same, out of line: the calls that lead here have little stack left. */
+static __noinline int tl_credit(const struct unit_key *unit, u32 kind, u64 start, u64 end, u64 dur)
+{
+	return tl_credit_here(unit, kind, start, end, dur);
 }
 
 /*
  * `wakee` is woken at `now` after waiting since p->park_ns: what the thread
  * passing the wake on (current) and the unit `waker` it runs (kind 0: none)
- * waited for the disk in that time, by their timelines, is the wakee's wait
- * for the disk too. It goes on the wakee's path, for the request it may be
- * bound to (path_waker), and on its own timeline, for what it wakes in turn:
- * so the disk shows through a helper, a blocking pool, a worker's channel.
+ * waited for in that time, by kind and by their timelines, is what the wakee
+ * waited for too. It goes on the wakee's path, for the request it may be
+ * bound to (path_waker), and on its own timelines, for what it wakes in turn:
+ * so the disk, a downstream answer or a timer shows through a helper, a
+ * blocking pool, a worker's channel.
  */
-static __always_inline void path_disk(struct unit_path *p, const struct unit_key *wakee,
-				      const struct unit_key *waker, u64 now)
+static __noinline int path_takeover(struct unit_path *p, const struct unit_key *wakee,
+				    const struct unit_key *waker, u64 now)
 {
 	struct carrier *self = bpf_task_storage_get(&REQ_CARRIER, bpf_get_current_task_btf(), 0, 0);
-	u64 t0 = p->park_ns, d = 0;
-	struct disk_tl *tl;
+	struct unit_path *w = waker && waker->kind ? path_of(waker, false) : NULL;
+	struct tl_ask ask = {};
+	u64 t0, left;
 
-	p->dns = 0;
-	if (now <= t0)
-		return;
-	if (self && self->self_tid && self->dtl_last > t0) {
-		struct unit_key me = thread_unit(self->unit.tgid, self->self_tid);
-
-		d = dtl_query(bpf_map_lookup_elem(&DISK_TL, &me), t0, now);
-	}
-	if (waker && waker->kind) {
-		struct unit_path *w = path_of(waker, false);
-
-		if (w && w->dtl_last > t0)
-			d += dtl_query(bpf_map_lookup_elem(&DISK_TL, waker), t0, now);
-	}
-	if (d > now - t0)
-		d = now - t0;
-	if (!d)
-		return;
-	p->dns = d;
+	if (!p || !wakee)
+		return 0;
+	t0 = p->park_ns;
+#pragma unroll
+	for (int k = 0; k < TL_KINDS; k++)
+		p->tl_ns[k] = 0;
+	if (!t0 || now <= t0)
+		return 0;
+	if (self && self->self_tid)
+		ask.thr = thread_unit(self->unit.tgid, self->self_tid);
+	if (waker && w)
+		ask.unit = *waker;
+	ask.t0 = t0;
+	ask.now = now;
+	left = now - t0;
 	p->dfrom = t0;
 	p->dto = now;
-	tl = dtl_of(wakee, true);
-	if (tl) {
-		dtl_add(tl, t0, now, d);
-		p->dtl_last = now;
+#pragma unroll
+	for (int k = 0; k < TL_KINDS; k++) {
+		bool thr = self && self->self_tid && self->tl_last[k] > t0;
+		bool unit = w && w->tl_last[k] > t0;
+		u64 d, from;
+
+		if (!thr && !unit)
+			continue;
+		ask.kind = k;
+		ask.has_thr = thr;
+		ask.has_unit = unit;
+		tl_window(&ask);
+		d = ask.d;
+		from = ask.from;
+		if (d > left)
+			d = left;
+		if (!d)
+			continue;
+		left -= d;
+		p->tl_ns[k] = d;
+		p->tl_last[k] = now;
+		/* From where what was counted began: what is passed on is cut by less. */
+		tl_credit_here(wakee, k, from < now ? from : t0, now, d);
 	}
+	return 0;
 }
 
 /*
@@ -385,7 +552,26 @@ static __always_inline struct unit_path *path_wake(const struct unit_key *wakee,
 	} else {
 		p->n = 0;
 	}
-	path_disk(p, wakee, waker, now);
+	path_takeover(p, wakee, waker, now);
+	/*
+	 * Its own wait, where what it waited for is known, for what it wakes in
+	 * turn: an answer on a socket the process called out on or the client
+	 * to send (woken by the runtime's thread for the socket), or a timer (Go says so when it parks; tokio
+	 * when it wakes, request/../runtime/tokio_tasks.h).
+	 */
+	if (cr && p->parked_sk) {
+		struct conn *c = bpf_map_lookup_elem(&REQ_CONNS, &p->parked_sk);
+
+		if (c && (!p->sk_guess || c->rx_ns > p->park_ns)) {
+			u32 kind = c->cls == CONN_DOWN ? TL_DOWN : TL_CLIENT;
+
+			tl_credit(wakee, kind, p->park_ns, now, now - p->park_ns);
+			p->tl_last[kind & 3] = now;
+		}
+	} else if (p->park_why == PARK_SLEEP) {
+		tl_credit(wakee, TL_SLEEP, p->park_ns, now, now - p->park_ns);
+		p->tl_last[TL_SLEEP] = now;
+	}
 	return p;
 }
 
@@ -415,19 +601,23 @@ static __always_inline struct unit_path *path_run(const struct unit_key *unit, u
  * A request's unit, woken at `woken` after it left its thread at `off`: of
  * that wait, what its waker's path waited for a CPU (PARK_WAKER), what the
  * runtime had not looked for the data yet (PARK_BUSY), and what the thread
- * that passed the wake on waited for the disk (PARK_WAKER_DISK). All are
- * taken out of the wait's reason: what is returned.
+ * and the unit that passed the wake on waited for meanwhile, by kind
+ * (PARK_WAKER_DISK and on; path_takeover). All are taken out of the wait's
+ * reason: what is returned. `room`: what of the wait is the unit's own.
  */
 static __always_inline u64 path_waker(struct req_state *req, const struct unit_path *p, u64 off,
-				      u64 woken)
+				      u64 woken, u64 room)
 {
-	u64 waker, busy = 0, gc = 0, disk = 0;
+	u64 waker, busy = 0, gc = 0, taken;
 
 	if (!req || woken <= off)
 		return 0;
+	/* No more than the unit's own part of the wait (units.h: park_own). */
+	if (room > woken - off)
+		room = woken - off;
 	waker = path_sum(p, off, woken);
-	if (waker > woken - off)
-		waker = woken - off;
+	if (waker > room)
+		waker = room;
 #pragma unroll
 	for (int i = 0; i < 2; i++) {
 		u64 f = p->bfrom[i] > off ? p->bfrom[i] : off, t = p->bto[i] < woken ? p->bto[i] : woken;
@@ -435,8 +625,8 @@ static __always_inline u64 path_waker(struct req_state *req, const struct unit_p
 		if (p->bto[i] && t > f)
 			busy += t - f;
 	}
-	if (busy > woken - off - waker)
-		busy = woken - off - waker;
+	if (busy > room - waker)
+		busy = room - waker;
 	if (waker)
 		__sync_fetch_and_add(&req->park[PARK_WAKER], waker);
 	if (busy)
@@ -448,21 +638,28 @@ static __always_inline u64 path_waker(struct req_state *req, const struct unit_p
 		if (p->gto[i] && t > f)
 			gc += t - f;
 	}
-	if (gc > woken - off - waker - busy)
-		gc = woken - off - waker - busy;
+	if (gc > room - waker - busy)
+		gc = room - waker - busy;
 	if (gc)
 		__sync_fetch_and_add(&req->park[PARK_WAKER_GC], gc);
-	if (p->dns && p->dto) {
-		u64 f = p->dfrom > off ? p->dfrom : off, t = p->dto < woken ? p->dto : woken;
+	taken = waker + busy + gc;
+#pragma unroll
+	for (int k = 0; k < TL_KINDS; k++) {
+		u64 d = 0;
 
-		if (t > f)
-			disk = p->dns < t - f ? p->dns : t - f;
+		if (p->tl_ns[k] && p->dto) {
+			u64 f = p->dfrom > off ? p->dfrom : off, t = p->dto < woken ? p->dto : woken;
+
+			if (t > f)
+				d = p->tl_ns[k] < t - f ? p->tl_ns[k] : t - f;
+		}
+		if (d > room - taken)
+			d = room - taken;
+		if (d)
+			__sync_fetch_and_add(&req->park[PARK_WAKER_DISK + k], d);
+		taken += d;
 	}
-	if (disk > woken - off - waker - busy - gc)
-		disk = woken - off - waker - busy - gc;
-	if (disk)
-		__sync_fetch_and_add(&req->park[PARK_WAKER_DISK], disk);
-	return waker + busy + gc + disk;
+	return taken;
 }
 
 #endif

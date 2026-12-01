@@ -55,12 +55,12 @@ static __always_inline void req_abort(u64 id)
  * with the handler never back. That wait is its reason's, as it would have
  * been had it come back in time.
  */
-static __always_inline u8 handler_times(u64 id, struct req_state *req, u64 end_ns, u64 *before,
-					u64 *after)
+static __always_inline u8 handler_times(u64 id, const struct req_state *req, u64 end_ns,
+					u64 *before, u64 *after)
 {
 	struct binding *b;
 	u64 on = req->handler_on_ns;
-	bool waiting = false;
+
 	u64 left;
 
 	*before = 0;
@@ -68,28 +68,65 @@ static __always_inline u8 handler_times(u64 id, struct req_state *req, u64 end_n
 	if (!on || !unit_moves(&req->first_unit))
 		return 0;
 	b = bpf_map_lookup_elem(&UNIT_BINDING, &req->first_unit);
-	if (b && b->req_id == id && b->source == SRC_RUNTIME && b->ran) {
-		u8 why = b->off_why;
-
+	if (b && b->req_id == id && b->source == SRC_RUNTIME && b->ran)
 		left = b->off_ns;
-		if (left && left < end_ns && why != PARK_QUEUE && why < PARK_MAX &&
-		    acc_total(&req->helper) > b->hcov0) {
-			u64 own = park_own(req, b, end_ns - left);
-
-			if (own)
-				__sync_fetch_and_add(&req->park[why], own);
-			waiting = true;
-		}
-	} else if (req->handler_left_ns) {
+	else if (req->handler_left_ns)
 		/* It moved on to another request. */
 		left = req->handler_left_ns;
-	} else {
+	else
 		return 0;
-	}
 	*before = on > req->start_ns ? on - req->start_ns : 0;
-	if (!waiting && left && left >= on && left < end_ns)
+	if (!req->handler_waiting && left && left >= on && left < end_ns)
 		*after = end_ns - left;
 	return REQ_F_HANDLER_TIMED;
+}
+
+/*
+ * A request is over with its handler off its thread: was it waiting? See
+ * handler_times. Its wait is counted here, less what other units of the
+ * request account for (units.h: park_own); of it, what its helpers waited
+ * for meanwhile, by kind (path.h), and the rest by its reason.
+ *
+ * A function of its own, called before req_end_of() and not from it: that
+ * one's frame has no room left in the chain of calls it is at the end of.
+ */
+__noinline int req_handler_settle(u64 id)
+{
+	struct req_state *req = bpf_map_lookup_elem(&REQ_TABLE, &id);
+	struct binding *b;
+	u64 own, left, end_ns;
+	u8 why;
+
+	if (!req || !req->handler_on_ns || !unit_moves(&req->first_unit))
+		return 0;
+	b = bpf_map_lookup_elem(&UNIT_BINDING, &req->first_unit);
+	if (!b || b->req_id != id || b->source != SRC_RUNTIME || !b->ran)
+		return 0;
+	why = b->off_why;
+	left = b->off_ns;
+	end_ns = req->end_ns;
+	if (!left || left >= end_ns || why == PARK_QUEUE || why >= PARK_MAX ||
+	    acc_total(&req->helper) <= b->hcov0)
+		return 0;
+	own = park_own(req, b, end_ns - left);
+#pragma unroll
+	for (int k = 0; k < TL_KINDS; k++) {
+		u64 d = req->helper_wait[k] > req->helper_wait0[k] ?
+				req->helper_wait[k] - req->helper_wait0[k] : 0;
+
+		if (d > own)
+			d = own;
+		if (d)
+			__sync_fetch_and_add(&req->park[PARK_WAKER_DISK + k], d);
+		own -= d;
+	}
+	if (own) {
+		why = b->off_why;
+		if (why < PARK_MAX)
+			__sync_fetch_and_add(&req->park[why], own);
+	}
+	req->handler_waiting = 1;
+	return 0;
 }
 
 /*
@@ -225,6 +262,9 @@ __noinline int req_end_of(u64 id)
 			event->parked_busy_ns = req->park[PARK_BUSY];
 			event->parked_waker_gc_ns = req->park[PARK_WAKER_GC];
 			event->parked_waker_disk_ns = req->park[PARK_WAKER_DISK];
+			event->parked_waker_down_ns = req->park[PARK_WAKER_DOWN];
+			event->parked_waker_sleep_ns = req->park[PARK_WAKER_SLEEP];
+			event->parked_waker_client_ns = req->park[PARK_WAKER_CLIENT];
 			event->helpers = (u32)req->helpers;
 			event->_pad3 = 0;
 			event->before_handler_ns = before;
@@ -265,6 +305,7 @@ static __always_inline void req_end(u64 id, u64 end_ns, u16 status, u8 flags,
 		req->end_unit = *last_unit;
 	else
 		__builtin_memset(&req->end_unit, 0, sizeof(req->end_unit));
+	req_handler_settle(id);
 	req_end_of(id);
 }
 

@@ -273,11 +273,11 @@ static __always_inline void classify_sleep(struct carrier *cr, u64 asleep)
 		/* A wait for the disk: on the thread's timeline, for what it wakes (request/path.h). */
 		if (cr->off_seg == SEG_BLK_IO && cr->self_tid) {
 			struct unit_key me = thread_unit(cr->unit.tgid, cr->self_tid);
-			struct disk_tl *tl = dtl_of(&me, true);
+			struct wait_tl *tl = tl_of(&me, TL_DISK, true);
 
 			if (tl) {
-				dtl_add(tl, cr->off_ns, cr->off_ns + asleep, asleep);
-				cr->dtl_last = cr->off_ns + asleep;
+				tl_add(tl, cr->off_ns, cr->off_ns + asleep, asleep);
+				cr->tl_last[TL_DISK] = cr->off_ns + asleep;
 			}
 		}
 		return;
@@ -388,26 +388,44 @@ int BPF_PROG(req_waking, struct task_struct *p)
 		if (waker)
 			cr->waker_req = waker->req_id;
 		/*
-		 * What the waker waited for the disk while this thread slept
-		 * is this thread's wait for the disk too (a lock the waker
-		 * held while it read, a result it hands over): on its
-		 * timeline, for what it wakes in turn (request/path.h). Not a
-		 * runtime's thread with no unit on it: that one was idle, and
-		 * the unit it is woken to run takes the waker's disk itself.
+		 * What the waker waited for while this thread slept, itself
+		 * or the unit it runs, is what this thread waited for too (a
+		 * lock the waker held while it read, a result it hands over):
+		 * on its timelines, for what it wakes in turn (request/path.h).
+		 * Not a runtime's thread with no unit on it: that one was idle,
+		 * and the unit it is woken to run takes the waker's waits itself.
 		 */
-		if (waker && waker->self_tid && cr->self_tid && cr->unit.kind != UNIT_RUNTIME &&
-		    waker->dtl_last > cr->off_ns) {
-			struct unit_key by = thread_unit(waker->unit.tgid, waker->self_tid);
-			u64 now = bpf_ktime_get_boot_ns();
-			u64 d = dtl_query(bpf_map_lookup_elem(&DISK_TL, &by), cr->off_ns, now);
+		if (waker && waker->self_tid && cr->self_tid && cr->unit.kind != UNIT_RUNTIME) {
+			bool unit = unit_moves(&waker->unit) && waker->utl_last > cr->off_ns;
+			struct unit_key me = thread_unit(cr->unit.tgid, cr->self_tid);
+			struct tl_ask ask = {};
+			u64 now = 0;
 
-			if (d) {
-				struct unit_key me = thread_unit(cr->unit.tgid, cr->self_tid);
-				struct disk_tl *tl = dtl_of(&me, true);
+			ask.thr = thread_unit(waker->unit.tgid, waker->self_tid);
+			ask.unit = waker->unit;
+			ask.t0 = cr->off_ns;
 
+#pragma unroll
+			for (int k = 0; k < TL_KINDS; k++) {
+				bool thr = waker->tl_last[k] > cr->off_ns;
+				struct wait_tl *tl;
+				u64 d, from;
+
+				if (!thr && !unit)
+					continue;
+				if (!now)
+					now = bpf_ktime_get_boot_ns();
+				ask.now = now;
+				ask.kind = k;
+				ask.has_thr = thr;
+				ask.has_unit = unit;
+				tl_window(&ask);
+				d = ask.d;
+				from = ask.from;
+				tl = d ? tl_of(&me, k, true) : NULL;
 				if (tl) {
-					dtl_add(tl, cr->off_ns, now, d);
-					cr->dtl_last = now;
+					tl_add(tl, from < now ? from : cr->off_ns, now, d);
+					cr->tl_last[k] = now;
 				}
 			}
 		}

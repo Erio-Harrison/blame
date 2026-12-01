@@ -378,6 +378,14 @@ struct request_event {
 	 * what it waited for was being read from, or flushed to, the disk.
 	 */
 	u64 parked_waker_disk_ns;
+	/*
+	 * The same for an answer on a connection the process called out on
+	 * (PARK_WAKER_DOWN), and for a timer (PARK_WAKER_SLEEP).
+	 */
+	u64 parked_waker_down_ns;
+	u64 parked_waker_sleep_ns;
+	/* And for the client to send (PARK_WAKER_CLIENT). */
+	u64 parked_waker_client_ns;
 };
 
 /* h2_headers_event.bits */
@@ -619,7 +627,7 @@ ASSERT_OFFSET(struct proc_cfg, tokio_task_id, 12);
 ASSERT_OFFSET(struct proc_cfg, grpc_id_off, 18);
 ASSERT_OFFSET(struct proc_cfg, rs_entries_ptr, 20);
 ASSERT_OFFSET(struct proc_cfg, rs_entries_len, 22);
-ASSERT_LAYOUT(struct request_event, 520);
+ASSERT_LAYOUT(struct request_event, 544);
 ASSERT_OFFSET(struct request_event, req_id, 40);
 ASSERT_OFFSET(struct request_event, first_unit, 64);
 ASSERT_OFFSET(struct request_event, cpu_ns, 96);
@@ -641,6 +649,8 @@ ASSERT_OFFSET(struct request_event, parked_waker_ns, 488);
 ASSERT_OFFSET(struct request_event, parked_busy_ns, 496);
 ASSERT_OFFSET(struct request_event, parked_waker_gc_ns, 504);
 ASSERT_OFFSET(struct request_event, parked_waker_disk_ns, 512);
+ASSERT_OFFSET(struct request_event, parked_waker_sleep_ns, 528);
+ASSERT_OFFSET(struct request_event, parked_waker_client_ns, 536);
 ASSERT_LAYOUT(struct h2_headers_event, 320);
 ASSERT_OFFSET(struct h2_headers_event, data, 64);
 ASSERT_LAYOUT(struct h2_fields_event, 208);
