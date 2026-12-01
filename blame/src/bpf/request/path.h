@@ -482,7 +482,7 @@ static __noinline int path_takeover(struct unit_path *p, const struct unit_key *
 		return 0;
 	if (self && self->self_tid)
 		ask.thr = thread_unit(self->unit.tgid, self->self_tid);
-	if (waker && w)
+	if (waker && waker->kind)
 		ask.unit = *waker;
 	ask.t0 = t0;
 	ask.now = now;
@@ -492,7 +492,12 @@ static __noinline int path_takeover(struct unit_path *p, const struct unit_key *
 #pragma unroll
 	for (int k = 0; k < TL_KINDS; k++) {
 		bool thr = self && self->self_tid && self->tl_last[k] > t0;
-		bool unit = w && w->tl_last[k] > t0;
+		/*
+		 * The waker's own timelines: by its path, or, for one that
+		 * has none (it never left a thread: a closure of tokio's
+		 * blocking pool), by what the thread it is on noted of it.
+		 */
+		bool unit = waker && waker->kind && ((w && w->tl_last[k] > t0) || (self && self->utl_last > t0));
 		u64 d, from;
 
 		if (!thr && !unit)

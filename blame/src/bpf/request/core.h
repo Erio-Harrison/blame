@@ -83,7 +83,8 @@ static __always_inline u8 handler_times(u64 id, const struct req_state *req, u64
 
 /*
  * A request is over with its handler off its thread: was it waiting? See
- * handler_times. Its wait is counted here, less what other units of the
+ * handler_times. Also for a unit that is the request's own by having read it,
+ * with no handler pointed out: its wait would be counted nowhere. Its wait is counted here, less what other units of the
  * request account for (units.h: park_own); of it, what its helpers waited
  * for meanwhile, by kind (path.h), and the rest by its reason.
  *
@@ -97,10 +98,15 @@ __noinline int req_handler_settle(u64 id)
 	u64 own, left, end_ns;
 	u8 why;
 
-	if (!req || !req->handler_on_ns || !unit_moves(&req->first_unit))
+	if (!req || !unit_moves(&req->first_unit))
 		return 0;
+	/*
+	 * The request's own unit: the handler a runtime bound to it, or the
+	 * unit that read it (an HTTP/1 handler in Go is the goroutine that
+	 * read the request).
+	 */
 	b = bpf_map_lookup_elem(&UNIT_BINDING, &req->first_unit);
-	if (!b || b->req_id != id || b->source != SRC_RUNTIME || !b->ran)
+	if (!b || b->req_id != id || (b->source != SRC_RUNTIME && b->source != SRC_OBSERVED))
 		return 0;
 	why = b->off_why;
 	left = b->off_ns;

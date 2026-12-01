@@ -270,14 +270,32 @@ static __always_inline void classify_sleep(struct carrier *cr, u64 asleep)
 	 */
 	if (cr->off_seg) {
 		add_time(cr, cr->off_seg, asleep);
-		/* A wait for the disk: on the thread's timeline, for what it wakes (request/path.h). */
+		/*
+		 * A wait for the disk, for what is woken next (request/path.h):
+		 * on the timeline of the unit that was on the thread, if one
+		 * was. A runtime's thread runs one goroutine or task after
+		 * another, and a goroutine goes on on another thread after a
+		 * system call: kept by thread, one unit's wait for the disk
+		 * went to whatever another unit woke from the same thread, and
+		 * was missing where its own wake came from another. The
+		 * thread's own timeline is for a thread that is no runtime's.
+		 */
 		if (cr->off_seg == SEG_BLK_IO && cr->self_tid) {
-			struct unit_key me = thread_unit(cr->unit.tgid, cr->self_tid);
+			bool own = unit_moves(&cr->unit) && cr->unit.id;
+			struct unit_key me = own ? cr->unit : thread_unit(cr->unit.tgid, cr->self_tid);
 			struct wait_tl *tl = tl_of(&me, TL_DISK, true);
+			u64 end = cr->off_ns + asleep;
 
-			if (tl) {
-				tl_add(tl, cr->off_ns, cr->off_ns + asleep, asleep);
-				cr->tl_last[TL_DISK] = cr->off_ns + asleep;
+			if (tl)
+				tl_add(tl, cr->off_ns, end, asleep);
+			if (tl && own) {
+				struct unit_path *p = path_of(&cr->unit, false);
+
+				if (p)
+					p->tl_last[TL_DISK] = end;
+				cr->utl_last = end;
+			} else if (tl) {
+				cr->tl_last[TL_DISK] = end;
 			}
 		}
 		return;
