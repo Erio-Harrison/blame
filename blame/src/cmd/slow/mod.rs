@@ -14,6 +14,7 @@ mod summary;
 use std::{
     cell::RefCell,
     collections::HashMap,
+    io::Write,
     rc::Rc,
     time::{Duration, Instant},
 };
@@ -388,8 +389,18 @@ fn list_max(opt: &SlowOpt) -> Option<u64> {
     }
 }
 
+/// Where the requests of one batch are written: one write to the standard
+/// output for the batch, not one for each. Line by line, a server answering
+/// tens of thousands of calls a second fills the ring buffer faster than the
+/// agent empties it when every call is listed (`--list 0`): 60-80% of the
+/// records were lost so at 50,000 calls a second.
+fn batch_out() -> std::io::BufWriter<std::io::StdoutLock<'static>> {
+    std::io::BufWriter::with_capacity(256 * 1024, std::io::stdout().lock())
+}
+
 /// Write one slow request in the format asked for.
 fn print_request(
+    out: &mut impl Write,
     event: &RequestEvent,
     what: Option<&Meta>,
     resolver: &mut Resolver,
@@ -399,11 +410,11 @@ fn print_request(
     let label = resolver.label(event.hdr.cgroup_id);
     if opt.json {
         let service = (label != UNATTRIBUTED).then_some(label.as_str());
-        println!("{}", json::call(event, what, service, wall_offset));
+        let _ = writeln!(out, "{}", json::call(event, what, service, wall_offset));
     } else if opt.raw {
-        println!("{}", render_raw(event, what));
+        let _ = writeln!(out, "{}", render_raw(event, what));
     } else {
-        print!("{}", render_request(event, what, &label, wall_offset));
+        let _ = write!(out, "{}", render_request(event, what, &label, wall_offset));
     }
 }
 
@@ -417,9 +428,11 @@ fn print_slowest(
     let mut inbox = inbox.borrow_mut();
     let kept = std::mem::take(&mut inbox.slowest).into_sorted_vec();
     inbox.listed += kept.len() as u64;
+    let mut out = batch_out();
     for one in &kept {
-        print_request(&one.event, one.what.as_ref(), resolver, opt, wall_offset);
+        print_request(&mut out, &one.event, one.what.as_ref(), resolver, opt, wall_offset);
     }
+    let _ = out.flush();
 }
 
 /// The summaries of a window, or of the whole run, as records: services,
@@ -496,6 +509,7 @@ fn print_requests(
         resolver.learn(&event);
     }
     let slow_ns = (opt.above.max(0.0) * 1e6) as u64;
+    let mut out = batch_out();
     for event in requests.drain(..) {
         let http2 = event.flags & REQ_F_HTTP2 != 0;
         let what = http2
@@ -528,8 +542,9 @@ fn print_requests(
             continue;
         }
         *listed += 1;
-        print_request(&event, what.as_ref(), resolver, opt, wall_offset);
+        print_request(&mut out, &event, what.as_ref(), resolver, opt, wall_offset);
     }
+    let _ = out.flush();
 }
 
 #[cfg(test)]
