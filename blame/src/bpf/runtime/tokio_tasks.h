@@ -343,10 +343,18 @@ int up_tokio_wake(struct pt_regs *ctx)
 	else
 		why = PARK_OTHER;
 	req = bpf_map_lookup_elem(&REQ_TABLE, &b->req_id);
-	/* Of the wait, what its waker's path waited for a CPU is not `why`'s. */
-	if (req && now > b->off_ns)
-		__sync_fetch_and_add(&req->park[why], now - b->off_ns -
-						  (p && p->woken_ns == now ? path_waker(req, p, b->off_ns, now) : 0));
+	/*
+	 * Of the wait, what its waker's path waited for a CPU is not `why`'s,
+	 * nor what another unit of the request did meanwhile (units.h: park_own).
+	 */
+	if (req && now > b->off_ns) {
+		u64 own = park_own(req, b, now - b->off_ns);
+		u64 waker = p && p->woken_ns == now ? path_waker(req, p, b->off_ns, now) : 0;
+
+		if (own > waker)
+			__sync_fetch_and_add(&req->park[why], own - waker);
+		b->cov0 = req_cov(req);
+	}
 	b->off_ns = now;
 	b->off_why = PARK_QUEUE;
 	b->woke = 1;
