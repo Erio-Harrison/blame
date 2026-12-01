@@ -449,6 +449,12 @@ struct binding {
 	 * request's units at work or waiting, and is not this one's wait again.
 	 */
 	u64 cov0;
+	/*
+	 * And all the time the units it spawned had been given: if they are
+	 * given more while it is off its thread, it is waiting for them, not
+	 * done (request/core.h: handler_times).
+	 */
+	u64 hcov0;
 };
 
 /*

@@ -46,13 +46,21 @@ static __always_inline void req_abort(u64 id)
  * since is no park of it (that would be counted when it is back, after the
  * request is gone), so the two never overlap with request_event.parked_ns.
  * REQ_F_HANDLER_TIMED if known.
+ *
+ * Unless it was not done but waiting: it parked for a reason (a channel, a
+ * lock; not merely taken off its thread), and the units it spawned were given
+ * time for the request after it left. A streaming handler that hands the
+ * stream to a goroutine and waits for it to end is such a one (etcd's
+ * LeaseKeepAlive), and the request can be over, answered by that goroutine,
+ * with the handler never back. That wait is its reason's, as it would have
+ * been had it come back in time.
  */
-static __always_inline u8 handler_times(u64 id, const struct req_state *req, u64 end_ns,
-					u64 *before, u64 *after)
+static __always_inline u8 handler_times(u64 id, struct req_state *req, u64 end_ns, u64 *before,
+					u64 *after)
 {
 	struct binding *b;
 	u64 on = req->handler_on_ns;
-
+	bool waiting = false;
 	u64 left;
 
 	*before = 0;
@@ -60,15 +68,26 @@ static __always_inline u8 handler_times(u64 id, const struct req_state *req, u64
 	if (!on || !unit_moves(&req->first_unit))
 		return 0;
 	b = bpf_map_lookup_elem(&UNIT_BINDING, &req->first_unit);
-	if (b && b->req_id == id && b->source == SRC_RUNTIME && b->ran)
+	if (b && b->req_id == id && b->source == SRC_RUNTIME && b->ran) {
+		u8 why = b->off_why;
+
 		left = b->off_ns;
-	else if (req->handler_left_ns)
+		if (left && left < end_ns && why != PARK_QUEUE && why < PARK_MAX &&
+		    acc_total(&req->helper) > b->hcov0) {
+			u64 own = park_own(req, b, end_ns - left);
+
+			if (own)
+				__sync_fetch_and_add(&req->park[why], own);
+			waiting = true;
+		}
+	} else if (req->handler_left_ns) {
 		/* It moved on to another request. */
 		left = req->handler_left_ns;
-	else
+	} else {
 		return 0;
+	}
 	*before = on > req->start_ns ? on - req->start_ns : 0;
-	if (left && left >= on && left < end_ns)
+	if (!waiting && left && left >= on && left < end_ns)
 		*after = end_ns - left;
 	return REQ_F_HANDLER_TIMED;
 }
