@@ -110,6 +110,9 @@ LATENCY_ERR_PCT_MAX=5
 # figure, and the error of the totals. Seen in the dev VM: 98-100%, within 4%.
 ATTR_OK_PCT_MIN=90
 ATTR_ERR_PCT_MAX=10
+# What a wait behind another wait matches the server on: a lower bound, cut
+# where it cannot be told where in the wait it fell.
+BEHIND_OK_PCT_MIN=80
 # Sleep charged to requests that never slept, as a share of the idle time the
 # server reported. Without the wake-source rules this is 25-100%.
 IDLE_PCT_MAX=1
@@ -1679,6 +1682,30 @@ pk_expect() {
         && ok "$name: next to none put under a kind the server did not wait on ($(val why_wrong_us)us over $(val kernel) requests)" \
         || bad "$name: $(val why_wrong_us)us put under a kind the server did not wait on ($(val kernel) requests)"
 }
+# What the handler waits for is another goroutine or task, started with the
+# server, and that one is asleep on a timer, flushing a file to disk, or
+# waiting for the backend: the handler's wait is on a channel or a task, and of
+# it, what the one it waited for waited for is shown apart (waker_sleep,
+# waker_disk, waker_down). A lower bound, never more than the server says.
+BH_PATHS="/n?size=200&cpu=600,/w?size=200&cpu=300&wsleep=1500,/w?size=200&cpu=300&wdisk=64,/w?size=200&cpu=300&wdown=1500"
+# bh_expect CASE OWN: OWN is the kind the handler's own wait has (channel, task).
+bh_expect() {
+    local name=$1 own=$2 kind
+    ge "$(val "why_${own}_ok_pct")" "$ATTR_OK_PCT_MIN" && (( $(val "why_${own}_n") > 100 )) \
+        && ok "$name: the handler's wait, with what is taken out of it, is still the server's ($(val "why_${own}_ok_pct")% of $(val "why_${own}_n"))" \
+        || bad "$name: $own: ok $(val "why_${own}_ok_pct")% of $(val "why_${own}_n"), total $(val "why_${own}_err_pct")%"
+    for kind in sleep disk down; do
+        ge "$(val "behind_${kind}_ok_pct")" "$BEHIND_OK_PCT_MIN" && (( $(val "behind_${kind}_n") > 50 )) \
+            && ok "$name: what it waited for was waiting for: $kind matches the server's ($(val "behind_${kind}_ok_pct")% of $(val "behind_${kind}_n"), total $(val "behind_${kind}_err_pct")%)" \
+            || bad "$name: behind, $kind: ok $(val "behind_${kind}_ok_pct")% of $(val "behind_${kind}_n"), total $(val "behind_${kind}_err_pct")%"
+    done
+    (( $(val behind_over) * 100 <= $(val kernel) && $(val behind_wrong_us) <= $(val kernel) * 10 )) \
+        && ok "$name: never more than the server says ($(val behind_over) over), next to none where there was no such wait ($(val behind_wrong_us)us over $(val kernel) requests)" \
+        || bad "$name: behind: $(val behind_over) over the server's, $(val behind_wrong_us)us where there was no such wait ($(val kernel) requests)"
+    (( $(val park_sum_n) > 100 && $(val park_sum_over) == 0 )) \
+        && ok "$name: the reasons never add up to more than the time off every thread ($(val park_sum_n) requests)" \
+        || bad "$name: the reasons add up to more than the time off thread on $(val park_sum_over) of $(val park_sum_n)"
+}
 # A server short of CPU: two processes spin on the one CPU it runs on.
 # Its handler calls a backend that takes 500 us itself; once the answer
 # is there, the thread that wakes the goroutine or task waits for that CPU.
@@ -1735,6 +1762,7 @@ if { tk_build --offline 2>/dev/null || tk_build; }; then
         pk_expect tokio-ct "task blocking sleep network"
     }
     hog_case tokio-hogs "$TK_TT/release/tokio_truth"
+    pk_run tokio-behind "$TK_TT/release/tokio_truth" 2 8 2000 "$BH_PATHS" && bh_expect tokio-behind task
 else
     bad "tokio: the test server did not build"
 fi
@@ -1769,6 +1797,47 @@ if [[ -n "$PK_GO" ]]; then
         pk_expect go
     }
     pk_run go-busy "$WORK/go_truth" 2 32 0 "$PK_PATHS" && pk_expect go-busy
+    pk_run go-behind "$WORK/go_truth" 2 8 2000 "$BH_PATHS" && bh_expect go-behind channel
+    # Two goroutines that are both the request's own, both waiting: one
+    # started with the server reads the request's body, which the client sends
+    # in three parts 1.5 ms apart, and the handler waits on a channel for it.
+    # The request waits for the client; each moment off every thread has one
+    # reason, and they add up to no more than there was.
+    start_server tpc "$BACKEND_PORT" "$WORK/be.bin"
+    spawn "$WORK/go_truth" "$PORT" "$WORK/p_go-body.bin" -b "$BACKEND_PORT" -p 2
+    SERVER_PID="${_TRACKED[-1]}"
+    sleep 0.5
+    if start_agent "$WORK/p_go-body.log" --pid "$SERVER_PID" --deep; then
+        python3 "$WORKLOADS/http_body_load.py" "$PORT" 8 "$DUR" "/b?size=200&cpu=300&rbody=1" 6000 1500 >/dev/null 2>&1
+        stop_agent
+        stop_servers
+        check "$WORK/p_go-body.bin" "$WORK/p_go-body.log" && {
+            ge "$(val why_network_ok_pct)" "$ATTR_OK_PCT_MIN" && (( $(val why_network_n) > 100 )) \
+                && ok "go-body: a request whose body another goroutine reads waits for the client ($(val why_network_ok_pct)% of $(val why_network_n), total $(val why_network_err_pct)%)" \
+                || bad "go-body: network: ok $(val why_network_ok_pct)% of $(val why_network_n), total $(val why_network_err_pct)%"
+            (( $(val park_sum_n) > 100 && $(val park_sum_over) == 0 )) \
+                && ok "go-body: the waits of the two goroutines are not both counted ($(val park_sum_n) requests)" \
+                || bad "go-body: the reasons add up to more than the time off thread on $(val park_sum_over) of $(val park_sum_n)"
+        }
+    else
+        stop_servers
+    fi
+    # A handler that is not back when its request ends: it waits on a channel
+    # for a goroutine it started, which sleeps and then answers itself (as a
+    # streaming handler waits for the goroutine it hands its stream to). The
+    # wait is a wait on a channel, not time after a handler that was done;
+    # of it, what that goroutine slept is shown apart.
+    pk_run go-handoff "$WORK/go_truth" 2 8 2000 "/n?size=200&cpu=600,/h?size=200&cpu=300&hsleep=1500" && {
+        ge "$(val why_channel_ok_pct)" "$ATTR_OK_PCT_MIN" && (( $(val why_channel_n) > 100 )) \
+            && ok "go-handoff: a handler still waiting when its request ends waited on a channel ($(val why_channel_ok_pct)% of $(val why_channel_n))" \
+            || bad "go-handoff: channel: ok $(val why_channel_ok_pct)% of $(val why_channel_n), total $(val why_channel_err_pct)%"
+        ge "$(val behind_sleep_ok_pct)" "$BEHIND_OK_PCT_MIN" && (( $(val behind_sleep_n) > 100 )) \
+            && ok "go-handoff: of it, what the goroutine it waited for slept ($(val behind_sleep_ok_pct)% of $(val behind_sleep_n), total $(val behind_sleep_err_pct)%)" \
+            || bad "go-handoff: behind, sleep: ok $(val behind_sleep_ok_pct)% of $(val behind_sleep_n), total $(val behind_sleep_err_pct)%"
+        (( $(val behind_after_us) <= 100 && $(val park_sum_over) == 0 )) \
+            && ok "go-handoff: none of it is time after the handler ($(val behind_after_us)us a request), and the reasons add up to no more than there was" \
+            || bad "go-handoff: after_handler $(val behind_after_us)us a request; reasons over the time off thread on $(val park_sum_over)"
+    }
     # Requests that allocate, with the collector run often: they help it and
     # wait for its cycles to end on the runtime's own semaphores, with the
     # reason package sync's waits have too. That is the collector's time,
