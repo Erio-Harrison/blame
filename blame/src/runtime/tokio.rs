@@ -351,7 +351,7 @@ fn header_probes(elf: &Elf) -> (Vec<Probe>, Option<(u16, u16)>, String) {
 
 /// The oldest tokio whose current-task id is a plain integer at the offset
 /// used here; older layouts differ and have not been wired up.
-const TOKIO_MIN_MINOR: u32 = 49;
+const TOKIO_MIN_MINOR: u32 = 48;
 /// The newest tokio the offset was checked on.
 const TOKIO_MAX_MINOR: u32 = 54;
 /// `Context.current_task_id` within the `CONTEXT` thread-local.
