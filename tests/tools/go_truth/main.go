@@ -26,6 +26,27 @@
 // record (type 3) holds what the spawned goroutines did: the CPU of their
 // spins, their write-and-flush time, and how many were started.
 //
+// Work behind a channel, after the spawned goroutines: wsleep=US, wdisk=KB,
+// wdown=US hand a job to one of the goroutines started with the server (not
+// by the request) and wait on a channel for its answer; that goroutine
+// sleeps US, appends KB to a file and flushes it to disk, or calls the
+// backend for US on a connection of its own. The handler's wait is a wait on
+// a channel (in the type 4 record); a record of type 7 holds how long the
+// goroutine it waited for was flushing, asleep and waiting for the backend.
+//
+// rbody=1, on a request with a body: one of those goroutines reads the body
+// from the client while the handler waits on a channel for it to have read
+// it all (as Go's reverse proxy has its transport's goroutine read the body
+// it forwards). Both are the request's own then, and both wait: the request
+// waits for the client, which the type 4 record says (network).
+//
+// A handler that is not back when its request ends, last: hsleep=US starts a
+// goroutine that sleeps US, then writes and flushes the response itself, and the handler
+// waits on a channel for it to be done (a streaming handler does so with the
+// goroutine it hands its stream to). The records are those of work behind a
+// channel: the handler's wait on the channel up to the response, and the
+// sleep of the goroutine it waited for; and that goroutine counts as spawned.
+//
 // Clock readings go through the vDSO, so the server makes no system calls
 // beyond the ones net/http makes anyway. The log is written on SIGTERM or
 // SIGINT.
@@ -37,6 +58,7 @@ import (
 	"crypto/tls"
 	"encoding/binary"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -55,7 +77,9 @@ const (
 	recReq  = 1
 	recHelp = 3
 	recPark = 4
-	fDown   = 8
+	// What the goroutine the handler waited for on a channel was waiting for.
+	recBehind = 7
+	fDown     = 8
 )
 
 // struct rec of http_truth.c.
@@ -108,7 +132,55 @@ type work struct {
 	helpCPU, helpIO, spawned uint64
 	// How long the handler's goroutine waited, by why; parked: any of these.
 	parkChan, parkSync, parkSleep, parkNet uint64
-	parked                                bool
+	parked                                 bool
+	// What the worker it waited for on a channel waited for; behind: any.
+	behindDisk, behindSleep, behindDown uint64
+	behind                              bool
+}
+
+// Work for one of the goroutines started with the server, and its answer:
+// how long it was flushing to disk, asleep, waiting for the backend.
+type job struct {
+	sleepUS, diskKB, downUS int
+	// A request's body to read to its end.
+	body  io.Reader
+	reply chan [3]uint64
+}
+
+// More workers than the load has connections: a job never waits for one.
+const workers = 64
+
+var jobs = make(chan job)
+
+func worker() {
+	var down net.Conn
+	for j := range jobs {
+		var did [3]uint64
+		if j.body != nil {
+			io.Copy(io.Discard, j.body)
+		}
+		if j.diskKB > 0 {
+			f := syncFiles.Get().(*os.File)
+			// The write too: it waits for the disk when too much is yet to be written out.
+			t0 := time.Now()
+			f.Write(body[:j.diskKB*1024])
+			f.Sync()
+			did[0] = uint64(time.Since(t0))
+			syncFiles.Put(f)
+		}
+		if j.sleepUS > 0 {
+			t0 := time.Now()
+			time.Sleep(time.Duration(j.sleepUS) * time.Microsecond)
+			did[1] = uint64(time.Since(t0))
+		}
+		if j.downUS > 0 && backend != "" {
+			t0 := time.Now()
+			if callOn(&down, j.downUS) {
+				did[2] = uint64(time.Since(t0))
+			}
+		}
+		j.reply <- did
+	}
 }
 
 // What a spawned goroutine does; it adds what it did to `did`.
@@ -179,6 +251,10 @@ func (c *conn) finish() {
 		c.recs = append(c.recs, rec{Type: recPark, Port: c.port, Seq: c.seq,
 			CPU: c.done.parkChan, Blk: c.done.parkSync, TDeq: c.done.parkSleep, TDown: c.done.parkNet})
 	}
+	if c.done.behind {
+		c.recs = append(c.recs, rec{Type: recBehind, Port: c.port, Seq: c.seq,
+			CPU: c.done.behindDisk, Blk: c.done.behindSleep, TDeq: c.done.behindDown})
+	}
 	if c.done.spawned > 0 {
 		c.recs = append(c.recs, rec{Type: recHelp, Port: c.port, Seq: c.seq,
 			CPU: c.done.helpCPU, Blk: c.done.helpIO, TDeq: c.done.spawned})
@@ -245,20 +321,23 @@ func (l listener) Accept() (net.Conn, error) {
 type connKey struct{}
 
 // One call to the backend on the goroutine's own connection; false if it failed.
-func (c *conn) call(us int) bool {
-	if c.down == nil {
+func (c *conn) call(us int) bool { return callOn(&c.down, us) }
+
+// One call to the backend on `*down`, dialled if it is not there yet.
+func callOn(down *net.Conn, us int) bool {
+	if *down == nil {
 		d, err := net.Dial("tcp", backend)
 		if err != nil {
 			return false
 		}
-		c.down = d
+		*down = d
 	}
-	if _, err := fmt.Fprintf(c.down, "GET /x?sleep=%d&size=100 HTTP/1.1\r\nHost: b\r\n\r\n", us); err != nil {
+	if _, err := fmt.Fprintf(*down, "GET /x?sleep=%d&size=100 HTTP/1.1\r\nHost: b\r\n\r\n", us); err != nil {
 		return false
 	}
 	buf := make([]byte, 0, 4096)
 	for {
-		n, err := c.down.Read(buf[len(buf):cap(buf)])
+		n, err := (*down).Read(buf[len(buf):cap(buf)])
 		if n <= 0 || err != nil {
 			return false
 		}
@@ -387,6 +466,24 @@ func handle(w http.ResponseWriter, r *http.Request) {
 		}
 		all.Wait()
 	}
+	if sl, kb, dn := param(r, "wsleep"), param(r, "wdisk"), param(r, "wdown"); sl > 0 || kb > 0 || dn > 0 {
+		j := job{sleepUS: sl, diskKB: kb, downUS: dn, reply: make(chan [3]uint64)}
+		t0 := time.Now()
+		jobs <- j
+		got := <-j.reply
+		did.parkChan += uint64(time.Since(t0))
+		did.parked = true
+		did.behindDisk, did.behindSleep, did.behindDown = got[0], got[1], got[2]
+		did.behind = true
+	}
+	if param(r, "rbody") > 0 {
+		j := job{body: r.Body, reply: make(chan [3]uint64)}
+		t0 := time.Now()
+		jobs <- j
+		<-j.reply
+		did.parkNet += uint64(time.Since(t0))
+		did.parked = true
+	}
 	if us := param(r, "bg"); us > 0 {
 		did.spawned++
 		go func() {
@@ -403,6 +500,28 @@ func handle(w http.ResponseWriter, r *http.Request) {
 		size = len(body)
 	}
 	w.Header().Set("Content-Length", strconv.Itoa(size))
+	if us := param(r, "hsleep"); us > 0 {
+		done := make(chan struct{})
+		did.spawned++
+		t0 := time.Now()
+		go func() {
+			time.Sleep(time.Duration(us) * time.Microsecond)
+			// What the handler waited, as far as the request goes: up to its answer.
+			did.behindSleep = uint64(time.Since(t0))
+			did.parkChan += uint64(time.Since(t0))
+			did.parked, did.behind = true, true
+			c.mu.Lock()
+			c.done = did
+			c.answered = true
+			c.mu.Unlock()
+			w.Write(body[:size])
+			// Out now, not when the handler returns: the request is over with the handler still waiting.
+			w.(http.Flusher).Flush()
+			close(done)
+		}()
+		<-done
+		return
+	}
 	// The one lock of the server's own the handler takes: a wait for it is a
 	// wait on a sync primitive like the others.
 	t0 := time.Now()
@@ -432,6 +551,10 @@ func main() {
 	}
 	logPath = os.Args[2]
 	bootAtBase, base = bootClock(), time.Now()
+
+	for i := 0; i < workers; i++ {
+		go worker()
+	}
 
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, syscall.SIGTERM, syscall.SIGINT)

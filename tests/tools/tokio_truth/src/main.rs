@@ -27,6 +27,15 @@
 //! (type 5) holds how long the handler's task waited on each kind: tasks it
 //! spawned (their join handles), the blocking pool, a timer, the backend.
 //!
+//! Work behind a channel, after the blocking pool: wsleep=US, wdisk=KB,
+//! wdown=US hand a job to one of the tasks started with the server (not by
+//! the request) and await its answer; that task sleeps US, has the blocking
+//! pool append KB to a file and flush it to disk, or calls the backend for US
+//! on a connection of its own. The handler's wait is a wait on a task (in
+//! the type 5 record); a record of type 7 holds how long the task it waited
+//! for was waiting for the write and the flush, asleep and waiting for the
+//! backend.
+//!
 //! Clock readings go through the vDSO, so the server makes no system calls
 //! beyond its socket calls. The log is written on SIGTERM or SIGINT.
 
@@ -45,6 +54,8 @@ use tokio::{
 const REC_REQ: u8 = 1;
 const REC_HELP: u8 = 3;
 const REC_WAIT: u8 = 5;
+/// What the task the handler waited for was itself waiting for.
+const REC_BEHIND: u8 = 7;
 const F_DOWN: u16 = 8;
 
 /// `struct rec` of http_truth.c.
@@ -69,6 +80,8 @@ struct Rec {
     wait_blocking: u64,
     wait_sleep: u64,
     wait_net: u64,
+    /// What the worker it waited for waited for: the disk, a timer, the backend.
+    behind: Option<[u64; 3]>,
 }
 
 impl Rec {
@@ -80,6 +93,9 @@ impl Rec {
         let waits = [self.wait_task, self.wait_blocking, self.wait_sleep, self.wait_net];
         if waits.iter().any(|&w| w > 0) {
             self.write_as(out, REC_WAIT, waits);
+        }
+        if let Some([disk, sleep, down]) = self.behind {
+            self.write_as(out, REC_BEHIND, [disk, sleep, down, 0]);
         }
     }
 
@@ -159,6 +175,43 @@ fn write_and_flush(kb: i64) -> u64 {
     let took = start.elapsed().as_nanos() as u64;
     SYNC_FILES.lock().unwrap().push(file);
     took
+}
+
+/// Work for one of the tasks started with the server, and where its answer
+/// goes: how long it waited for the flush, was asleep, waited for the backend.
+struct Job {
+    sleep_us: i64,
+    disk_kb: i64,
+    down_us: i64,
+    reply: tokio::sync::oneshot::Sender<[u64; 3]>,
+}
+
+/// The workers that have no job: more than the load has connections, so a job
+/// never waits for one.
+static WORKERS: Mutex<Vec<tokio::sync::mpsc::UnboundedSender<Job>>> = Mutex::new(Vec::new());
+const WORKER_TASKS: usize = 64;
+
+async fn worker(mut jobs: tokio::sync::mpsc::UnboundedReceiver<Job>, backend: Option<u16>) {
+    let mut down = None;
+    while let Some(job) = jobs.recv().await {
+        let mut did = [0u64; 3];
+        if job.disk_kb > 0 {
+            let kb = job.disk_kb;
+            did[0] = tokio::task::spawn_blocking(move || write_and_flush(kb)).await.unwrap_or(0);
+        }
+        if job.sleep_us > 0 {
+            let before = Instant::now();
+            tokio::time::sleep(Duration::from_micros(job.sleep_us as u64)).await;
+            did[1] = before.elapsed().as_nanos() as u64;
+        }
+        if let (true, Some(backend)) = (job.down_us > 0, backend) {
+            let before = Instant::now();
+            if call(&mut down, backend, job.down_us).await {
+                did[2] = before.elapsed().as_nanos() as u64;
+            }
+        }
+        let _ = job.reply.send(did);
+    }
 }
 
 /// What a spawned task did: (CPU, write-and-flush time, tasks it spawned).
@@ -383,6 +436,20 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
             }
             rec.wait_blocking += waiting.elapsed().as_nanos() as u64;
         }
+        let (sleep_us, disk_kb, down_us) = (param(path, "wsleep"), param(path, "wdisk"), param(path, "wdown"));
+        if sleep_us > 0 || disk_kb > 0 || down_us > 0 {
+            let free = WORKERS.lock().unwrap().pop();
+            if let Some(to) = free {
+                let (reply, answer) = tokio::sync::oneshot::channel();
+                let waiting = Instant::now();
+                let _ = to.send(Job { sleep_us, disk_kb, down_us, reply });
+                if let Ok(did) = answer.await {
+                    rec.wait_task += waiting.elapsed().as_nanos() as u64;
+                    rec.behind = Some(did);
+                }
+                WORKERS.lock().unwrap().push(to);
+            }
+        }
         let us = param(path, "bg");
         if us > 0 {
             rec.spawned += 1;
@@ -455,6 +522,11 @@ fn main() {
                 let _ = std::fs::File::create(&log_path).and_then(|mut file| file.write_all(&out));
                 std::process::exit(0);
             });
+        }
+        for _ in 0..WORKER_TASKS {
+            let (to, jobs) = tokio::sync::mpsc::unbounded_channel();
+            WORKERS.lock().unwrap().push(to);
+            tokio::spawn(worker(jobs, backend));
         }
         let listener = TcpListener::bind(("127.0.0.1", port))
             .await

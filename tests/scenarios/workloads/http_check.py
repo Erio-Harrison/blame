@@ -92,6 +92,25 @@ are within PAIR_TOL of the server's. Prints one `check key=value ...` line:
   why_wrong_us        what the agent put under one of those kinds where the
                       server waited on no such thing (only pairs with a park
                       or wait record)
+  behind_<kind>_n, behind_<kind>_ok_pct, behind_<kind>_err_pct
+                      for disk, sleep and down (type 7 records, Go and tokio):
+                      pairs whose handler waited for a goroutine or task
+                      that was flushing to disk, asleep on a timer or waiting
+                      for the backend that long, and how the agent's
+                      parked_waker_<kind>_ns compares (as for CPU)
+  behind_wrong_us     what the agent put under one of those where the
+                      goroutine or task waited for did no such thing (pairs
+                      with a type 7 record), and under any of them on pairs
+                      that waited on a channel, a lock, a timer or the
+                      backend themselves
+  behind_over         pairs where one of those is more than the server says
+                      the wait behind was (+100 us or 10%)
+  behind_after_us     on pairs with a type 7 record, the agent's mean
+                      after_handler_ns: a handler that waits for another
+                      goroutine to answer is not done
+  park_sum_n, park_sum_over
+                      pairs with any parked_* time, and those where they sum
+                      to more than the request was off every thread (+1 ms)
   chain_n, chain_net_us, chain_truth_us, chain_waker_us, chain_over
                       with NET_FLOOR_US (a backend that takes that long
                       itself): pairs whose only wait was the call; the
@@ -115,7 +134,7 @@ import sys
 REC = "<BBHIQQIIQQQQII"
 REC_SIZE = struct.calcsize(REC)
 FIELDS = "type label flags tid t0 t1 port seq cpu blk tdeq tdown tid_read outst".split()
-R_REQ, R_BLK, R_HELP, R_PARK, R_WAIT, R_POOL = 1, 2, 3, 4, 5, 6
+R_REQ, R_BLK, R_HELP, R_PARK, R_WAIT, R_POOL, R_BEHIND = 1, 2, 3, 4, 5, 6, 7
 L_DOWN, L_CLIENT, L_SLEEP, L_IO, L_MEM, L_FSVC = 2, 3, 5, 7, 8, 9
 F_DOWN = 8
 
@@ -125,11 +144,24 @@ PAIR_TOL = 300_000  # ns
 WHY = {"channel": "cpu", "sync": "blk", "sleep": "tdeq", "network": "tdown"}
 # tokio's server says what its task waited on by what it awaited (type 5).
 WHY_TOKIO = {"task": "cpu", "blocking": "blk", "sleep": "tdeq", "network": "tdown"}
+# What the goroutine or task a handler waited for was itself waiting for
+# (type 7) -> its field there; the agent's parked_waker_<kind>_ns.
+BEHIND = {"disk": "cpu", "sleep": "blk", "down": "tdeq"}
+# What the agent takes out of a wait's reason and shows apart.
+TAKEN_OUT = ("parked_waker_cpu_ns", "parked_late_ns", "parked_waker_gc_ns", "parked_waker_disk_ns",
+             "parked_waker_down_ns", "parked_waker_sleep_ns", "parked_waker_client_ns")
 
 
 def within(kernel, truth):
     """Close enough: 100 us, or 10% for longer times."""
     return abs(kernel - truth) <= max(100_000, truth // 10)
+
+
+def behind_ok(kernel, truth):
+    """What the one a handler waited for was waiting for: a lower bound. Never
+    more than the server's figure (as `within`); short of it by no more than
+    200 us or a quarter: the server's includes the wake and the wait to run."""
+    return truth - max(200_000, truth // 4) <= kernel <= truth + max(100_000, truth // 10)
 
 
 def load_truth(path):
@@ -186,6 +218,7 @@ def main():
     # How long the handler's goroutine waited on what, for servers that log it.
     waited = {(r["port"], r["seq"]): r for r in records if r["type"] == R_PARK}
     waited_tokio = {(r["port"], r["seq"]): r for r in records if r["type"] == R_WAIT}
+    waited_behind = {(r["port"], r["seq"]): r for r in records if r["type"] == R_BEHIND}
 
     # Time the server's threads spent asleep on behalf of each request.
     asleep, client_wait, io_wait, mem_wait, fsvc_wait = {}, {}, {}, {}, {}
@@ -239,6 +272,8 @@ def main():
     pool_wait = []
     why = {name: [] for name in list(WHY) + [n for n in WHY_TOKIO if n not in WHY]}
     why_wrong = 0
+    behind = {name: [] for name in BEHIND}
+    behind_wrong = behind_over = park_sum_n = park_sum_over = behind_after = behind_n = 0
     net_floor = int(os.environ.get("NET_FLOOR_US", "0")) * 1000
     chain_n = chain_net = chain_truth = chain_waker = chain_over = 0
     for t, k in pairs:
@@ -250,7 +285,7 @@ def main():
             # whole wait: with one kind waited on, the two are added.
             # (Waits of a few us, as for an uncontended lock, are not kinds.)
             kinds = [name for name, field in WHY.items() if w[field] > 20_000]
-            after = k.get("parked_waker_cpu_ns", 0) + k.get("parked_late_ns", 0) + k.get("parked_waker_gc_ns", 0)
+            after = sum(k.get(name, 0) for name in TAKEN_OUT)
             for name, field in WHY.items():
                 truth_ns = w[field]
                 kernel_ns = k.get(f"parked_{name}_ns", 0)
@@ -276,7 +311,7 @@ def main():
                 truth_ns = w[field]
                 kernel_ns = k.get(f"parked_{name}_ns", 0)
                 if truth_ns and len(kinds) == 1:
-                    why[name].append((kernel_ns + k.get("parked_runnable_ns", 0) + k.get("parked_waker_cpu_ns", 0) + k.get("parked_late_ns", 0) + k.get("parked_waker_gc_ns", 0), truth_ns))
+                    why[name].append((kernel_ns + k.get("parked_runnable_ns", 0) + sum(k.get(n, 0) for n in TAKEN_OUT), truth_ns))
                 elif not truth_ns:
                     why_wrong += kernel_ns
             if net_floor and w["tdown"] and len(kinds) == 1:
@@ -285,6 +320,26 @@ def main():
                 chain_truth += w["tdown"]
                 chain_waker += k.get("parked_waker_cpu_ns", 0)
                 chain_over += k.get("parked_waker_cpu_ns", 0) > w["tdown"] - net_floor + 50_000
+        # What the goroutine or task it waited for was waiting for. Never
+        # more than the server says; and none where there was no such wait.
+        b = waited_behind.get(key)
+        if b:
+            behind_after += k.get("after_handler_ns", 0)
+            behind_n += 1
+        for name, field in BEHIND.items():
+            kernel_ns = k.get(f"parked_waker_{name}_ns", 0)
+            if b and b[field]:
+                behind[name].append((kernel_ns, b[field]))
+                behind_over += kernel_ns > b[field] + max(100_000, b[field] // 10)
+            elif b or waited.get(key) or waited_tokio.get(key):
+                behind_wrong += kernel_ns
+        # The reasons a request was off every thread never add up to more
+        # than it was off them.
+        parks = sum(v for name, v in k.items() if name.startswith("parked_"))
+        if parks:
+            on_thread_ns = sum(v for name, v in k.items() if name in ("cpu_ns", "runq_ns") or (name.startswith("blocked_") and name != "blocked_fsvc_lock_ns"))
+            park_sum_n += 1
+            park_sum_over += parks > k["end_ns"] - k["start_ns"] - on_thread_ns + 1_000_000
         h = helped.get(key)
         if h:
             spawn.append((k.get("helpers", 0), h["tdeq"] + framework_spawns, k.get("helper_cpu_ns", 0), h["cpu"],
@@ -374,6 +429,10 @@ def main():
         + spawn_summary(spawn, spawn_extra, client_ok, ok_pct, err_pct)
         + "".join(f" why_{name}_n={len(v)} why_{name}_ok_pct={ok_pct(v):.2f} why_{name}_err_pct={err_pct(v):.2f}" for name, v in why.items())
         + f" why_wrong_us={why_wrong // 1000}"
+        + "".join(f" behind_{name}_n={len(v)} behind_{name}_ok_pct={pct(sum(behind_ok(*x) for x in v), len(v)):.2f} behind_{name}_err_pct={err_pct(v):.2f}" for name, v in behind.items())
+        + f" behind_wrong_us={behind_wrong // 1000} behind_over={behind_over}"
+        + f" behind_after_us={behind_after // max(behind_n, 1) // 1000}"
+        + f" park_sum_n={park_sum_n} park_sum_over={park_sum_over}"
         + f" chain_n={chain_n} chain_net_us={chain_net // max(chain_n, 1) // 1000}"
         + f" chain_truth_us={chain_truth // max(chain_n, 1) // 1000} chain_waker_us={chain_waker // max(chain_n, 1) // 1000}"
         + f" chain_over={chain_over}"
