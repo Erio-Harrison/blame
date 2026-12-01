@@ -45,7 +45,7 @@ sudo ./target/release/blame slow --json --duration 30   # the same as JSON, one 
 ```
 
 `slow` needs Linux 5.17 or newer (6.0 on arm64) and has only been run on arm64.
-Processes built with Go 1.18–1.27, or with tokio 1.49–1.54 and a symbol table,
+Processes built with Go 1.18–1.27, or with tokio 1.48–1.54 and a symbol table,
 are attributed by goroutine or task instead of by thread; `--threads-only`
 turns that off. gRPC calls (plaintext HTTP/2) are shown by method, status and
 trace id; their time is broken down for servers on grpc-go 1.40–1.85 and on
@@ -64,11 +64,15 @@ answer had arrived, and the process was short of CPU to pass it on (the
 goroutine or task that reads the connection waiting to run, Go's netpoll or
 tokio's I/O driver waiting for a CPU). It is a lower bound: where data of
 several HTTP/2 streams is read together, the wait before the last of it
-arrived is not counted. And what had to wake it waited for the disk
-(`waker_disk`): a request parked on a channel or a join handle while a worker,
-a blocking pool or a helper reads or flushes the disk for it shows that disk,
-also through a lock the reader held and when it is queued behind other
-requests' work. It costs
+arrived is not counted. And what the goroutine, task or thread that had to
+wake it was itself waiting for meanwhile, followed back along the wakes: the
+disk (`waker_disk`: a request parked on a channel or a join handle while a
+worker, a blocking pool or a helper reads or flushes the disk for it, also
+through a lock the reader held and when it is queued behind other requests'
+work), an answer on a connection the process called out on (`waker_down`: a
+handler waiting on a channel for a pooled HTTP client, a raft round to the
+peers), a timer (`waker_sleep`: a task that waits out a timeout), the client
+to send (`waker_client`). Each is a lower bound. It costs
 some 10-13% of throughput on light Go requests (the default mode some 6-8%).
 In a process attributed by thread that computes in parallel with GNU's OpenMP
 runtime (libgomp: PyTorch's Linux wheels bring their own), `--deep` follows

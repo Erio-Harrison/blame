@@ -77,8 +77,11 @@ static __always_inline int tokio_poll_enter(u64 header, bool blocking)
 		cr->in_blocking = 1;
 	now = bpf_ktime_get_boot_ns();
 	/* Its wait to be run since it was woken is on its path (request/path.h). */
-	if (cr->rt.flags & PROC_F_PARK)
-		path_run(&unit, now, &woken);
+	if (cr->rt.flags & PROC_F_PARK) {
+		struct unit_path *p = path_run(&unit, now, &woken);
+
+		cr->utl_last = p ? tl_latest(p) : 0;
+	}
 	unit_set(cr, &unit, now);
 	return 0;
 }
@@ -95,7 +98,7 @@ static __always_inline int tokio_poll_leave(void)
 	now = bpf_ktime_get_boot_ns();
 	/* Done with this poll: it waits for whatever wakes it (request/path.h). */
 	if ((cr->rt.flags & PROC_F_PARK) && cr->unit.kind == UNIT_TOKIO_TASK && cr->unit.id)
-		path_park(&cr->unit, now, cr->would_block ? cr->wb_sk : cr->last_sk, !cr->would_block, false);
+		path_park(&cr->unit, now, cr->would_block ? cr->wb_sk : cr->last_sk, !cr->would_block, false, 0);
 	unit = tokio_task(cr->unit.tgid, 0);
 	unit_set(cr, &unit, now);
 	return 0;
@@ -327,6 +330,11 @@ int up_tokio_wake(struct pt_regs *ctx)
 			p = path_wake(&unit, &cr->unit, NULL, now);
 		else
 			p = path_wake(&unit, NULL, NULL, now);
+		/* A timer woke it: its own wait for one, for what it wakes in turn (request/path.h). */
+		if (cr->drv == DRV_TIME && p && p->woken_ns == now && now > p->park_ns) {
+			tl_credit(&unit, TL_SLEEP, p->park_ns, now, now - p->park_ns);
+			p->tl_last[TL_SLEEP] = now;
+		}
 	}
 	b = bpf_map_lookup_elem(&UNIT_BINDING, &unit);
 	/* Only a request's own task, while it is off every thread. */
@@ -349,7 +357,7 @@ int up_tokio_wake(struct pt_regs *ctx)
 	 */
 	if (req && now > b->off_ns) {
 		u64 own = park_own(req, b, now - b->off_ns);
-		u64 waker = p && p->woken_ns == now ? path_waker(req, p, b->off_ns, now) : 0;
+		u64 waker = p && p->woken_ns == now ? path_waker(req, p, b->off_ns, now, own) : 0;
 
 		if (own > waker)
 			__sync_fetch_and_add(&req->park[why], own - waker);

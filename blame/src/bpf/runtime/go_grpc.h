@@ -230,6 +230,7 @@ static __always_inline void go_run_path(struct carrier *cr, const struct unit_ke
 	if (p && p->park_ns && !p->woken_ns)
 		path_wake(unit, NULL, cr, now);
 	p = path_run(unit, now, &woken);
+	cr->utl_last = p ? tl_latest(p) : 0;
 	if (!p || !woken)
 		return;
 	b = bpf_map_lookup_elem(&UNIT_BINDING, unit);
@@ -237,7 +238,7 @@ static __always_inline void go_run_path(struct carrier *cr, const struct unit_ke
 	    b->off_why == PARK_QUEUE || b->off_why == PARK_GC)
 		return;
 	req = bpf_map_lookup_elem(&REQ_TABLE, &b->req_id);
-	waker = path_waker(req, p, b->off_ns, woken);
+	waker = path_waker(req, p, b->off_ns, woken, req ? park_own(req, b, now - b->off_ns) : 0);
 	/* Counted already: not what another unit did meanwhile (units.h: park_own). */
 	b->off_ns += waker;
 	b->cov0 += waker;

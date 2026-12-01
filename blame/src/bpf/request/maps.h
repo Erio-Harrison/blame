@@ -100,10 +100,31 @@ enum park {
 	 * disk (request/path.h: path_disk).
 	 */
 	PARK_WAKER_DISK,
+	/*
+	 * The same for an answer on a connection the process called out on (a
+	 * downstream call, a peer): what had to wake it waited for that.
+	 */
+	PARK_WAKER_DOWN,
+	/* The same for a timer: what had to wake it slept until one fired. */
+	PARK_WAKER_SLEEP,
+	/*
+	 * The same for the client: what had to wake it waited for the client
+	 * to send (the goroutine or task that reads the connection).
+	 */
+	PARK_WAKER_CLIENT,
 	PARK_MAX,
 };
 /* The first seven are request_event.parked_ns, the rest come after it. */
-_Static_assert(PARK_MAX == 13, "request_event.parked_ns, parked_task_ns, parked_blocking_ns, parked_waker_ns, parked_busy_ns, parked_waker_gc_ns, parked_waker_disk_ns");
+_Static_assert(PARK_MAX == 16, "request_event.parked_ns, parked_task_ns, parked_blocking_ns, parked_waker_ns, parked_busy_ns, parked_waker_gc_ns, parked_waker_disk_ns, parked_waker_down_ns, parked_waker_sleep_ns, parked_waker_client_ns");
+
+/*
+ * What a thread or a unit waited for, kept over time so that what it wakes
+ * can take it over (struct wait_tl below, request/path.h): the disk, an
+ * answer on a connection the process called out on, a timer, the client to
+ * send. In the order of PARK_WAKER_DISK and those after it.
+ */
+enum tl_kind { TL_DISK = 0, TL_DOWN, TL_SLEEP, TL_CLIENT, TL_KINDS };
+_Static_assert(TL_KINDS == 4, "indexes are masked with 3");
 
 /* What woke a sleeping thread. */
 enum { WAKE_OTHER = 0, WAKE_CLIENT, WAKE_LISTEN, WAKE_DOWN };
@@ -180,7 +201,9 @@ struct req_state {
 	u16 rport;
 	u8 line_len;
 	u8 flags;
-	u8 _pad[2];
+	/* Over with its handler still waiting for its helpers (core.h: req_handler_settle). */
+	u8 handler_waiting;
+	u8 _pad[1];
 	/* HTTP/2: the stream. */
 	u32 stream_id;
 	u32 _pad2;
@@ -190,6 +213,14 @@ struct req_state {
 	/* Time of the units it spawned (SRC_SPAWN), kept apart. */
 	struct seg_acc helper;
 	u64 helpers;
+	/*
+	 * What the units it spawned waited for, by kind (enum tl_kind), their
+	 * own waits and those taken over from what woke them: of a handler's
+	 * wait for its helpers, what they were waiting for.
+	 */
+	u64 helper_wait[TL_KINDS];
+	/* As of when its handler last left its thread (units.h: unit_off_note). */
+	u64 helper_wait0[TL_KINDS];
 	u64 observed_ns;
 	u64 retro_ns;
 	u64 down_wait_ns;
@@ -292,11 +323,13 @@ struct carrier {
 	/* Go: where runtime.execute starts in this process, as its probe saw it (0: not yet). */
 	u64 go_execute_pc;
 	/*
-	 * When the latest wait for the disk on this thread's timeline ended
-	 * (DISK_TL; 0: it has none): whether the timeline is worth looking up
-	 * for a wait that began at a given time.
+	 * When the latest wait on each of this thread's timelines ended
+	 * (WAIT_TL; 0: it has none): whether a timeline is worth looking up
+	 * for a wait that began at a given time. And the same for the unit it
+	 * runs, the latest of its timelines, as of when it was put here.
 	 */
-	u64 dtl_last;
+	u64 tl_last[TL_KINDS];
+	u64 utl_last;
 	/* The thread's own number, as the agent numbers it (0: not said yet). */
 	u32 self_tid;
 	/* Its unit was taken by another thread while it waited for a CPU (units.h). */
@@ -500,21 +533,23 @@ struct unit_path {
 	 * doing: its path so far stands for what it does next too.
 	 */
 	u8 gc_park;
-	u8 _pad[5];
+	/* Go: why it parked (enum park), as its probe said; 0 where not said. */
+	u8 park_why;
+	u8 _pad[4];
 	/* The stretches it was stopped so, the latest PATH_GCS (to 0: none). */
 	u64 gfrom[PATH_GCS];
 	u64 gto[PATH_GCS];
 	/*
 	 * Of the wait that just ended, what the thread and the unit that woke
-	 * it waited for the disk meanwhile (their timelines, DISK_TL): the
-	 * sum, and the wait it lies in (dns 0: none). Written at the wake
-	 * (request/path.h: path_disk).
+	 * it waited for meanwhile, by kind (their timelines, WAIT_TL), and the
+	 * wait it lies in (all 0: none). Written at the wake (request/path.h:
+	 * path_takeover).
 	 */
-	u64 dns;
+	u64 tl_ns[TL_KINDS];
 	u64 dfrom;
 	u64 dto;
-	/* As carrier.dtl_last, for the unit's own timeline. */
-	u64 dtl_last;
+	/* As carrier.tl_last, for the unit's own timelines. */
+	u64 tl_last[TL_KINDS];
 	/*
 	 * The socket it read last (0: none seen). Its own, not its thread's:
 	 * it may go on on another thread before it acts on what it read.
@@ -855,12 +890,14 @@ struct {
 } H2C_CONNS SEC(".maps");
 
 /*
- * A thread's or a unit's waits for the disk over time (request/path.h): a
- * thread's own sleeps the kernel marked so, and, for both, the waits in which
- * what had to wake them waited for the disk (taken over at the wake, so that
- * the disk shows through a lock, a channel, a helper). Asked at a wake: how
- * much of it lies in the wait that just ended. Nothing is used up by asking:
- * several requests queued behind one worker each waited for its disk.
+ * A thread's or a unit's waits of one kind over time (enum tl_kind;
+ * request/path.h): its own (a thread's sleeps the kernel marked as waits for
+ * the disk; a unit's wait for a socket it called out on, or for a timer), and
+ * the waits in which what had to wake it waited so (taken over at the wake,
+ * so that the cause shows through a lock, a channel, a helper). Asked at a
+ * wake: how much of it lies in the wait that just ended. Nothing is used up
+ * by asking: several requests queued behind one worker each waited for what
+ * it waited for.
  *
  * Two rings of time slices, the last half second finely and the last 8.6 s
  * coarsely. A slot keeps, for its slice, the total before the first wait that
@@ -869,10 +906,16 @@ struct {
  * asked-for time is taken out. Waits that ended in the slice the asked-for
  * time falls in are left out, and what is older than a ring: the answer can
  * only be short.
+ *
+ * And the latest DTL_RAW waits as they were (start, end, how much counted,
+ * the total before): a wait that began no earlier than the oldest of them
+ * ended is answered from those, exactly. A server whose waits are a fraction
+ * of a millisecond has all of a wait and what it waited on inside one slice.
  */
 #define DTL_SLOTS 32
 #define DTL_FINE 24
 #define DTL_COARSE 28
+#define DTL_RAW 8
 
 struct dtl_ring {
 	/* The slice the slot holds, plus one (0: none). */
@@ -882,30 +925,42 @@ struct dtl_ring {
 	u64 fd[DTL_SLOTS];
 };
 
-struct disk_tl {
+struct wait_tl {
 	/* All of it so far. */
 	u64 cum;
 	/* When the latest wait ended. */
 	u64 last_end;
 	struct dtl_ring fine;
 	struct dtl_ring coarse;
+	/* The latest waits, the next one going to rn % DTL_RAW (re 0: none). */
+	u64 rn;
+	u64 rs[DTL_RAW];
+	u64 re[DTL_RAW];
+	u64 rd[DTL_RAW];
+	u64 rc[DTL_RAW];
 };
 
-/* By thread (thread_unit) and by unit. */
+/* Whose timeline, and of what (enum tl_kind). */
+struct tl_key {
+	struct unit_key unit;
+	u64 kind;
+};
+
+/* By thread (thread_unit) and by unit, a timeline for each kind it has. */
 struct {
 	__uint(type, BPF_MAP_TYPE_LRU_HASH);
-	__uint(max_entries, 2048);
-	__type(key, struct unit_key);
-	__type(value, struct disk_tl);
-} DISK_TL SEC(".maps");
+	__uint(max_entries, 4096);
+	__type(key, struct tl_key);
+	__type(value, struct wait_tl);
+} WAIT_TL SEC(".maps");
 
 /* All zeroes, never written: what a new timeline starts as. */
 struct {
 	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
 	__uint(max_entries, 1);
 	__type(key, u32);
-	__type(value, struct disk_tl);
-} DISK_TL_ZERO SEC(".maps");
+	__type(value, struct wait_tl);
+} WAIT_TL_ZERO SEC(".maps");
 
 /* Where a new struct unit_path is made: too big for the stack of the calls that make one. */
 struct {

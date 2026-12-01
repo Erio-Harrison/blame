@@ -326,7 +326,7 @@ pub(super) fn render_raw(event: &RequestEvent, what: Option<&Meta>) -> String {
          helper_down_ns={} helper_client_ns={} helper_io_ns={} helper_mem_ns={} helper_fsvc_ns={} helper_other_ns={} \
          parked_runnable_ns={} parked_channel_ns={} parked_sync_ns={} parked_sleep_ns={} \
          parked_network_ns={} parked_gc_ns={} parked_other_ns={} blocked_fsvc_lock_ns={} helper_fsvc_lock_ns={} \
-         before_handler_ns={} after_handler_ns={} parked_task_ns={} parked_blocking_ns={} parked_waker_cpu_ns={} parked_late_ns={} parked_waker_gc_ns={} parked_waker_disk_ns={} line=\"{}\" path={} trace={}",
+         before_handler_ns={} after_handler_ns={} parked_task_ns={} parked_blocking_ns={} parked_waker_cpu_ns={} parked_late_ns={} parked_waker_gc_ns={} parked_waker_disk_ns={} parked_waker_down_ns={} parked_waker_sleep_ns={} parked_waker_client_ns={} line=\"{}\" path={} trace={}",
         event.req_id,
         event.hdr.ts_boot_ns,
         event.end_boot_ns,
@@ -384,6 +384,9 @@ pub(super) fn render_raw(event: &RequestEvent, what: Option<&Meta>) -> String {
         event.parked_busy_ns,
         event.parked_waker_gc_ns,
         event.parked_waker_disk_ns,
+        event.parked_waker_down_ns,
+        event.parked_waker_sleep_ns,
+        event.parked_waker_client_ns,
         line_text(event),
         path.map_or_else(|| "-".to_string(), printable),
         trace.unwrap_or("-"),
@@ -461,7 +464,7 @@ mod tests {
         let raw = render_raw(&e, None);
         assert!(raw.contains(" stream=41 "));
         assert!(raw.ends_with(
-            " grpc_status=-1 helpers=0 helper_cpu_ns=0 helper_runq_ns=0 helper_down_ns=0 helper_client_ns=0 helper_io_ns=0 helper_mem_ns=0 helper_fsvc_ns=0 helper_other_ns=0 parked_runnable_ns=0 parked_channel_ns=0 parked_sync_ns=0 parked_sleep_ns=0 parked_network_ns=0 parked_gc_ns=0 parked_other_ns=0 blocked_fsvc_lock_ns=0 helper_fsvc_lock_ns=0 before_handler_ns=0 after_handler_ns=0 parked_task_ns=0 parked_blocking_ns=0 parked_waker_cpu_ns=0 parked_late_ns=0 parked_waker_gc_ns=0 parked_waker_disk_ns=0 line=\"-\" path=- trace=-"
+            " grpc_status=-1 helpers=0 helper_cpu_ns=0 helper_runq_ns=0 helper_down_ns=0 helper_client_ns=0 helper_io_ns=0 helper_mem_ns=0 helper_fsvc_ns=0 helper_other_ns=0 parked_runnable_ns=0 parked_channel_ns=0 parked_sync_ns=0 parked_sleep_ns=0 parked_network_ns=0 parked_gc_ns=0 parked_other_ns=0 blocked_fsvc_lock_ns=0 helper_fsvc_lock_ns=0 before_handler_ns=0 after_handler_ns=0 parked_task_ns=0 parked_blocking_ns=0 parked_waker_cpu_ns=0 parked_late_ns=0 parked_waker_gc_ns=0 parked_waker_disk_ns=0 parked_waker_down_ns=0 parked_waker_sleep_ns=0 parked_waker_client_ns=0 line=\"-\" path=- trace=-"
         ));
     }
 
@@ -490,7 +493,7 @@ mod tests {
         ));
         let raw = render_raw(&e, Some(&what));
         assert!(raw.ends_with(
-            " grpc_status=5 helpers=0 helper_cpu_ns=0 helper_runq_ns=0 helper_down_ns=0 helper_client_ns=0 helper_io_ns=0 helper_mem_ns=0 helper_fsvc_ns=0 helper_other_ns=0 parked_runnable_ns=0 parked_channel_ns=0 parked_sync_ns=0 parked_sleep_ns=0 parked_network_ns=0 parked_gc_ns=0 parked_other_ns=0 blocked_fsvc_lock_ns=0 helper_fsvc_lock_ns=0 before_handler_ns=0 after_handler_ns=0 parked_task_ns=0 parked_blocking_ns=0 parked_waker_cpu_ns=0 parked_late_ns=0 parked_waker_gc_ns=0 parked_waker_disk_ns=0 line=\"-\" path=/order.Orders/Create?new trace=4bf92f3577b34da6a3ce929d0e0e4736"
+            " grpc_status=5 helpers=0 helper_cpu_ns=0 helper_runq_ns=0 helper_down_ns=0 helper_client_ns=0 helper_io_ns=0 helper_mem_ns=0 helper_fsvc_ns=0 helper_other_ns=0 parked_runnable_ns=0 parked_channel_ns=0 parked_sync_ns=0 parked_sleep_ns=0 parked_network_ns=0 parked_gc_ns=0 parked_other_ns=0 blocked_fsvc_lock_ns=0 helper_fsvc_lock_ns=0 before_handler_ns=0 after_handler_ns=0 parked_task_ns=0 parked_blocking_ns=0 parked_waker_cpu_ns=0 parked_late_ns=0 parked_waker_gc_ns=0 parked_waker_disk_ns=0 parked_waker_down_ns=0 parked_waker_sleep_ns=0 parked_waker_client_ns=0 line=\"-\" path=/order.Orders/Create?new trace=4bf92f3577b34da6a3ce929d0e0e4736"
         ));
     }
 
@@ -552,7 +555,7 @@ mod tests {
         ));
         let raw = render_raw(&e, None);
         assert!(raw.contains(
-            " helpers=3 helper_cpu_ns=12000000 helper_runq_ns=1000000 helper_down_ns=0 helper_client_ns=1000000 helper_io_ns=900000000 helper_mem_ns=0 helper_fsvc_ns=0 helper_other_ns=2000000 parked_runnable_ns=0 parked_channel_ns=0 parked_sync_ns=0 parked_sleep_ns=0 parked_network_ns=0 parked_gc_ns=0 parked_other_ns=0 blocked_fsvc_lock_ns=0 helper_fsvc_lock_ns=0 before_handler_ns=0 after_handler_ns=0 parked_task_ns=0 parked_blocking_ns=0 parked_waker_cpu_ns=0 parked_late_ns=0 parked_waker_gc_ns=0 parked_waker_disk_ns=0 line="
+            " helpers=3 helper_cpu_ns=12000000 helper_runq_ns=1000000 helper_down_ns=0 helper_client_ns=1000000 helper_io_ns=900000000 helper_mem_ns=0 helper_fsvc_ns=0 helper_other_ns=2000000 parked_runnable_ns=0 parked_channel_ns=0 parked_sync_ns=0 parked_sleep_ns=0 parked_network_ns=0 parked_gc_ns=0 parked_other_ns=0 blocked_fsvc_lock_ns=0 helper_fsvc_lock_ns=0 before_handler_ns=0 after_handler_ns=0 parked_task_ns=0 parked_blocking_ns=0 parked_waker_cpu_ns=0 parked_late_ns=0 parked_waker_gc_ns=0 parked_waker_disk_ns=0 parked_waker_down_ns=0 parked_waker_sleep_ns=0 parked_waker_client_ns=0 line="
         ));
     }
 
@@ -606,7 +609,7 @@ mod tests {
             "off_thread: before_handler=12.0ms after_handler=3.0ms runnable=5.0ms channel=40.0ms sync=20.0ms sleep=0us network=5.0ms gc=0us other=0us not_seen=15.0ms"
         ));
         let raw = render_raw(&e, None);
-        assert!(raw.contains(" before_handler_ns=12000000 after_handler_ns=3000000 parked_task_ns=0 parked_blocking_ns=0 parked_waker_cpu_ns=0 parked_late_ns=0 parked_waker_gc_ns=0 parked_waker_disk_ns=0 line="));
+        assert!(raw.contains(" before_handler_ns=12000000 after_handler_ns=3000000 parked_task_ns=0 parked_blocking_ns=0 parked_waker_cpu_ns=0 parked_late_ns=0 parked_waker_gc_ns=0 parked_waker_disk_ns=0 parked_waker_down_ns=0 parked_waker_sleep_ns=0 parked_waker_client_ns=0 line="));
     }
 
     #[test]
@@ -622,7 +625,7 @@ mod tests {
             "off_thread: runnable=5.0ms channel=0us sync=0us sleep=0us network=20.0ms gc=0us other=0us task=30.0ms blocking=15.0ms not_seen=30.0ms"
         ));
         assert!(render_raw(&e, None).contains(
-            " parked_task_ns=30000000 parked_blocking_ns=15000000 parked_waker_cpu_ns=0 parked_late_ns=0 parked_waker_gc_ns=0 parked_waker_disk_ns=0 line="
+            " parked_task_ns=30000000 parked_blocking_ns=15000000 parked_waker_cpu_ns=0 parked_late_ns=0 parked_waker_gc_ns=0 parked_waker_disk_ns=0 parked_waker_down_ns=0 parked_waker_sleep_ns=0 parked_waker_client_ns=0 line="
         ));
     }
 

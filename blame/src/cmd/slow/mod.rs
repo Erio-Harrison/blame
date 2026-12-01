@@ -430,7 +430,14 @@ fn print_slowest(
     inbox.listed += kept.len() as u64;
     let mut out = batch_out();
     for one in &kept {
-        print_request(&mut out, &one.event, one.what.as_ref(), resolver, opt, wall_offset);
+        print_request(
+            &mut out,
+            &one.event,
+            one.what.as_ref(),
+            resolver,
+            opt,
+            wall_offset,
+        );
     }
     let _ = out.flush();
 }
@@ -621,6 +628,9 @@ mod test_event {
             parked_busy_ns: 0,
             parked_waker_gc_ns: 0,
             parked_waker_disk_ns: 0,
+            parked_waker_down_ns: 0,
+            parked_waker_sleep_ns: 0,
+            parked_waker_client_ns: 0,
             lport: 8080,
             rport: 51234,
             status: 200,
