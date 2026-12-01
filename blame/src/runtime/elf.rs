@@ -182,8 +182,13 @@ impl<'a> Elf<'a> {
     }
 
     /// Addresses of the functions whose symbol names `is` accepts, in
-    /// ascending order, each once.
+    /// ascending order, each once. Not the thunks a linker puts in a large
+    /// binary to reach a function that is too far for a direct branch (mold
+    /// names them `<function>$thunk<n>`): they only jump to the function,
+    /// and a probe on both would see each call twice. Where one function is
+    /// asked for, the thunk made two (Databend's `schedule_task`).
     pub fn functions_where(&self, is: impl Fn(&[u8]) -> bool) -> Vec<u64> {
+        let is = |name: &[u8]| !name.windows(6).any(|w| w == b"$thunk") && is(name);
         let Some(symtab) = self.sections.iter().find(|s| s.kind == SHT_SYMTAB) else {
             return Vec::new();
         };
