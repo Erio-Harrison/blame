@@ -325,6 +325,7 @@ static __always_inline void unit_off(struct carrier *cr, u64 now, u8 why)
 		/* With what this thread has for the request and has not handed it yet. */
 		b->cov0 = (req ? req_cov(req) : 0) + acc_total(&cr->acc) +
 			  (cr->on_ns && now > cr->on_ns ? now - cr->on_ns : 0);
+		b->hcov0 = req ? acc_total(&req->helper) : 0;
 	}
 }
 
