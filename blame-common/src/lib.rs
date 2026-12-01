@@ -188,8 +188,9 @@ pub const PROC_F_H2C: u8 = 128;
 /// task, and by the blocking pool. `waker_cpu`, Go's and tokio's: what was
 /// waited for was there, and what had to wake the unit waited to be run or
 /// for a CPU. `late`, Go's and tokio's: the data was there, and the runtime
-/// had not looked for it yet.
-pub const PARKED: [&str; 12] = [
+/// had not looked for it yet. `waker_disk`, Go's and tokio's: the thread
+/// that passed the wake on waited for the disk while the unit waited.
+pub const PARKED: [&str; 13] = [
     "runnable",
     "channel",
     "sync",
@@ -202,6 +203,7 @@ pub const PARKED: [&str; 12] = [
     "waker_cpu",
     "late",
     "waker_gc",
+    "waker_disk",
 ];
 
 pub const GRPC_ID_NONE: u8 = 0;
@@ -387,6 +389,12 @@ pub struct RequestEvent {
     /// Of the same: what had to wake it was itself stopped for the garbage
     /// collector (Go).
     pub parked_waker_gc_ns: u64,
+    /// Of the same: what had to wake it waited for the disk while the unit
+    /// waited. The sleeps of the thread that passed the wake on which the
+    /// kernel marked as waits for the disk (an fsync's included), and those
+    /// of what had woken that thread or its unit in turn: the disk shows
+    /// through a lock, a blocking pool, a helper task, a worker's channel.
+    pub parked_waker_disk_ns: u64,
 }
 
 /// Bytes of an HTTP/2 header block carried by one event.
@@ -817,8 +825,9 @@ const _: () = {
     assert!(offset_of!(ProcCfg, tokio_task_id) == 12);
     assert!(size_of::<UnitKey>() == 16);
     assert!(offset_of!(UnitKey, id) == 8);
-    assert!(size_of::<RequestEvent>() == 512);
+    assert!(size_of::<RequestEvent>() == 520);
     assert!(offset_of!(RequestEvent, parked_task_ns) == 472);
+    assert!(offset_of!(RequestEvent, parked_waker_disk_ns) == 512);
     assert!(offset_of!(RequestEvent, trace) == 456);
     assert!(offset_of!(RequestEvent, before_handler_ns) == 440);
     assert!(offset_of!(RequestEvent, blocked_fsvc_lock_ns) == 424);
@@ -907,7 +916,7 @@ impl RequestEvent {
 
     /// Why the request's own goroutine or task was on no thread, by
     /// [`PARKED`].
-    pub fn parked(&self) -> [u64; 12] {
+    pub fn parked(&self) -> [u64; 13] {
         let p = self.parked_ns;
         [
             p[0],
@@ -922,6 +931,7 @@ impl RequestEvent {
             self.parked_waker_ns,
             self.parked_busy_ns,
             self.parked_waker_gc_ns,
+            self.parked_waker_disk_ns,
         ]
     }
 

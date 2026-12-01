@@ -64,7 +64,11 @@ answer had arrived, and the process was short of CPU to pass it on (the
 goroutine or task that reads the connection waiting to run, Go's netpoll or
 tokio's I/O driver waiting for a CPU). It is a lower bound: where data of
 several HTTP/2 streams is read together, the wait before the last of it
-arrived is not counted. It costs
+arrived is not counted. And what had to wake it waited for the disk
+(`waker_disk`): a request parked on a channel or a join handle while a worker,
+a blocking pool or a helper reads or flushes the disk for it shows that disk,
+also through a lock the reader held and when it is queued behind other
+requests' work. It costs
 some 10-13% of throughput on light Go requests (the default mode some 6-8%).
 In a process attributed by thread that computes in parallel with GNU's OpenMP
 runtime (libgomp: PyTorch's Linux wheels bring their own), `--deep` follows

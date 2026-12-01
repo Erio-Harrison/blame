@@ -93,10 +93,17 @@ enum park {
 	 * middle of getting to it (request/path.h).
 	 */
 	PARK_WAKER_GC,
+	/*
+	 * Of a wait, what the thread and the unit that passed the wake on
+	 * waited for the disk meanwhile, themselves or through what woke them
+	 * in turn: what it waited for was being read from, or flushed to, the
+	 * disk (request/path.h: path_disk).
+	 */
+	PARK_WAKER_DISK,
 	PARK_MAX,
 };
 /* The first seven are request_event.parked_ns, the rest come after it. */
-_Static_assert(PARK_MAX == 12, "request_event.parked_ns, parked_task_ns, parked_blocking_ns, parked_waker_ns, parked_busy_ns, parked_waker_gc_ns");
+_Static_assert(PARK_MAX == 13, "request_event.parked_ns, parked_task_ns, parked_blocking_ns, parked_waker_ns, parked_busy_ns, parked_waker_gc_ns, parked_waker_disk_ns");
 
 /* What woke a sleeping thread. */
 enum { WAKE_OTHER = 0, WAKE_CLIENT, WAKE_LISTEN, WAKE_DOWN };
@@ -284,6 +291,12 @@ struct carrier {
 	u8 _pad2[3];
 	/* Go: where runtime.execute starts in this process, as its probe saw it (0: not yet). */
 	u64 go_execute_pc;
+	/*
+	 * When the latest wait for the disk on this thread's timeline ended
+	 * (DISK_TL; 0: it has none): whether the timeline is worth looking up
+	 * for a wait that began at a given time.
+	 */
+	u64 dtl_last;
 	/* The thread's own number, as the agent numbers it (0: not said yet). */
 	u32 self_tid;
 	/* Its unit was taken by another thread while it waited for a CPU (units.h). */
@@ -478,6 +491,17 @@ struct unit_path {
 	/* The stretches it was stopped so, the latest PATH_GCS (to 0: none). */
 	u64 gfrom[PATH_GCS];
 	u64 gto[PATH_GCS];
+	/*
+	 * Of the wait that just ended, what the thread and the unit that woke
+	 * it waited for the disk meanwhile (their timelines, DISK_TL): the
+	 * sum, and the wait it lies in (dns 0: none). Written at the wake
+	 * (request/path.h: path_disk).
+	 */
+	u64 dns;
+	u64 dfrom;
+	u64 dto;
+	/* As carrier.dtl_last, for the unit's own timeline. */
+	u64 dtl_last;
 	/*
 	 * The socket it read last (0: none seen). Its own, not its thread's:
 	 * it may go on on another thread before it acts on what it read.
@@ -816,6 +840,59 @@ struct {
 	__type(key, u64);
 	__type(value, struct h2c);
 } H2C_CONNS SEC(".maps");
+
+/*
+ * A thread's or a unit's waits for the disk over time (request/path.h): a
+ * thread's own sleeps the kernel marked so, and, for both, the waits in which
+ * what had to wake them waited for the disk (taken over at the wake, so that
+ * the disk shows through a lock, a channel, a helper). Asked at a wake: how
+ * much of it lies in the wait that just ended. Nothing is used up by asking:
+ * several requests queued behind one worker each waited for its disk.
+ *
+ * Two rings of time slices, the last half second finely and the last 8.6 s
+ * coarsely. A slot keeps, for its slice, the total before the first wait that
+ * ended in it, and that wait's start and length: the total now, less that, is
+ * what ended from that slice on; of the first wait, what began before the
+ * asked-for time is taken out. Waits that ended in the slice the asked-for
+ * time falls in are left out, and what is older than a ring: the answer can
+ * only be short.
+ */
+#define DTL_SLOTS 32
+#define DTL_FINE 24
+#define DTL_COARSE 28
+
+struct dtl_ring {
+	/* The slice the slot holds, plus one (0: none). */
+	u64 tag[DTL_SLOTS];
+	u64 cstart[DTL_SLOTS];
+	u64 fs[DTL_SLOTS];
+	u64 fd[DTL_SLOTS];
+};
+
+struct disk_tl {
+	/* All of it so far. */
+	u64 cum;
+	/* When the latest wait ended. */
+	u64 last_end;
+	struct dtl_ring fine;
+	struct dtl_ring coarse;
+};
+
+/* By thread (thread_unit) and by unit. */
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, 2048);
+	__type(key, struct unit_key);
+	__type(value, struct disk_tl);
+} DISK_TL SEC(".maps");
+
+/* All zeroes, never written: what a new timeline starts as. */
+struct {
+	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, u32);
+	__type(value, struct disk_tl);
+} DISK_TL_ZERO SEC(".maps");
 
 /* Where a new struct unit_path is made: too big for the stack of the calls that make one. */
 struct {
