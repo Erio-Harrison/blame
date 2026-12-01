@@ -224,7 +224,7 @@ static __always_inline void go_run_path(struct carrier *cr, const struct unit_ke
 	struct unit_path *p = path_of(unit, false);
 	struct req_state *req;
 	struct binding *b;
-	u64 woken;
+	u64 woken, waker;
 	u8 why;
 
 	if (p && p->park_ns && !p->woken_ns)
@@ -237,15 +237,29 @@ static __always_inline void go_run_path(struct carrier *cr, const struct unit_ke
 	    b->off_why == PARK_QUEUE || b->off_why == PARK_GC)
 		return;
 	req = bpf_map_lookup_elem(&REQ_TABLE, &b->req_id);
-	b->off_ns += path_waker(req, p, b->off_ns, woken);
+	waker = path_waker(req, p, b->off_ns, woken);
+	/* Counted already: not what another unit did meanwhile (units.h: park_own). */
+	b->off_ns += waker;
+	b->cov0 += waker;
 	/*
 	 * Woken for data that had arrived (its arrival is known): its wait to be
 	 * run since is its process not getting to it either, not its reason's.
 	 */
 	why = b->off_why;
 	if (req && p->data_clip && now > woken && b->off_ns <= woken && why < PARK_MAX) {
-		__sync_fetch_and_add(&req->park[PARK_BUSY], now - woken);
-		__sync_fetch_and_add(&req->park[why], woken - b->off_ns);
+		u64 own = park_own(req, b, now - b->off_ns), busy = now - woken;
+
+		if (busy > own)
+			busy = own;
+		if (busy)
+			__sync_fetch_and_add(&req->park[PARK_BUSY], busy);
+		if (own > busy) {
+			/* Read again: the bound checked above does not survive a spill. */
+			u8 w = b->off_why;
+
+			if (w < PARK_MAX)
+				__sync_fetch_and_add(&req->park[w], own - busy);
+		}
 		b->off_ns = now;
 	}
 }

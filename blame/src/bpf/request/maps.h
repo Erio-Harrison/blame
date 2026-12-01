@@ -442,6 +442,13 @@ struct binding {
 	 */
 	u32 on_tid;
 	u32 _pad2;
+	/*
+	 * All the time its request had been given when it left its thread
+	 * (units.h: req_cov), with what its own thread still held for it. What
+	 * the request is given beyond that until it is back was another of the
+	 * request's units at work or waiting, and is not this one's wait again.
+	 */
+	u64 cov0;
 };
 
 /*

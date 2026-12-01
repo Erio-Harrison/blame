@@ -120,6 +120,35 @@ static __always_inline bool req_add(u64 req_id, struct seg_acc *acc, u8 source)
 	return true;
 }
 
+/*
+ * All the time a request has been given so far by its own units: on a CPU,
+ * waiting for one, asleep on their threads, and off every thread by why.
+ * More than one unit can be a request's own at once (Go's reverse proxy: the
+ * handler waits on a channel while the transport's goroutine, which reads the
+ * request's body from the client, waits for the network), and their waits
+ * overlap: a unit's wait counts less what the request was given meanwhile, so
+ * each moment off every thread has one reason, the innermost wait's, which
+ * ends first.
+ */
+static __always_inline u64 req_cov(const struct req_state *req)
+{
+	u64 sum = acc_total(&req->acc);
+
+#pragma unroll
+	for (int i = 0; i < PARK_MAX; i++)
+		sum += req->park[i];
+	return sum;
+}
+
+/* Of a unit's wait of `gone` ns that ends now, what no other unit of its request accounted for. */
+static __always_inline u64 park_own(const struct req_state *req, const struct binding *b, u64 gone)
+{
+	u64 cov = req_cov(req);
+	u64 other = cov > b->cov0 ? cov - b->cov0 : 0;
+
+	return gone > other ? gone - other : 0;
+}
+
 static __always_inline void add_time(struct carrier *cr, u32 seg, u64 ns)
 {
 	if (seg >= SEG_MAX)
@@ -288,9 +317,14 @@ static __always_inline void unit_off(struct carrier *cr, u64 now, u8 why)
 	if (other)
 		return;
 	if ((park && b->source != SRC_SPAWN) || (exact && b->source == SRC_RUNTIME)) {
+		struct req_state *req = bpf_map_lookup_elem(&REQ_TABLE, &b->req_id);
+
 		b->off_ns = now;
 		b->off_why = why;
 		b->doing = BIND_OFF;
+		/* With what this thread has for the request and has not handed it yet. */
+		b->cov0 = (req ? req_cov(req) : 0) + acc_total(&cr->acc) +
+			  (cr->on_ns && now > cr->on_ns ? now - cr->on_ns : 0);
 	}
 }
 
@@ -365,8 +399,12 @@ static __always_inline void unit_on(const struct carrier *cr, struct binding *b,
 	why = b->off_why;
 	if (park_followed(cr) && now > b->off_ns && why < PARK_MAX) {
 		req = bpf_map_lookup_elem(&REQ_TABLE, &b->req_id);
-		if (req)
-			__sync_fetch_and_add(&req->park[why], now - b->off_ns);
+		if (req) {
+			u64 own = park_own(req, b, now - b->off_ns);
+
+			if (own)
+				__sync_fetch_and_add(&req->park[why], own);
+		}
 	}
 	b->off_ns = 0;
 	b->woke = 0;
