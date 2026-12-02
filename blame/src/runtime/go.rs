@@ -13,10 +13,8 @@ use blame_common::{
     ProcCfg, RT_GO,
 };
 
-use super::{
-    Inspected, Probe, ProbeAt,
-    elf::{EM_AARCH64, Elf},
-};
+use super::{Inspected, Probe, ProbeAt, elf::Elf};
+use crate::arch::Arch;
 
 const GRPC_MODULE: &str = "google.golang.org/grpc";
 const FN_EXECUTE: &str = "runtime.execute";
@@ -223,59 +221,22 @@ fn go_functions<const N: usize>(elf: &Elf, names: [&str; N]) -> [Option<u64>; N]
 
 /// Where to probe the entry of the Go function at `addr`: the file offset of
 /// the branch that ends its stack check, or of its first instruction if it
-/// does not start with one this knows.
+/// does not start with one that is known (`Arch::past_go_stack_check`).
 ///
 /// A uprobe makes the kernel run the instruction it replaces: a branch it
 /// runs itself (~135 ns a hit, measured on arm64, kernel 6.8), any other
-/// one is copied out and single-stepped (~700 ns). Nearly every Go function
-/// starts with a load and a compare, then `b.ls` to grow the stack, and
-/// none of those change what a probe reads: they write only R16, R17 and
-/// the flags, while the arguments (R0..R15), g (R28), SP and LR are as at
-/// the entry. A stack that is grown starts the function again, so the
-/// branch is passed again, as the entry is. Two forms are taken, 99.7% of
-/// the functions with a check in a Go 1.27 binary; the one of big frames
-/// writes R27 as well and is left at the entry. arm64 only.
+/// one is copied out and single-stepped (~700 ns). A stack that is grown
+/// starts the function again, so the branch is passed again, as the entry
+/// is.
 pub(crate) fn go_probe_offset(elf: &Elf, addr: u64) -> Option<u64> {
     elf.file_offset(addr + past_stack_check(elf, addr))
 }
 
-/// How far past `addr` the stack check's `b.ls` is, or 0.
+/// How far past `addr` the branch that ends the stack check is, or 0.
 fn past_stack_check(elf: &Elf, addr: u64) -> u64 {
-    /// `ldr x16, [x28, #16]`: the stack guard of g.
-    const LOAD_GUARD: u32 = 0xf940_0b90;
-    /// `cmp sp, x16`.
-    const CMP_SP: u32 = 0xeb30_63ff;
-    /// `cmp x17, x16`.
-    const CMP_X17: u32 = 0xeb10_023f;
-    /// `sub x17, sp, #imm` (either shift), under its mask.
-    const SUB_X17_SP: (u32, u32) = (0xff80_03ff, 0xd100_03f1);
-    /// `b.ls`, under its mask.
-    const B_LS: (u32, u32) = (0xff00_001f, 0x5400_0009);
-    if elf.machine != EM_AARCH64 {
-        return 0;
-    }
-    let Some(code) = elf.bytes_at(addr, 16) else {
-        return 0;
-    };
-    let word = |i: usize| {
-        u32::from_le_bytes([
-            code[4 * i],
-            code[4 * i + 1],
-            code[4 * i + 2],
-            code[4 * i + 3],
-        ])
-    };
-    let b_ls = |w: u32| w & B_LS.0 == B_LS.1;
-    if word(0) != LOAD_GUARD {
-        return 0;
-    }
-    if word(1) == CMP_SP && b_ls(word(2)) {
-        return 8;
-    }
-    if word(1) & SUB_X17_SP.0 == SUB_X17_SP.1 && word(2) == CMP_X17 && b_ls(word(3)) {
-        return 12;
-    }
-    0
+    Arch::of(elf)
+        .zip(elf.bytes_at(addr, 16))
+        .map_or(0, |(arch, code)| arch.past_go_stack_check(code) as u64)
 }
 
 /// The calls of `runtime.semacquire1` from the runtime itself, by the
@@ -306,7 +267,9 @@ fn runtime_sema_callers(elf: &Elf) -> Vec<(u64, u8)> {
         return Vec::new();
     }
     all.sort_unstable();
-    let arm64 = elf.machine == EM_AARCH64;
+    let Some(arch) = Arch::of(elf) else {
+        return Vec::new();
+    };
     let mut found = Vec::new();
     for pair in all.windows(2) {
         let ((start, name), (end, _)) = (&pair[0], &pair[1]);
@@ -327,28 +290,9 @@ fn runtime_sema_callers(elf: &Elf) -> Vec<(u64, u8)> {
         } else {
             PARK_OTHER
         };
-        if arm64 {
-            for (i, w) in code.chunks_exact(4).enumerate() {
-                let w = u32::from_le_bytes([w[0], w[1], w[2], w[3]]);
-                if w & 0xfc00_0000 != 0x9400_0000 {
-                    continue;
-                }
-                let pc = start + 4 * i as u64;
-                let delta = (((w & 0x03ff_ffff) << 6) as i32 >> 6) as i64 * 4;
-                if is_target(pc.wrapping_add_signed(delta)) {
-                    found.push((pc + 4, kind));
-                }
-            }
-        } else {
-            for i in 0..code.len().saturating_sub(4) {
-                if code[i] != 0xe8 {
-                    continue;
-                }
-                let rel = i32::from_le_bytes([code[i + 1], code[i + 2], code[i + 3], code[i + 4]]);
-                let pc = start + i as u64;
-                if is_target((pc + 5).wrapping_add_signed(rel as i64)) {
-                    found.push((pc + 5, kind));
-                }
+        for call in arch.calls_in(code) {
+            if is_target(start.wrapping_add_signed(call.target)) {
+                found.push((start + call.returns_to as u64, kind));
             }
         }
     }
@@ -966,7 +910,7 @@ pub(crate) mod tests {
         for addr in &found[..4] {
             let addr = addr.expect("runtime function");
             let at = go_probe_offset(&elf, addr).expect("offset");
-            if elf.machine != EM_AARCH64 {
+            if Arch::of(&elf) != Some(Arch::Aarch64) {
                 assert_eq!(Some(at), elf.file_offset(addr));
                 continue;
             }

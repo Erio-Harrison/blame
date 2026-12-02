@@ -13,8 +13,9 @@ use blame_common::{
 
 use super::{
     Inspected, Probe, ProbeAt,
-    elf::{Elf, TlsSegment, find},
+    elf::{Elf, find},
 };
+use crate::arch::Arch;
 
 /// The probes for following tasks, if the binary has everything they need:
 /// the `h2` crate, the functions every task is polled through, and the
@@ -378,22 +379,6 @@ fn tokio_version(image: &[u8]) -> Option<(u32, String)> {
     None
 }
 
-/// Where a thread-local of the main executable is, relative to the thread
-/// pointer, given its offset in the TLS segment.
-fn tls_from_thread_pointer(tls: &TlsSegment, offset: u64) -> Option<i32> {
-    let align = tls.align.max(1);
-    let from_tp = if cfg!(target_arch = "aarch64") {
-        // The block follows the 16-byte thread control block, aligned.
-        (16u64.div_ceil(align) * align + offset) as i64
-    } else if cfg!(target_arch = "x86_64") {
-        // The block ends at the thread pointer.
-        offset as i64 - (tls.size.div_ceil(align) * align) as i64
-    } else {
-        return None;
-    };
-    i32::try_from(from_tp).ok()
-}
-
 /// `None`: no sign of tokio in the binary. `spawned`: also follow the tasks
 /// a request spawns (`blame slow --spawned`); the probe where tasks are
 /// registered is there anyway.
@@ -425,10 +410,9 @@ pub(super) fn inspect(elf: &Elf, spawned: bool) -> Option<Inspected> {
             ),
         ));
     }
-    let offset = elf
-        .tls
-        .as_ref()
-        .and_then(|tls| tls_from_thread_pointer(tls, context? + TOKIO_CURRENT_TASK_ID));
+    let offset = elf.tls.as_ref().and_then(|tls| {
+        Arch::of(elf)?.tls_from_thread_pointer(tls, context? + TOKIO_CURRENT_TASK_ID)
+    });
     Some(match offset {
         Some(tokio_task_id) => {
             let cfg = ProcCfg {

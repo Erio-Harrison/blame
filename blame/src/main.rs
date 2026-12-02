@@ -13,6 +13,7 @@
 // of more entries than the default limit lets the macro expand.
 #![recursion_limit = "256"]
 
+mod arch;
 mod bpf;
 mod cgroupfs;
 mod clock;

@@ -30,13 +30,6 @@
 #ifndef BLAME_RUNTIME_GO_SPAWN_H
 #define BLAME_RUNTIME_GO_SPAWN_H
 
-static __always_inline u64 probe_pc(struct pt_regs *regs)
-{
-	if (bpf_core_field_exists(regs->pc))
-		return BPF_CORE_READ(regs, pc);
-	return BPF_CORE_READ((struct pt_regs___x86 *)regs, ip);
-}
-
 /* Whether the goroutine about to be created starts in the runtime itself. */
 static __always_inline bool runtime_goroutine(struct pt_regs *ctx, u32 tgid)
 {
@@ -46,7 +39,7 @@ static __always_inline bool runtime_goroutine(struct pt_regs *ctx, u32 tgid)
 
 	if (!link || !fn)
 		return false;
-	key.addr = user_u64(fn) - (probe_pc(ctx) - *link);
+	key.addr = user_u64(fn) - (reg_pc(ctx) - *link);
 	key.tgid = tgid;
 	return bpf_map_lookup_elem(&SPAWN_SKIP, &key) != NULL;
 }

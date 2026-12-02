@@ -27,42 +27,17 @@
  */
 #define GO_EXECUTE_HEAD 256
 
-/* Where a probe's thread is in its program: the probed instruction. */
-static __always_inline u64 go_probe_pc(struct pt_regs *ctx)
-{
-	if (bpf_core_field_exists(ctx->pc))
-		return BPF_CORE_READ(ctx, pc);
-	return BPF_CORE_READ((struct pt_regs___x86 *)ctx, ip);
-}
-
-/*
- * The frame pointer at a probe (arm64 R29, x86-64 BP). Go keeps frame
- * pointers; at a probe on an entry (or, arm64, on the branch of the stack
- * check, before the frame is made) it is the caller's frame: the word at it
- * is the frame above's pointer, the word above it where the caller returns.
- */
-static __always_inline u64 go_frame_pointer(struct pt_regs *ctx)
-{
-	if (bpf_core_field_exists(ctx->regs))
-		return BPF_CORE_READ(ctx, regs[29]);
-	return BPF_CORE_READ((struct pt_regs___x86 *)ctx, bp);
-}
-
-/* The same for a thread caught anywhere; `task` must be current. */
+/* Where a thread caught anywhere is in its program; `task` must be current. */
 static __always_inline u64 go_user_pc(struct task_struct *task)
 {
-	return go_probe_pc((struct pt_regs *)bpf_task_pt_regs(task));
+	return reg_pc((struct pt_regs *)bpf_task_pt_regs(task));
 }
 
 static __always_inline u64 go_goid(const struct proc_cfg *cfg, struct task_struct *task)
 {
 	struct pt_regs *regs = (struct pt_regs *)bpf_task_pt_regs(task);
-	u64 g, m, curg;
+	u64 g = go_g(regs), m, curg;
 
-	if (bpf_core_field_exists(regs->regs))
-		g = BPF_CORE_READ(regs, regs[28]);
-	else
-		g = BPF_CORE_READ((struct pt_regs___x86 *)regs, r14);
 	m = g ? user_u64(g + cfg->go_g_m) : 0;
 	if (!m) {
 		bump(UNIT_READ_INCONSISTENT);

@@ -56,14 +56,6 @@ struct {
 	__type(value, struct go_tls_call);
 } GO_TLS_CALLS SEC(".maps");
 
-/* The g of the goroutine whose registers these are (R28 / R14). */
-static __always_inline u64 go_regs_g(struct pt_regs *regs)
-{
-	if (bpf_core_field_exists(regs->regs))
-		return BPF_CORE_READ(regs, regs[28]);
-	return BPF_CORE_READ((struct pt_regs___x86 *)regs, r14);
-}
-
 /* A socket call of the current thread: the crypto/tls call of its goroutine, if one is in flight, is on that socket. */
 static __always_inline void go_tls_saw_socket(u64 sk)
 {
@@ -71,7 +63,7 @@ static __always_inline void go_tls_saw_socket(u64 sk)
 	struct go_tls_call *call;
 
 	key.tgid = cur_pid_tgid() >> 32;
-	key.ssl = go_regs_g((struct pt_regs *)bpf_task_pt_regs(bpf_get_current_task_btf()));
+	key.ssl = go_g((struct pt_regs *)bpf_task_pt_regs(bpf_get_current_task_btf()));
 	if (!key.ssl)
 		return;
 #pragma unroll
@@ -92,7 +84,7 @@ static __always_inline void go_tls_enter(struct pt_regs *ctx, u8 fn)
 	key.tgid = cur_pid_tgid() >> 32;
 	if (!traced(key.tgid))
 		return;
-	key.ssl = go_regs_g(ctx);
+	key.ssl = go_g(ctx);
 	key._pad = fn;
 	if (!key.ssl)
 		return;
@@ -118,7 +110,7 @@ static __always_inline void go_tls_return(struct pt_regs *ctx, u8 fn)
 	u64 conn, buf, sk;
 
 	key.tgid = cur_pid_tgid() >> 32;
-	key.ssl = go_regs_g(ctx);
+	key.ssl = go_g(ctx);
 	key._pad = fn;
 	if (!key.ssl)
 		return;
