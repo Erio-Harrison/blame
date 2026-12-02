@@ -550,8 +550,9 @@ fi
 # thread by bpftrace: a thread of this server is on a CPU for requests only.
 # bpftrace is started once the agent is attached: with the same one first on
 # every event, what each counts of the other's programs is the same at both
-# ends of a stretch. The total must agree, and four threads in five (one
-# thread now and then is off by a single long stretch: workloads/irq_check.py).
+# ends of a stretch. Every thread must agree. Stretches of 200 us and more
+# are left out of that on both sides and compared by their number: on a
+# virtual machine the two tools do not time those alike (workloads/irq_check.py).
 if command -v bpftrace >/dev/null; then
     start_server tpc "$PORT" "$WORK/a_irq.bin"
     start_agent "$WORK/a_irq.log" --pid "$SERVER_PID" && {
@@ -571,9 +572,12 @@ if command -v bpftrace >/dev/null; then
         iv() { echo "$IRQ " | grep -oP "(?<=\b$1=)-?[0-9.]+"; }
         note "$IRQ"
         (( $(iv requests) > 1000 && $(iv oracle_us) > 1000 )) && le "$(abs "$(iv err_pct)")" 10 \
-            && (( $(iv threads_ok) * 5 >= $(iv threads) * 4 )) \
-            && ok "interrupt time is the kernel's ($(iv irq_us)us against $(iv oracle_us)us, $(iv err_pct)%; $(iv threads_ok) of $(iv threads) threads within 10%)" \
+            && (( $(iv threads_ok) == $(iv threads) )) \
+            && ok "interrupt time is the kernel's on every thread ($(iv irq_us)us against $(iv oracle_us)us, $(iv err_pct)%; $(iv threads) threads within 10%)" \
             || bad "interrupt time: $IRQ"
+        (( $(iv long_reqs) <= 2 * $(iv oracle_long) + 10 && $(iv oracle_long) <= 2 * $(iv long_reqs) + 10 )) \
+            && ok "long interrupts are as many as the kernel's ($(iv long_reqs) requests, $(iv oracle_long) stretches)" \
+            || bad "long interrupts: $IRQ"
     }
     stop_servers
 else

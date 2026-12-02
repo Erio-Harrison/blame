@@ -125,8 +125,12 @@ not what makes requests look slower on a CPU in such a stretch: there,
 interrupts were 7% of the time by which `on_cpu` was over what the server
 had computed. The rest was not found; a host that stops the whole virtual
 CPU is not seen from inside it.) Against the kernel's own
-tracepoints summed per thread it is within 2-5%, which is what the two
-tools' probes cost each other. On x86 the local timer's and some other
+tracepoints summed per thread it is within 1-5% on every thread, which is
+what the two tools' probes cost each other, for interrupts shorter than
+200 us. Longer ones, which a virtual machine has (an interrupt arriving
+with milliseconds gone before its handler begins), two tools on the same
+events cannot time alike: the one whose program had read the clock before
+those milliseconds counts them, the other does not. On x86 the local timer's and some other
 vectors' handlers have entries of their own, which are not followed: their
 time stays in `on_cpu`. The four programs this takes run on every interrupt
 of the machine, some 50 ns each: about 2% of throughput for the lightest
