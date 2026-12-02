@@ -310,6 +310,23 @@ struct trace_event_raw_cgroup {
 	u32 __data_loc_path;
 };
 
+/* What a task iterator's program is given: one thread, or none at the end. */
+struct seq_file;
+struct bpf_iter_meta {
+	union {
+		struct seq_file *seq;
+	};
+};
+
+struct bpf_iter__task {
+	union {
+		struct bpf_iter_meta *meta;
+	};
+	union {
+		struct task_struct *task;
+	};
+};
+
 #pragma clang attribute pop
 
 #endif
