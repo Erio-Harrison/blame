@@ -299,6 +299,31 @@ fn runtime_sema_callers(elf: &Elf) -> Vec<(u64, u8)> {
     found
 }
 
+/// The address the Go function table counts its functions from: where the
+/// Go code starts (`runtime.text`). Until Go 1.26 the table's header has it.
+/// Since then the header holds 0 there and the module data has it (its
+/// `text`, in the section the linker gives the module data since then, whose
+/// first word points at the table). Not where the `.text` section starts: a
+/// program linked by the system's linker (with cgo, or static-pie) has C
+/// code there first, and every function would be taken to be where another
+/// is; a probe put so, in the middle of an instruction, crashes the program.
+/// `None` if neither says: the functions are then not looked for.
+fn go_text_start(elf: &Elf, table: &[u8]) -> Option<u64> {
+    /// `text` in `runtime.moduledata`: after pcHeader, six slices, findfunctab, minpc and maxpc.
+    const MODULE_TEXT: usize = 8 + 6 * 24 + 3 * 8;
+    match u64_le(table, 24)? {
+        0 => {
+            let module = elf.section(".go.module")?;
+            let text = u64_le(module, MODULE_TEXT)?;
+            let etext = u64_le(module, MODULE_TEXT + 8)?;
+            let its_table = u64_le(module, 0)? == elf.section_addr(".gopclntab")?;
+            (its_table && text != 0 && text < etext && elf.file_offset(text).is_some())
+                .then_some(text)
+        }
+        start => Some(start),
+    }
+}
+
 /// Where the functions `names` start and end (the next function's start),
 /// from the Go function table, which stripping leaves in place. `None` for
 /// one that is not there, or all of them if the table is not understood.
@@ -314,10 +339,7 @@ pub(crate) fn go_function_ranges<const N: usize>(
             return None;
         }
         let count = u64_le(table, 8)? as usize;
-        let text = match u64_le(table, 24)? {
-            0 => elf.section_addr(".text")?,
-            start => start,
-        };
+        let text = go_text_start(elf, table)?;
         let names_at = u64_le(table, 32)? as usize;
         let funcs_at = u64_le(table, 64)? as usize;
         // count entries of (entry, function), then the end of the last one.
@@ -352,10 +374,7 @@ fn walk_functions(elf: &Elf, mut visit: impl FnMut(&[u8], u64)) -> Option<()> {
             return None;
         }
         let count = u64_le(table, 8)? as usize;
-        let text = match u64_le(table, 24)? {
-            0 => elf.section_addr(".text")?,
-            start => start,
-        };
+        let text = go_text_start(elf, table)?;
         let names_at = u64_le(table, 32)? as usize;
         let funcs_at = u64_le(table, 64)? as usize;
         for i in 0..count {
