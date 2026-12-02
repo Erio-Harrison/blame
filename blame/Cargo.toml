@@ -24,6 +24,7 @@ tokio = { workspace = true, features = [
     "time",
 ] }
 clap = { workspace = true, features = ["derive"] }
+iced-x86 = { version = "1.22.0", default-features = false, features = ["std", "decoder"] }
 [dev-dependencies]
 # Another implementation of HPACK, to check ours against.
 fluke-hpack = "0.3.1"

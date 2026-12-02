@@ -61,8 +61,10 @@ impl Arch {
     }
 
     /// The calls in `code` whose target is in the instruction. On x86-64
-    /// the bytes are not decoded: a run of them that only looks like a call
-    /// is listed too, so this is for uses that such a one does no harm to.
+    /// the bytes are not decoded for this (`code` may be more than one
+    /// function, with what is between them): a run of them that only looks
+    /// like a call is listed too, so this is for uses that such a one does
+    /// no harm to.
     pub fn calls_in(self, code: &[u8]) -> Vec<Call> {
         match self {
             Arch::Aarch64 => aarch64::calls_in(code),

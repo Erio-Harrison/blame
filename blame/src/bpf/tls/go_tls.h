@@ -15,8 +15,10 @@
  * - The entry can run twice for one call: when the goroutine's stack is too
  *   small the prologue grows it and starts the function again. The later
  *   entry stands (the buffer may have moved with the stack). The entry probe
- *   is at the prologue's b.ls, where nothing it reads has changed yet
- *   (go_probe_offset in src/runtime/go.rs).
+ *   is where nothing it reads has changed yet: on arm64 at the prologue's
+ *   b.ls, on x86-64 at the first instruction (go_probe_offset in
+ *   src/runtime/go.rs). Which instructions return is found by decoding the
+ *   function (src/arch/).
  * - Which socket a connection is on is shown by a socket call the
  *   goroutine makes inside the call (call_exit -> go_tls_saw_socket): every
  *   Write makes one, and most Reads, and the handshake (probed as well for
