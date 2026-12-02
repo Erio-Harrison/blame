@@ -4,18 +4,31 @@
 //! stream. Where in the task that is depends on how the compiler laid the
 //! future out, so it is found from the tasks themselves: the kernel side
 //! sends the first bytes of every task a connection's task spawns, and a
-//! position is kept only while, at every spawn, what it holds
+//! position is said to hold in a task when what it has there
 //!
 //! - is odd (a stream the client opened),
 //! - is a stream the frame parser saw the client open on that connection,
 //! - is greater than what it held at the same connection's previous spawn.
 //!
-//! A position is ruled out only by a task in which another position does
-//! hold an id like that. A task in which none does says nothing about the
-//! positions: the opening of its stream may not have been seen (its record
-//! was dropped). Positions that survive are trusted once each has shown enough
-//! different ids. Nothing else in a task behaves like that; a kind of task
-//! in which no position holds one, many times in a row, is given up on.
+//! Each position is judged on what it showed itself, over all the tasks
+//! looked at, and never on a single one:
+//!
+//! - One that shows the id it showed at the same connection's previous spawn
+//!   is not a task's own stream: two tasks do not serve one stream. hyper's
+//!   tasks have such a place, which holds the newest stream of the
+//!   connection: odd, open, never going down, and the task's own stream one
+//!   time in five.
+//! - One that does not hold in a quarter of the tasks in which another does
+//!   is not it either: stale memory, something else that happens to be odd.
+//!   Not in a single one: the opening of a task's stream may not have been
+//!   seen (its record was dropped; the frame parser had not found its place
+//!   on a connection older than the agent), and then the true position does
+//!   not hold where another may. Ruling a position out for one such task is
+//!   what once left only the newest-stream position standing.
+//!
+//! Positions that pass both are trusted once each has shown enough different
+//! ids and no other one could still join them. A kind of task in which no
+//! position holds, many times in a row, is given up on.
 
 use std::collections::{HashMap, HashSet};
 
@@ -38,14 +51,32 @@ pub enum Found {
     Nowhere,
 }
 
+/// Times a position may show the id it showed at the connection's previous
+/// spawn before it is taken for something else than the task's stream.
+const REPEATS_MAX: u32 = 2;
+/// A position must hold in all but one in this many of the tasks in which
+/// any position does.
+const FAILS_ONE_IN: u32 = 4;
+
+#[derive(Default)]
+struct Position {
+    /// Different ids it has shown while holding.
+    seen: HashSet<u32>,
+    /// Tasks in which it did not hold and another position did.
+    fails: u32,
+    /// Tasks in which it showed what it showed at the connection's previous spawn.
+    repeats: u32,
+}
+
 #[derive(Default)]
 struct Kind {
     samples: u32,
-    /// Positions still standing; `None` before the first sample.
-    standing: Option<Vec<u16>>,
+    /// Positions that have held at least once.
+    positions: HashMap<u16, Position>,
     /// (connection task, position) -> the id it held last.
     last: HashMap<(u64, u16), u32>,
-    seen: HashMap<u16, HashSet<u32>>,
+    /// Tasks in which some position held.
+    held: u32,
     /// Spawns in a row in which no position held.
     misses: u32,
     done: bool,
@@ -69,42 +100,58 @@ impl Calibrator {
             return None;
         }
         kind.samples += 1;
-        let standing = kind
-            .standing
-            .get_or_insert_with(|| (0..TASK_SAMPLE_LEN as u16).step_by(4).collect());
-        let value_at = |at: u16| {
-            let at = usize::from(at);
-            u32::from_ne_bytes(event.mem[at..at + 4].try_into().expect("four bytes"))
-        };
-        let holding: Vec<u16> = standing
-            .iter()
-            .copied()
-            .filter(|&at| {
-                let value = value_at(at);
-                let last = kind.last.get(&(event.parent, at)).copied().unwrap_or(0);
-                value & 1 == 1 && value > last && opened(event.conn, value)
-            })
-            .collect();
+        let mut holding = Vec::new();
+        for at in (0..TASK_SAMPLE_LEN as u16).step_by(4) {
+            let from = usize::from(at);
+            let value =
+                u32::from_ne_bytes(event.mem[from..from + 4].try_into().expect("four bytes"));
+            if value & 1 == 0 || !opened(event.conn, value) {
+                continue;
+            }
+            let last = kind.last.get(&(event.parent, at)).copied().unwrap_or(0);
+            if value > last {
+                holding.push((at, value));
+            } else if value == last {
+                kind.positions.entry(at).or_default().repeats += 1;
+            }
+        }
         if holding.is_empty() {
             kind.misses += 1;
         } else {
             kind.misses = 0;
-            for &at in &holding {
-                let value = value_at(at);
+            kind.held += 1;
+            for &(at, value) in &holding {
                 kind.last.insert((event.parent, at), value);
-                kind.seen.entry(at).or_default().insert(value);
+                kind.positions.entry(at).or_default().seen.insert(value);
             }
-            *standing = holding;
+            for (at, position) in &mut kind.positions {
+                if !holding.iter().any(|(held, _)| held == at) {
+                    position.fails += 1;
+                }
+            }
         }
+        let held = kind.held;
+        let passes = |position: &Position| {
+            position.repeats < REPEATS_MAX && position.fails * FAILS_ONE_IN <= held
+        };
+        let mut trusted: Vec<u16> = kind
+            .positions
+            .iter()
+            .filter(|(_, position)| passes(position) && position.seen.len() >= IDS_NEEDED)
+            .map(|(&at, _)| at)
+            .collect();
+        trusted.sort_unstable();
+        // One that passes so far and has not shown enough yet: it may join them.
+        let undecided = kind
+            .positions
+            .values()
+            .any(|position| passes(position) && position.seen.len() < IDS_NEEDED);
         let verdict = if kind.misses >= MISSES_MAX {
             Some(Found::Nowhere)
-        } else if standing
-            .iter()
-            .all(|at| kind.seen.get(at).is_some_and(|ids| ids.len() >= IDS_NEEDED))
-        {
+        } else if !trusted.is_empty() && !undecided {
             Some(Found::At(
-                standing[0],
-                *standing.get(1).unwrap_or(&standing[0]),
+                trusted[0],
+                *trusted.get(1).unwrap_or(&trusted[0]),
             ))
         } else if kind.samples >= SAMPLES_MAX {
             Some(Found::Nowhere)
@@ -194,6 +241,31 @@ mod tests {
         }
         let verdict = calibrator.sample(&task(1, 99, 12345), |_, _| false);
         assert_eq!(verdict, Some(Found::Nowhere));
+    }
+
+    #[test]
+    fn the_place_that_holds_the_connections_newest_stream_is_not_taken_for_it() {
+        let mut calibrator = Calibrator::default();
+        // On each of four connections the first task's stream went by unseen
+        // (seen: ids from 3 on), as on connections older than the agent.
+        let opened = |_conn: u64, sid: u32| (3..1000).contains(&sid);
+        let mut verdict = None;
+        // Streams come in threes; every task has the newest of its three at 448.
+        'spawns: for batch in 0..40u32 {
+            for parent in 1..=4u64 {
+                for nth in 0..3u32 {
+                    let sid = 1 + 2 * (3 * batch + nth);
+                    let mut event = task(parent, sid, batch * 7919);
+                    let newest = 1 + 2 * (3 * batch + 2);
+                    event.mem[448..452].copy_from_slice(&newest.to_ne_bytes());
+                    verdict = calibrator.sample(&event, opened);
+                    if verdict.is_some() {
+                        break 'spawns;
+                    }
+                }
+            }
+        }
+        assert_eq!(verdict, Some(Found::At(316, 380)));
     }
 
     #[test]
