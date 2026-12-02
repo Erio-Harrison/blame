@@ -73,8 +73,13 @@ cleanup() {
     [[ -n "$MEM_CG" ]] && sudo -n rmdir "$MEM_CG" 2>/dev/null
     # [12] makes its files on the file service, which may be this checkout.
     [[ -n "${FSVC_TMP:-}" ]] && rm -rf "$FSVC_TMP"
-    # KEEP_WORK=1 keeps the logs, to look into a failure.
-    if [[ -n "${KEEP_WORK:-}" ]]; then echo "work directory kept: $WORK"; else rm -rf "$WORK"; fi
+    # The logs are kept when a check failed, to look into it: one that fails
+    # once in many runs is not to be had again by asking. KEEP_WORK=1: always.
+    if [[ -n "${KEEP_WORK:-}" ]] || (( ${FAIL:-0} > 0 )); then
+        echo "work directory kept: $WORK"
+    else
+        rm -rf "$WORK"
+    fi
 }
 trap cleanup EXIT
 
