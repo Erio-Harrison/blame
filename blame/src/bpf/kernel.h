@@ -250,6 +250,21 @@ struct thread_struct___x86 {
 	unsigned long fsbase;
 };
 
+/* A task's numbers, one per PID namespace it is in: numbers[0] the initial one's (pidns.h). */
+struct pid_namespace {
+	struct ns_common ns;
+};
+
+struct upid {
+	int nr;
+	struct pid_namespace *ns;
+};
+
+struct pid {
+	unsigned int level;
+	struct upid numbers[];
+};
+
 struct task_struct {
 	struct thread_info thread_info;
 	struct thread_struct thread;
@@ -262,6 +277,8 @@ struct task_struct {
 	unsigned int policy;
 	pid_t pid;
 	pid_t tgid;
+	struct task_struct *group_leader;
+	struct pid *thread_pid;
 	struct files_struct *files;
 	/* Asleep in io_schedule(), or with an io_uring request in flight. */
 	unsigned int in_iowait : 1;

@@ -11,6 +11,7 @@
 pub mod go;
 pub mod openssl;
 pub mod rustls;
+pub mod shared;
 
 use std::path::Path;
 
@@ -99,18 +100,36 @@ pub fn attach(skel: &Skel, pid: u32, found: &Found) -> Result<Option<(String, Ve
     }
     let mut links = Vec::new();
     let progs = &skel.progs;
-    let mut at = |program: &ProgramMut<'_>, ret: bool, file: &Path, offset: u64, what: &str| {
-        let offset = usize::try_from(offset).context("probe offset")?;
-        let link = program
-            .attach_uprobe(ret, pid as i32, file, offset)
-            .with_context(|| format!("probe on {what} in {} at {offset:#x}", file.display()))?;
-        links.push(link);
-        anyhow::Ok(())
-    };
-    if let Some(lib) = &found.openssl {
+    let proc = Path::new("/proc");
+    let libssl = found.openssl.as_ref().map(|lib| {
+        let file = runtime::omp::file_of(proc, pid, &lib.path);
+        // Every process (no `--pid`): the probes go on the file once, for
+        // whichever process runs it, not on each process in turn.
+        let everywhere = shared::everywhere();
+        let there = everywhere && shared::has_probes(Path::new(&file));
+        (lib, file, everywhere, there)
+    });
+    if let Some((lib, file, everywhere, false)) = &libssl {
         use openssl::SslFn;
 
-        let file = runtime::omp::file_of(Path::new("/proc"), pid, &lib.path);
+        // A server that starts workers as it goes (Apache, a PHP or Python
+        // server that replaces them) has connections on a new one at once,
+        // and that one is looked at here only later: until then its
+        // connections would not be read, and with connections of a few
+        // requests each not at all. On the file, the probes are in a worker
+        // from its start. A file that is the same one under two names (two
+        // containers of one image) gets them twice, which does no harm: at
+        // a call's entry the second writes what the first did, at its
+        // return the second finds the call taken.
+        let target = if *everywhere { -1 } else { pid as i32 };
+        let mut at = |program: &ProgramMut<'_>, ret: bool, file: &Path, offset: u64, what: &str| {
+            let offset = usize::try_from(offset).context("probe offset")?;
+            let link = program
+                .attach_uprobe(ret, target, file, offset)
+                .with_context(|| format!("probe on {what} in {} at {offset:#x}", file.display()))?;
+            links.push(link);
+            anyhow::Ok(())
+        };
         for (f, offset) in &lib.functions {
             let probes: &[(&ProgramMut<'_>, bool)] = match f {
                 SslFn::SetFd => &[(&progs.up_ssl_set_fd, false)],
@@ -132,12 +151,27 @@ pub fn attach(skel: &Skel, pid: u32, found: &Found) -> Result<Option<(String, Ve
                     (&progs.up_ssl_sendfile_ret, true),
                     (&progs.up_ssl_sendfile, false),
                 ],
+                SslFn::DoHandshake | SslFn::Accept => &[
+                    (&progs.up_ssl_handshake_ret, true),
+                    (&progs.up_ssl_handshake, false),
+                ],
             };
             for (program, ret) in probes {
-                at(program, *ret, Path::new(&file), *offset, f.name())?;
+                at(program, *ret, Path::new(file), *offset, f.name())?;
             }
         }
     }
+    if let Some((_, file, true, false)) = &libssl {
+        shared::got_probes(Path::new(file));
+    }
+    let mut at = |program: &ProgramMut<'_>, ret: bool, file: &Path, offset: u64, what: &str| {
+        let offset = usize::try_from(offset).context("probe offset")?;
+        let link = program
+            .attach_uprobe(ret, pid as i32, file, offset)
+            .with_context(|| format!("probe on {what} in {} at {offset:#x}", file.display()))?;
+        links.push(link);
+        anyhow::Ok(())
+    };
     let exe = Path::new("/proc").join(pid.to_string()).join("exe");
     if let Some(go) = &found.go {
         let handshakes = go.handshakes.iter().map(|f| {

@@ -7,6 +7,10 @@
  * - SSL_set_fd(ssl, fd) tells which socket a session is on; SSL_free that
  *   it is gone. A session given its socket through SSL_set_bio is placed by
  *   the socket calls made inside its calls (tls.h).
+ * - SSL_do_handshake / SSL_accept move no plaintext, but the socket calls
+ *   made inside them place such a session before its first SSL_read, which
+ *   may find the first request already read from the socket (Apache's
+ *   mod_ssl).
  * - SSL_read / SSL_write return the bytes moved (<= 0: none, e.g. the
  *   socket had nothing yet); SSL_read_ex / SSL_write_ex return 1 and write the
  *   count through their fourth argument. The buffer is the caller's, as at a
@@ -26,6 +30,7 @@ enum {
 	TLS_FN_READ,
 	TLS_FN_READ_EX,
 	TLS_FN_SENDFILE,
+	TLS_FN_HANDSHAKE,
 };
 
 SEC("uprobe")
@@ -54,7 +59,8 @@ static __always_inline void ossl_enter(struct pt_regs *ctx, u8 fn)
 {
 	bool ex = fn == TLS_FN_WRITE_EX || fn == TLS_FN_READ_EX;
 
-	tls_begin(fn, c_arg(ctx, 0), fn == TLS_FN_SENDFILE ? 0 : c_arg(ctx, 1),
+	tls_begin(fn, c_arg(ctx, 0),
+		  fn == TLS_FN_SENDFILE || fn == TLS_FN_HANDSHAKE ? 0 : c_arg(ctx, 1),
 		  ex ? c_arg(ctx, 3) : 0, c_sp(ctx));
 }
 
@@ -144,6 +150,21 @@ SEC("uretprobe")
 int up_ssl_sendfile_ret(struct pt_regs *ctx)
 {
 	ossl_exit(ctx, TLS_FN_SENDFILE, (s64)c_ret(ctx));
+	return 0;
+}
+
+/* int SSL_do_handshake(SSL *ssl), int SSL_accept(SSL *ssl): one inside the other is one call. */
+SEC("uprobe")
+int up_ssl_handshake(struct pt_regs *ctx)
+{
+	ossl_enter(ctx, TLS_FN_HANDSHAKE);
+	return 0;
+}
+
+SEC("uretprobe")
+int up_ssl_handshake_ret(struct pt_regs *ctx)
+{
+	ossl_exit(ctx, TLS_FN_HANDSHAKE, 0);
 	return 0;
 }
 
