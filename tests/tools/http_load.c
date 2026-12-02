@@ -3,6 +3,9 @@
 //
 //   http_load PORT CONNS SECS THINK_US PATH[,PATH...] [HEADER_BYTES]
 //
+// It stops after SECS, or sooner at SIGTERM: either way each connection
+// finishes the request it is in. A load that must go on until something
+// else is ready (an agent attaching) is given a long SECS and told to stop.
 // THINK_US: mean pause between a response and the next request (0 = none).
 // HEADER_BYTES: pad every request with browser-like headers of about this size.
 // With HTTP_LOAD_TRACE set, every request carries a traceparent of its own.
@@ -13,6 +16,7 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -25,6 +29,8 @@ static SSL_CTX *CTX;
 #endif
 
 static int PORT, SECS, THINK;
+static volatile sig_atomic_t STOP;
+static void stop_now(int sig) { (void)sig; STOP = 1; }
 static char *PATHS[32];
 static int NP;
 static char EXTRA[8192];
@@ -73,7 +79,7 @@ static void *run(void *arg) {
     char q[9000], buf[1 << 16];
     double end = now() + SECS;
     long n = 0;
-    while (now() < end) {
+    while (now() < end && !STOP) {
         char *p = PATHS[rand_r(&seed) % NP];
         char tp[80] = "";
         if (TRACE)
@@ -133,6 +139,9 @@ int main(int argc, char **argv) {
         for (; off < n - 2 && off < (int)sizeof(EXTRA) - 3; off++) EXTRA[off] = 'a' + off % 26;
         EXTRA[off++] = '\r'; EXTRA[off++] = '\n'; EXTRA[off] = 0;
     }
+    // Restarting: a read under way is not cut short, its request ends as any.
+    struct sigaction sa = { .sa_handler = stop_now, .sa_flags = SA_RESTART };
+    sigaction(SIGTERM, &sa, NULL);
     pthread_t t[1024];
     for (int i = 0; i < conns; i++) pthread_create(&t[i], NULL, run, (void *)(long)i);
     for (int i = 0; i < conns; i++) pthread_join(t[i], NULL);

@@ -20,16 +20,18 @@
 package main
 
 import (
-	"crypto/tls"
 	"context"
+	"crypto/tls"
 	"fmt"
 	"io"
 	"math/rand"
 	"os"
+	"os/signal"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"google.golang.org/grpc"
@@ -62,6 +64,14 @@ func main() {
 	noTrace := os.Getenv("NO_TRACEPARENT") != ""
 	var wg sync.WaitGroup
 	end := time.Now().Add(time.Duration(secs * float64(time.Second)))
+	// Told to stop sooner (SIGTERM): no new calls, those under way end as any.
+	var stop atomic.Bool
+	term := make(chan os.Signal, 1)
+	signal.Notify(term, syscall.SIGTERM)
+	go func() {
+		<-term
+		stop.Store(true)
+	}()
 	co := grpc.ForceCodec(raw{})
 	for c := 0; c < conns; c++ {
 		creds := insecure.NewCredentials()
@@ -77,7 +87,7 @@ func main() {
 			go func(seed int64) {
 				defer wg.Done()
 				r := rand.New(rand.NewSource(seed))
-				for time.Now().Before(end) {
+				for time.Now().Before(end) && !stop.Load() {
 					n := uint64(atomic.AddInt64(&uniq, 1))
 					traceID := fmt.Sprintf("%016x%016x", run, n)
 					ctx := context.Background()
