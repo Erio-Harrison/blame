@@ -56,7 +56,9 @@ static __always_inline struct sock *fd_to_sk(int fd)
 /*
  * Start tracking a connection. `cls` 0 means it was open before it was first
  * seen: it is classified by its local port, and its parsers wait for a
- * message start.
+ * message start. So do those of one that began while the programs were still
+ * being attached (req_attaching): its class is known, what it carried so far
+ * is not.
  */
 static __always_inline struct conn *conn_new(struct sock *sk, u8 cls)
 {
@@ -70,11 +72,15 @@ static __always_inline struct conn *conn_new(struct sock *sk, u8 cls)
 	c->tgid = cur_pid_tgid() >> 32;
 	c->lport = BPF_CORE_READ(sk, __sk_common.skc_num);
 	c->rport = bpf_ntohs(BPF_CORE_READ(sk, __sk_common.skc_dport));
-	if (cls) {
+	if (cls && !req_attaching) {
 		c->cls = cls;
 		c->fresh = 1;
 		c->rx.st = HS_START;
 		c->tx.st = HS_START;
+	} else if (cls) {
+		c->cls = cls;
+		c->rx.st = HS_UNSYNC;
+		c->tx.st = HS_UNSYNC;
 	} else {
 		struct listen_key lk = {};
 

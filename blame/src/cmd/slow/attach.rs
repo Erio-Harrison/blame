@@ -343,12 +343,21 @@ pub(super) fn attach(opt: &SlowOpt) -> Result<Attached> {
     };
     let table_bytes =
         bytes(&skel.maps.REQ_CONNS) + bytes(&skel.maps.REQ_TABLE) + u64::from(RING_BYTES);
-    let rt_gen = skel
+    let (rt_gen, req_attaching) = skel
         .maps
         .data_data
         .as_deref_mut()
-        .map(|data| std::ptr::from_mut(&mut data.rt_gen))
+        .map(|data| {
+            (
+                std::ptr::from_mut(&mut data.rt_gen),
+                std::ptr::from_mut(&mut data.req_attaching),
+            )
+        })
         .context("the eBPF object has no writable data")?;
+    // Every program is on: a connection that begins from here on is seen
+    // from its first byte.
+    // SAFETY: points into the object's mapped data, like `rt_gen` below.
+    unsafe { req_attaching.write_volatile(0) };
     // Threads that ran into a probe while the entries above were being
     // written may have taken a process for one not looked at yet.
     // SAFETY: `rt_gen` points into the object's mapped data (see `Attached`).
