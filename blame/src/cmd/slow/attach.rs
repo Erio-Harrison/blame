@@ -3,7 +3,13 @@
 //! trace the processes there are (`process.rs` looks at each of them,
 //! `fsvc.rs` decides the file-service hooks).
 
-use std::{cell::RefCell, os::fd::OwnedFd, path::Path, ptr::NonNull};
+use std::{
+    cell::RefCell,
+    io::Read as _,
+    os::fd::{AsFd as _, AsRawFd as _, FromRawFd as _, OwnedFd},
+    path::Path,
+    ptr::NonNull,
+};
 
 use anyhow::{Context as _, Result, bail};
 use libbpf_rs::{
@@ -114,6 +120,37 @@ pub(super) fn attach_together(
     })
 }
 
+/// Give the sleeping threads of the traced processes their place in the
+/// kernel side's tables now, from here, and not where each is first woken
+/// (`follow_sleepers` in the kernel side says why). Again while any went
+/// without, a few times at most: what is left is made up at the wakeup, and
+/// counted if that fails.
+pub(super) fn follow_sleepers(skel: &Skel) {
+    let program = skel.progs.follow_sleepers.as_libbpf_object();
+    for _ in 0..4 {
+        // SAFETY: a loaded program of the object; no options.
+        let link =
+            unsafe { libbpf_sys::bpf_program__attach_iter(program.as_ptr(), std::ptr::null()) };
+        let Some(link) = NonNull::new(link) else {
+            return;
+        };
+        // SAFETY: a link libbpf just made, owned by no one else.
+        let link = unsafe { Link::from_ptr(link) };
+        // SAFETY: the link is a task iterator's; the descriptor is ours to close.
+        let fd = unsafe { libbpf_sys::bpf_iter_create(link.as_fd().as_raw_fd()) };
+        if fd < 0 {
+            return;
+        }
+        // SAFETY: a descriptor the kernel just gave, owned by no one else.
+        let mut output = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(fd) });
+        // Reading is what runs the program, once per thread.
+        let mut went_without = Vec::new();
+        if output.read_to_end(&mut went_without).is_err() || went_without.is_empty() {
+            return;
+        }
+    }
+}
+
 /// Where a program goes in the order of attaching. Programs come in pairs
 /// that mark a thread while it is inside something (a function's entry and
 /// return, a system call's entry and exit): a return attached before its
@@ -169,7 +206,10 @@ fn load_programs(opt: &SlowOpt, fsvc: bool) -> Result<Skel> {
             Some(function) => fsvc && fsvc_present(function),
             None => {
                 let name = std::ffi::OsStr::new(&name);
-                is_request_program(name) || is_probe_program(name) || name == "cgroup_mkdir"
+                is_request_program(name)
+                    || is_probe_program(name)
+                    || name == "cgroup_mkdir"
+                    || name == "follow_sleepers"
             }
         };
         program.set_autoload(wanted);
@@ -302,6 +342,8 @@ pub(super) fn attach(opt: &SlowOpt) -> Result<Attached> {
         );
     }
 
+    // Before the programs are on: no thread is woken unknown to them then.
+    follow_sleepers(&skel);
     let mut links = Vec::new();
     // Before the request programs: from when those are on, requests are seen.
     links.extend(attach_fsvc(&skel));

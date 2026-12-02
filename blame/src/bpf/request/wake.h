@@ -367,6 +367,47 @@ static __always_inline struct carrier *carrier_of_other(struct task_struct *p)
 	return cr;
 }
 
+/*
+ * The sleeping threads of traced processes, each given its carrier: run by
+ * user space, over all threads, when it starts and when it has looked at a
+ * process found later. Otherwise such a thread gets it where it is first
+ * woken (carrier_of_other), and that can be inside an interrupt that wakes
+ * several at once: a timer's, for threads sleeping until the same moment.
+ * The kernel makes a task's storage there from a few spare pieces per CPU,
+ * refilled only after the interrupt, so the third thread or so went without
+ * and its wakeup was not seen (req_carrier_failed). Here, each thread is a
+ * call of its own, from a context where the spares are refilled in between.
+ * For one it could still not be made for, a byte is written to the
+ * iterator's output: user space then goes over the threads again. Threads on
+ * a CPU or waiting for one are left to the scheduler's programs, which see
+ * them next.
+ */
+SEC("iter/task")
+int follow_sleepers(struct bpf_iter__task *ctx)
+{
+	struct task_struct *p = ctx->task;
+	struct carrier *cr;
+	u32 tgid;
+
+	if (!p)
+		return 0;
+	tgid = p->tgid;
+	if (pidns_ino || !p->pid || !proc_bit(tgid) || !traced(tgid) || p->on_cpu || queued(p))
+		return 0;
+	cr = bpf_task_storage_get(&REQ_CARRIER, p, 0, BPF_LOCAL_STORAGE_GET_F_CREATE);
+	if (!cr) {
+		u8 again = 1;
+
+		bpf_seq_write(ctx->meta->seq, &again, sizeof(again));
+		return 0;
+	}
+	if (!cr->unit.kind) {
+		cr->unit = thread_unit(tgid, p->pid);
+		cr->self_tid = p->pid;
+	}
+	return 0;
+}
+
 SEC("tp_btf/sched_waking")
 int BPF_PROG(req_waking, struct task_struct *p)
 {

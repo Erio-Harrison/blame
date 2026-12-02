@@ -8,7 +8,11 @@ use anyhow::{Context as _, Result};
 use blame_common::{PROC_F_GO_TLS, PROC_F_TLS_READ, ProcCfg};
 use libbpf_rs::{Link, MapCore as _, MapFlags};
 
-use super::{SlowOpt, attach::Attached, json};
+use super::{
+    SlowOpt,
+    attach::{Attached, follow_sleepers},
+    json,
+};
 use crate::{
     bpf::Skel,
     runtime::{self, Inspected, Probe, ProbeAt},
@@ -470,6 +474,8 @@ pub(super) fn inspect_new_processes(attached: &Attached, opt: &SlowOpt) {
         }
     }
     if changed {
+        // The threads such a process had already: as at the start.
+        follow_sleepers(&attached.skel);
         // SAFETY: points into the object's mapped data, which lives as long
         // as the process; the kernel side only reads it.
         unsafe {
