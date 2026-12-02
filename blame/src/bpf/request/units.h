@@ -188,11 +188,14 @@ static __always_inline void omp_team_wait(struct carrier *cr, u64 from, u64 now)
 	cr->omp_wait_ns += now - from;
 }
 
-/* Charge the CPU time up to now, before the binding changes. */
+/*
+ * Charge the CPU time up to now, before the binding changes: the thread's
+ * own, or, asked from inside an interrupt, the interrupt's so far.
+ */
 static __always_inline void settle_cpu(struct carrier *cr, u64 now)
 {
 	if (cr->on_ns && now > cr->on_ns)
-		add_time(cr, SEG_CPU, now - cr->on_ns);
+		add_time(cr, cr->irq_depth ? SEG_IRQ : SEG_CPU, now - cr->on_ns);
 	if (cr->on_ns)
 		cr->on_ns = now;
 }
@@ -359,6 +362,9 @@ static __always_inline void unit_doing(struct carrier *cr, u64 now, u8 doing)
 
 	if (!cr->req_id || !unit_moves(&cr->unit) || !cr->self_tid || cr->taken)
 		return;
+	/* Said from inside an interrupt: running still, but not the unit's own code. */
+	if (doing == BIND_RUNNING && cr->irq_depth)
+		doing = BIND_IRQ;
 	b = bpf_map_lookup_elem(&UNIT_BINDING, &cr->unit);
 	if (b && b->on_tid == cr->self_tid && !b->off_ns) {
 		b->since = now;
@@ -366,6 +372,51 @@ static __always_inline void unit_doing(struct carrier *cr, u64 now, u8 doing)
 	}
 	if (!req_add(cr->req_id, &cr->acc, cr->source))
 		unbind(cr);
+}
+
+/*
+ * The CPU of the current thread begins to handle an interrupt, or is done
+ * with one. An interrupt can come in while the work another left is being
+ * done: the time from the first's beginning to the end of the last is one
+ * stretch. What the thread did until then is settled as its own; the
+ * stretch is the request's too (its thread could not go on meanwhile), as
+ * time of a kind of its own.
+ */
+static __always_inline void irq_enter(void)
+{
+	struct carrier *cr = carrier_of_current(false);
+	u64 now;
+
+	/* Not on a CPU by its own account: followed from its next switch on. */
+	if (!cr || !cr->on_ns)
+		return;
+	if (cr->irq_depth) {
+		if (cr->irq_depth < 255)
+			cr->irq_depth++;
+		return;
+	}
+	now = bpf_ktime_get_boot_ns();
+	settle_cpu(cr, now);
+	cr->irq_depth = 1;
+	unit_doing(cr, now, BIND_IRQ);
+}
+
+static __always_inline void irq_leave(void)
+{
+	struct carrier *cr = carrier_of_current(false);
+	u64 now;
+
+	/* 0: begun before the programs were on, or before the thread was followed. */
+	if (!cr || !cr->irq_depth)
+		return;
+	if (--cr->irq_depth)
+		return;
+	now = bpf_ktime_get_boot_ns();
+	if (cr->on_ns && now > cr->on_ns)
+		add_time(cr, SEG_IRQ, now - cr->on_ns);
+	if (cr->on_ns)
+		cr->on_ns = now;
+	unit_doing(cr, now, BIND_RUNNING);
 }
 
 /* `b`, the binding of the unit the thread runs from now on: it is back. */

@@ -587,6 +587,8 @@ int BPF_PROG(req_switch, bool preempt, struct task_struct *prev, struct task_str
 				add_time(cr, SEG_CPU, until - cr->on_ns);
 		}
 		cr->on_ns = 0;
+		/* No thread leaves its CPU inside an interrupt: an end that was not seen. */
+		cr->irq_depth = 0;
 		if (preempt || runnable_now(prev)) {
 			cr->runq_ns = now;
 			cr->off_ns = 0;
@@ -697,6 +699,39 @@ int BPF_PROG(req_process_exit, struct task_struct *p)
 
 	if (tgid && p->pid == p->tgid)
 		bpf_map_delete_elem(&REQ_PROCS, &tgid);
+	return 0;
+}
+
+/*
+ * Interrupts on the CPUs of traced threads: a device's or a timer's handler
+ * (irq_handler), and the work handlers leave for right after (softirq). The
+ * ends are attached before the beginnings (their names say so to user space).
+ */
+SEC("tp_btf/irq_handler_entry")
+int BPF_PROG(req_irq_enter)
+{
+	irq_enter();
+	return 0;
+}
+
+SEC("tp_btf/irq_handler_exit")
+int BPF_PROG(req_exit_irq)
+{
+	irq_leave();
+	return 0;
+}
+
+SEC("tp_btf/softirq_entry")
+int BPF_PROG(req_softirq_enter)
+{
+	irq_enter();
+	return 0;
+}
+
+SEC("tp_btf/softirq_exit")
+int BPF_PROG(req_exit_softirq)
+{
+	irq_leave();
 	return 0;
 }
 

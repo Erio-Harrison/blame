@@ -40,7 +40,7 @@ fn breakdown(event: &RequestEvent) -> Breakdown {
         + event.blocked_mem_ns
         + event.blocked_fsvc_ns
         + event.blocked_other_ns;
-    let thread_ns = event.cpu_ns + event.runq_ns + blocked_ns;
+    let thread_ns = event.cpu_ns + event.irq_ns + event.runq_ns + blocked_ns;
     let attributed = event.observed_ns + event.retro_ns;
     Breakdown {
         latency_ns,
@@ -105,8 +105,9 @@ pub(super) fn render_request(
         event.hdr.pid,
     );
     out += &format!(
-        "      on_cpu={} runq={} blocked={} (downstream={} client={} disk={} fileservice={} memory={} other={}) off_thread={} queued={}\n",
+        "      on_cpu={} interrupts={} runq={} blocked={} (downstream={} client={} disk={} fileservice={} memory={} other={}) off_thread={} queued={}\n",
         fmt_ns(event.cpu_ns),
+        fmt_ns(event.irq_ns),
         fmt_ns(event.runq_ns),
         fmt_ns(b.blocked_ns),
         fmt_ns(event.blocked_down_ns),
@@ -196,9 +197,10 @@ fn helpers_line(event: &RequestEvent) -> String {
         + event.helper_fsvc_ns
         + event.helper_other_ns;
     format!(
-        "      spawned={} their on_cpu={} runq={} blocked={} (downstream={} disk={} fileservice={} memory={} other={})\n",
+        "      spawned={} their on_cpu={} interrupts={} runq={} blocked={} (downstream={} disk={} fileservice={} memory={} other={})\n",
         event.helpers,
         fmt_ns(event.helper_cpu_ns),
+        fmt_ns(event.helper_irq_ns),
         fmt_ns(event.helper_runq_ns),
         fmt_ns(blocked),
         fmt_ns(event.helper_down_ns),
@@ -279,8 +281,9 @@ fn render_stream(
     }
     let second = if followed {
         format!(
-            "      on_cpu={} runq={} blocked={} (disk={} fileservice={} memory={} other={}) off_thread={} queued={}",
+            "      on_cpu={} interrupts={} runq={} blocked={} (disk={} fileservice={} memory={} other={}) off_thread={} queued={}",
             fmt_ns(event.cpu_ns),
+            fmt_ns(event.irq_ns),
             fmt_ns(event.runq_ns),
             fmt_ns(b.blocked_ns),
             fmt_ns(event.blocked_io_ns),
@@ -326,7 +329,7 @@ pub(super) fn render_raw(event: &RequestEvent, what: Option<&Meta>) -> String {
          helper_down_ns={} helper_client_ns={} helper_io_ns={} helper_mem_ns={} helper_fsvc_ns={} helper_other_ns={} \
          parked_runnable_ns={} parked_channel_ns={} parked_sync_ns={} parked_sleep_ns={} \
          parked_network_ns={} parked_gc_ns={} parked_other_ns={} blocked_fsvc_lock_ns={} helper_fsvc_lock_ns={} \
-         before_handler_ns={} after_handler_ns={} parked_task_ns={} parked_blocking_ns={} parked_waker_cpu_ns={} parked_late_ns={} parked_waker_gc_ns={} parked_waker_disk_ns={} parked_waker_down_ns={} parked_waker_sleep_ns={} parked_waker_client_ns={} line=\"{}\" path={} trace={}",
+         before_handler_ns={} after_handler_ns={} parked_task_ns={} parked_blocking_ns={} parked_waker_cpu_ns={} parked_late_ns={} parked_waker_gc_ns={} parked_waker_disk_ns={} parked_waker_down_ns={} parked_waker_sleep_ns={} parked_waker_client_ns={} irq_ns={} helper_irq_ns={} line=\"{}\" path={} trace={}",
         event.req_id,
         event.hdr.ts_boot_ns,
         event.end_boot_ns,
@@ -387,6 +390,8 @@ pub(super) fn render_raw(event: &RequestEvent, what: Option<&Meta>) -> String {
         event.parked_waker_down_ns,
         event.parked_waker_sleep_ns,
         event.parked_waker_client_ns,
+        event.irq_ns,
+        event.helper_irq_ns,
         line_text(event),
         path.map_or_else(|| "-".to_string(), printable),
         trace.unwrap_or("-"),
@@ -438,7 +443,7 @@ mod tests {
         assert_eq!(lines.len(), 3);
         assert!(lines[0].contains("500.0ms  200  GET /api/orders  shop.service  pid=812"));
         assert!(lines[1].contains(
-            "on_cpu=3.0ms runq=1.0ms blocked=396.0ms (downstream=380.0ms client=0us disk=4.0ms fileservice=0us memory=2.0ms other=10.0ms) off_thread=100.0ms queued=15us"
+            "on_cpu=3.0ms interrupts=0us runq=1.0ms blocked=396.0ms (downstream=380.0ms client=0us disk=4.0ms fileservice=0us memory=2.0ms other=10.0ms) off_thread=100.0ms queued=15us"
         ));
         assert!(lines[2].contains(
             "downstream calls=2 wait=381.0ms (first_byte=380.5ms transfer=300us unread=200us)"
@@ -464,7 +469,7 @@ mod tests {
         let raw = render_raw(&e, None);
         assert!(raw.contains(" stream=41 "));
         assert!(raw.ends_with(
-            " grpc_status=-1 helpers=0 helper_cpu_ns=0 helper_runq_ns=0 helper_down_ns=0 helper_client_ns=0 helper_io_ns=0 helper_mem_ns=0 helper_fsvc_ns=0 helper_other_ns=0 parked_runnable_ns=0 parked_channel_ns=0 parked_sync_ns=0 parked_sleep_ns=0 parked_network_ns=0 parked_gc_ns=0 parked_other_ns=0 blocked_fsvc_lock_ns=0 helper_fsvc_lock_ns=0 before_handler_ns=0 after_handler_ns=0 parked_task_ns=0 parked_blocking_ns=0 parked_waker_cpu_ns=0 parked_late_ns=0 parked_waker_gc_ns=0 parked_waker_disk_ns=0 parked_waker_down_ns=0 parked_waker_sleep_ns=0 parked_waker_client_ns=0 line=\"-\" path=- trace=-"
+            " grpc_status=-1 helpers=0 helper_cpu_ns=0 helper_runq_ns=0 helper_down_ns=0 helper_client_ns=0 helper_io_ns=0 helper_mem_ns=0 helper_fsvc_ns=0 helper_other_ns=0 parked_runnable_ns=0 parked_channel_ns=0 parked_sync_ns=0 parked_sleep_ns=0 parked_network_ns=0 parked_gc_ns=0 parked_other_ns=0 blocked_fsvc_lock_ns=0 helper_fsvc_lock_ns=0 before_handler_ns=0 after_handler_ns=0 parked_task_ns=0 parked_blocking_ns=0 parked_waker_cpu_ns=0 parked_late_ns=0 parked_waker_gc_ns=0 parked_waker_disk_ns=0 parked_waker_down_ns=0 parked_waker_sleep_ns=0 parked_waker_client_ns=0 irq_ns=0 helper_irq_ns=0 line=\"-\" path=- trace=-"
         ));
     }
 
@@ -489,11 +494,11 @@ mod tests {
             "500.0ms  /order.Orders/Create?new  grpc_status=5  shop.service  pid=812 goroutine=8841  trace=4bf92f3577b34da6a3ce929d0e0e4736"
         ));
         assert!(lines[1].contains(
-            "on_cpu=3.0ms runq=1.0ms blocked=396.0ms (disk=4.0ms fileservice=0us memory=2.0ms other=390.0ms) off_thread=100.0ms queued=15us"
+            "on_cpu=3.0ms interrupts=0us runq=1.0ms blocked=396.0ms (disk=4.0ms fileservice=0us memory=2.0ms other=390.0ms) off_thread=100.0ms queued=15us"
         ));
         let raw = render_raw(&e, Some(&what));
         assert!(raw.ends_with(
-            " grpc_status=5 helpers=0 helper_cpu_ns=0 helper_runq_ns=0 helper_down_ns=0 helper_client_ns=0 helper_io_ns=0 helper_mem_ns=0 helper_fsvc_ns=0 helper_other_ns=0 parked_runnable_ns=0 parked_channel_ns=0 parked_sync_ns=0 parked_sleep_ns=0 parked_network_ns=0 parked_gc_ns=0 parked_other_ns=0 blocked_fsvc_lock_ns=0 helper_fsvc_lock_ns=0 before_handler_ns=0 after_handler_ns=0 parked_task_ns=0 parked_blocking_ns=0 parked_waker_cpu_ns=0 parked_late_ns=0 parked_waker_gc_ns=0 parked_waker_disk_ns=0 parked_waker_down_ns=0 parked_waker_sleep_ns=0 parked_waker_client_ns=0 line=\"-\" path=/order.Orders/Create?new trace=4bf92f3577b34da6a3ce929d0e0e4736"
+            " grpc_status=5 helpers=0 helper_cpu_ns=0 helper_runq_ns=0 helper_down_ns=0 helper_client_ns=0 helper_io_ns=0 helper_mem_ns=0 helper_fsvc_ns=0 helper_other_ns=0 parked_runnable_ns=0 parked_channel_ns=0 parked_sync_ns=0 parked_sleep_ns=0 parked_network_ns=0 parked_gc_ns=0 parked_other_ns=0 blocked_fsvc_lock_ns=0 helper_fsvc_lock_ns=0 before_handler_ns=0 after_handler_ns=0 parked_task_ns=0 parked_blocking_ns=0 parked_waker_cpu_ns=0 parked_late_ns=0 parked_waker_gc_ns=0 parked_waker_disk_ns=0 parked_waker_down_ns=0 parked_waker_sleep_ns=0 parked_waker_client_ns=0 irq_ns=0 helper_irq_ns=0 line=\"-\" path=/order.Orders/Create?new trace=4bf92f3577b34da6a3ce929d0e0e4736"
         ));
     }
 
@@ -551,11 +556,11 @@ mod tests {
         assert_eq!(lines.len(), 4);
         // More than the latency (500 ms): the helpers ran side by side.
         assert!(lines[2].contains(
-            "spawned=3 their on_cpu=12.0ms runq=1.0ms blocked=903.0ms (downstream=0us disk=900.0ms fileservice=0us memory=0us other=3.0ms)"
+            "spawned=3 their on_cpu=12.0ms interrupts=0us runq=1.0ms blocked=903.0ms (downstream=0us disk=900.0ms fileservice=0us memory=0us other=3.0ms)"
         ));
         let raw = render_raw(&e, None);
         assert!(raw.contains(
-            " helpers=3 helper_cpu_ns=12000000 helper_runq_ns=1000000 helper_down_ns=0 helper_client_ns=1000000 helper_io_ns=900000000 helper_mem_ns=0 helper_fsvc_ns=0 helper_other_ns=2000000 parked_runnable_ns=0 parked_channel_ns=0 parked_sync_ns=0 parked_sleep_ns=0 parked_network_ns=0 parked_gc_ns=0 parked_other_ns=0 blocked_fsvc_lock_ns=0 helper_fsvc_lock_ns=0 before_handler_ns=0 after_handler_ns=0 parked_task_ns=0 parked_blocking_ns=0 parked_waker_cpu_ns=0 parked_late_ns=0 parked_waker_gc_ns=0 parked_waker_disk_ns=0 parked_waker_down_ns=0 parked_waker_sleep_ns=0 parked_waker_client_ns=0 line="
+            " helpers=3 helper_cpu_ns=12000000 helper_runq_ns=1000000 helper_down_ns=0 helper_client_ns=1000000 helper_io_ns=900000000 helper_mem_ns=0 helper_fsvc_ns=0 helper_other_ns=2000000 parked_runnable_ns=0 parked_channel_ns=0 parked_sync_ns=0 parked_sleep_ns=0 parked_network_ns=0 parked_gc_ns=0 parked_other_ns=0 blocked_fsvc_lock_ns=0 helper_fsvc_lock_ns=0 before_handler_ns=0 after_handler_ns=0 parked_task_ns=0 parked_blocking_ns=0 parked_waker_cpu_ns=0 parked_late_ns=0 parked_waker_gc_ns=0 parked_waker_disk_ns=0 parked_waker_down_ns=0 parked_waker_sleep_ns=0 parked_waker_client_ns=0 irq_ns=0 helper_irq_ns=0 line="
         ));
     }
 
@@ -609,7 +614,7 @@ mod tests {
             "off_thread: before_handler=12.0ms after_handler=3.0ms runnable=5.0ms channel=40.0ms sync=20.0ms sleep=0us network=5.0ms gc=0us other=0us not_seen=15.0ms"
         ));
         let raw = render_raw(&e, None);
-        assert!(raw.contains(" before_handler_ns=12000000 after_handler_ns=3000000 parked_task_ns=0 parked_blocking_ns=0 parked_waker_cpu_ns=0 parked_late_ns=0 parked_waker_gc_ns=0 parked_waker_disk_ns=0 parked_waker_down_ns=0 parked_waker_sleep_ns=0 parked_waker_client_ns=0 line="));
+        assert!(raw.contains(" before_handler_ns=12000000 after_handler_ns=3000000 parked_task_ns=0 parked_blocking_ns=0 parked_waker_cpu_ns=0 parked_late_ns=0 parked_waker_gc_ns=0 parked_waker_disk_ns=0 parked_waker_down_ns=0 parked_waker_sleep_ns=0 parked_waker_client_ns=0 irq_ns=0 helper_irq_ns=0 line="));
     }
 
     #[test]
@@ -625,7 +630,7 @@ mod tests {
             "off_thread: runnable=5.0ms channel=0us sync=0us sleep=0us network=20.0ms gc=0us other=0us task=30.0ms blocking=15.0ms not_seen=30.0ms"
         ));
         assert!(render_raw(&e, None).contains(
-            " parked_task_ns=30000000 parked_blocking_ns=15000000 parked_waker_cpu_ns=0 parked_late_ns=0 parked_waker_gc_ns=0 parked_waker_disk_ns=0 parked_waker_down_ns=0 parked_waker_sleep_ns=0 parked_waker_client_ns=0 line="
+            " parked_task_ns=30000000 parked_blocking_ns=15000000 parked_waker_cpu_ns=0 parked_late_ns=0 parked_waker_gc_ns=0 parked_waker_disk_ns=0 parked_waker_down_ns=0 parked_waker_sleep_ns=0 parked_waker_client_ns=0 irq_ns=0 helper_irq_ns=0 line="
         ));
     }
 

@@ -8,7 +8,7 @@
 #ifndef BLAME_H
 #define BLAME_H
 
-#define EVENT_VERSION 5
+#define EVENT_VERSION 6
 #define COMM_LEN 16
 #define FILENAME_LEN 128
 #define CGROUP_PATH_LEN 512
@@ -386,6 +386,12 @@ struct request_event {
 	u64 parked_waker_sleep_ns;
 	/* And for the client to send (PARK_WAKER_CLIENT). */
 	u64 parked_waker_client_ns;
+	/*
+	 * On a CPU that was handling an interrupt meanwhile: not in cpu_ns. The
+	 * request's, and its spawned units'.
+	 */
+	u64 irq_ns;
+	u64 helper_irq_ns;
 };
 
 /* h2_headers_event.bits */
@@ -627,7 +633,7 @@ ASSERT_OFFSET(struct proc_cfg, tokio_task_id, 12);
 ASSERT_OFFSET(struct proc_cfg, grpc_id_off, 18);
 ASSERT_OFFSET(struct proc_cfg, rs_entries_ptr, 20);
 ASSERT_OFFSET(struct proc_cfg, rs_entries_len, 22);
-ASSERT_LAYOUT(struct request_event, 544);
+ASSERT_LAYOUT(struct request_event, 560);
 ASSERT_OFFSET(struct request_event, req_id, 40);
 ASSERT_OFFSET(struct request_event, first_unit, 64);
 ASSERT_OFFSET(struct request_event, cpu_ns, 96);
@@ -651,6 +657,7 @@ ASSERT_OFFSET(struct request_event, parked_waker_gc_ns, 504);
 ASSERT_OFFSET(struct request_event, parked_waker_disk_ns, 512);
 ASSERT_OFFSET(struct request_event, parked_waker_sleep_ns, 528);
 ASSERT_OFFSET(struct request_event, parked_waker_client_ns, 536);
+ASSERT_OFFSET(struct request_event, irq_ns, 544);
 ASSERT_LAYOUT(struct h2_headers_event, 320);
 ASSERT_OFFSET(struct h2_headers_event, data, 64);
 ASSERT_LAYOUT(struct h2_fields_event, 208);

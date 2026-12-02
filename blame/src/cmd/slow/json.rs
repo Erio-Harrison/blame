@@ -130,6 +130,7 @@ pub fn call(
     // Whose time is attributed: for HTTP/2, only a handler that was followed.
     let timed = event.observed_ns + event.retro_ns > 0;
     let on_thread = event.cpu_ns
+        + event.irq_ns
         + event.runq_ns
         + event.blocked_down_ns
         + event.blocked_client_ns
@@ -155,6 +156,7 @@ pub fn call(
             .map(|kind| json!({"kind": kind, "id": event.first_unit.id})),
         "time": timed.then(|| json!({
             "on_cpu_ns": event.cpu_ns,
+            "interrupts_ns": event.irq_ns,
             "runq_ns": event.runq_ns,
             "blocked_downstream_ns": event.blocked_down_ns,
             "blocked_client_ns": event.blocked_client_ns,
@@ -184,6 +186,7 @@ pub fn call(
             json!({
                 "count": event.helpers,
                 "on_cpu_ns": event.helper_cpu_ns,
+                "interrupts_ns": event.helper_irq_ns,
                 "runq_ns": event.helper_runq_ns,
                 "blocked_downstream_ns": event.helper_down_ns,
                 "blocked_client_ns": event.helper_client_ns,
@@ -292,6 +295,7 @@ pub fn method(window_s: Option<u64>, service: Option<&str>, row: &Row) -> Value 
         "timed": s.timed,
         "time_mean": (s.timed > 0).then(|| json!({
             "on_cpu_ns": mean(s.cpu_ns),
+            "interrupts_ns": mean(s.irq_ns),
             "runq_ns": mean(s.runq_ns),
             "blocked_disk_ns": mean(s.disk_ns),
             "blocked_memory_ns": mean(s.memory_ns),
@@ -306,6 +310,7 @@ pub fn method(window_s: Option<u64>, service: Option<&str>, row: &Row) -> Value 
         "spawned_mean": (s.spawned > 0).then(|| json!({
             "count": s.spawned as f64 / s.timed as f64,
             "on_cpu_ns": mean(s.spawned_cpu_ns),
+            "interrupts_ns": mean(s.spawned_irq_ns),
             "runq_ns": mean(s.spawned_runq_ns),
             "blocked_disk_ns": mean(s.spawned_disk_ns),
             "blocked_memory_ns": mean(s.spawned_memory_ns),
@@ -410,7 +415,8 @@ pub fn fields() -> Value {
                 "queued_ns": "From the request's bytes arriving at the socket to the server reading them. null: the arrival was not seen.",
                 "handler": "What served the request: {kind: thread|goroutine|task, id}. null for an HTTP/2 call whose handler was not followed.",
                 "time": "Where the handler's time went. null if no handler was followed: then nothing is known about where the time went, not that it went nowhere.",
-                "time.on_cpu_ns": "Running on a CPU.",
+                "time.on_cpu_ns": "Running on a CPU, without `interrupts_ns`.",
+                "time.interrupts_ns": "On a CPU that was handling an interrupt meanwhile: a device's or a timer's handler, and the work those leave for right after (packets received, timers run out). The kernel counts this as the interrupted thread's CPU time (so do `top` and `/proc`); it is not what the request computed. On x86, the local timer's and other vectors' own handlers are not seen and stay in `on_cpu_ns`.",
                 "time.runq_ns": "Runnable, waiting for a CPU. High values mean CPU contention or throttling, not slow code.",
                 "time.blocked_downstream_ns": "Asleep until a downstream connection of the request had data (HTTP/1, thread-per-request servers).",
                 "time.blocked_client_ns": "Asleep until the client sent more of the request.",

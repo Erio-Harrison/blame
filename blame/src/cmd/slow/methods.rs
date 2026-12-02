@@ -128,6 +128,8 @@ pub struct Stats {
     /// Requests whose handler was followed: the sums below are theirs.
     pub timed: u64,
     pub cpu_ns: u64,
+    /// On a CPU that was handling an interrupt meanwhile.
+    pub irq_ns: u64,
     pub runq_ns: u64,
     pub disk_ns: u64,
     pub memory_ns: u64,
@@ -144,6 +146,7 @@ pub struct Stats {
     /// (`--deep`), and the time of those, by what they did.
     pub spawned: u64,
     pub spawned_cpu_ns: u64,
+    pub spawned_irq_ns: u64,
     pub spawned_runq_ns: u64,
     pub spawned_disk_ns: u64,
     pub spawned_memory_ns: u64,
@@ -168,6 +171,7 @@ impl Default for Stats {
             max_ns: 0,
             timed: 0,
             cpu_ns: 0,
+            irq_ns: 0,
             runq_ns: 0,
             disk_ns: 0,
             memory_ns: 0,
@@ -179,6 +183,7 @@ impl Default for Stats {
             not_seen_ns: 0,
             spawned: 0,
             spawned_cpu_ns: 0,
+            spawned_irq_ns: 0,
             spawned_runq_ns: 0,
             spawned_disk_ns: 0,
             spawned_memory_ns: 0,
@@ -223,6 +228,7 @@ impl Stats {
             let blocked_other =
                 event.blocked_other_ns + event.blocked_down_ns + event.blocked_client_ns;
             let on_thread = event.cpu_ns
+                + event.irq_ns
                 + event.runq_ns
                 + event.blocked_io_ns
                 + event.blocked_mem_ns
@@ -230,6 +236,7 @@ impl Stats {
                 + blocked_other;
             self.timed += 1;
             self.cpu_ns += event.cpu_ns;
+            self.irq_ns += event.irq_ns;
             self.runq_ns += event.runq_ns;
             self.disk_ns += event.blocked_io_ns;
             self.memory_ns += event.blocked_mem_ns;
@@ -243,6 +250,7 @@ impl Stats {
             self.not_seen_ns += parts.not_seen_ns;
             self.spawned += u64::from(event.helpers);
             self.spawned_cpu_ns += event.helper_cpu_ns;
+            self.spawned_irq_ns += event.helper_irq_ns;
             self.spawned_runq_ns += event.helper_runq_ns;
             self.spawned_disk_ns += event.helper_io_ns;
             self.spawned_memory_ns += event.helper_mem_ns;
@@ -269,6 +277,7 @@ impl Stats {
         self.max_ns = self.max_ns.max(other.max_ns);
         self.timed += other.timed;
         self.cpu_ns += other.cpu_ns;
+        self.irq_ns += other.irq_ns;
         self.runq_ns += other.runq_ns;
         self.disk_ns += other.disk_ns;
         self.memory_ns += other.memory_ns;
@@ -280,6 +289,7 @@ impl Stats {
         self.not_seen_ns += other.not_seen_ns;
         self.spawned += other.spawned;
         self.spawned_cpu_ns += other.spawned_cpu_ns;
+        self.spawned_irq_ns += other.spawned_irq_ns;
         self.spawned_runq_ns += other.spawned_runq_ns;
         self.spawned_disk_ns += other.spawned_disk_ns;
         self.spawned_memory_ns += other.spawned_memory_ns;
@@ -410,7 +420,7 @@ pub fn render(rows: &[Row], limit: usize) -> String {
         .max(6)
         + 2;
     let mut out = format!(
-        "  {:<service_width$}{:<method_width$}{:>9}{:>8}{:>7}{:>9}{:>9}{:>9}  {:>8}{:>8}{:>8}{:>12}{:>8}{:>8}{:>11}  {:>8}{:>8}{:>8}{:>9}\n",
+        "  {:<service_width$}{:<method_width$}{:>9}{:>8}{:>7}{:>9}{:>9}{:>9}  {:>8}{:>8}{:>8}{:>8}{:>12}{:>8}{:>8}{:>11}  {:>8}{:>8}{:>8}{:>9}\n",
         "service",
         "method",
         "calls",
@@ -420,6 +430,7 @@ pub fn render(rows: &[Row], limit: usize) -> String {
         "p99",
         "max",
         "on_cpu",
+        "irq",
         "runq",
         "disk",
         "fileservice",
@@ -439,7 +450,7 @@ pub fn render(rows: &[Row], limit: usize) -> String {
             timed => fmt_ns(sum / timed),
         };
         out += &format!(
-            "  {:<service_width$}{:<method_width$}{:>9}{:>8}{:>7}{:>9}{:>9}{:>9}  {:>8}{:>8}{:>8}{:>12}{:>8}{:>8}{:>11}  {:>8}{:>8}{:>8}{:>9}",
+            "  {:<service_width$}{:<method_width$}{:>9}{:>8}{:>7}{:>9}{:>9}{:>9}  {:>8}{:>8}{:>8}{:>8}{:>12}{:>8}{:>8}{:>11}  {:>8}{:>8}{:>8}{:>9}",
             row.service,
             row.method.text(),
             s.calls,
@@ -449,6 +460,7 @@ pub fn render(rows: &[Row], limit: usize) -> String {
             fmt_opt(latency.p99_us, fmt_us),
             fmt_ns(s.max_ns),
             mean(s.cpu_ns),
+            mean(s.irq_ns),
             mean(s.runq_ns),
             mean(s.disk_ns),
             mean(s.file_service_ns),
@@ -495,7 +507,7 @@ pub fn render_raw(rows: &[Row]) -> String {
             "method calls={} ok={} errors={} status_unknown={} reset_client={} reset_server={} \
              p50_ns={} p99_ns={} max_ns={} timed={} cpu_ns={} runq_ns={} disk_ns={} file_service_ns={} memory_ns={} \
              blocked_other_ns={} off_thread_ns={} before_handler_ns={} after_handler_ns={} parked_ns={} \
-             not_seen_ns={} service={} path={}\n",
+             not_seen_ns={} irq_ns={} service={} path={}\n",
             s.calls,
             s.ok,
             s.errors,
@@ -517,6 +529,7 @@ pub fn render_raw(rows: &[Row]) -> String {
             s.after_handler_ns,
             s.parked_ns.iter().sum::<u64>(),
             s.not_seen_ns,
+            s.irq_ns,
             field(&row.service),
             match &row.method {
                 Method::Path(path) => field(path),
@@ -646,7 +659,8 @@ mod tests {
         assert_eq!(&cells[2..5], ["4", "1", "2"]);
         assert_eq!(cells[7], "50.0ms");
         assert_eq!(cells[8], "3.0ms");
-        assert_eq!(cells[14], "17.0ms");
+        assert_eq!(cells[9], "0us");
+        assert_eq!(cells[15], "17.0ms");
         assert!(line.ends_with("(2 timed)"));
         assert!(text.contains("(path not known)"));
 

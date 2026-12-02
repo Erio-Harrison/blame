@@ -222,6 +222,8 @@ __noinline int req_end_of(u64 id)
 						req->acc.ns[SEG_RUNQ] += open;
 					else if (hb->doing == BIND_ASLEEP)
 						req->acc.ns[SEG_BLK_OTHER] += open;
+					else if (hb->doing == BIND_IRQ)
+						req->acc.ns[SEG_IRQ] += open;
 					else
 						open = 0;
 				}
@@ -271,6 +273,8 @@ __noinline int req_end_of(u64 id)
 			event->parked_waker_down_ns = req->park[PARK_WAKER_DOWN];
 			event->parked_waker_sleep_ns = req->park[PARK_WAKER_SLEEP];
 			event->parked_waker_client_ns = req->park[PARK_WAKER_CLIENT];
+			event->irq_ns = req->acc.ns[SEG_IRQ];
+			event->helper_irq_ns = req->helper.ns[SEG_IRQ];
 			event->helpers = (u32)req->helpers;
 			event->_pad3 = 0;
 			event->before_handler_ns = before;
