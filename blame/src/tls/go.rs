@@ -120,10 +120,6 @@ mod tests {
         };
         let image = std::fs::read(go).expect("read");
         let elf = Elf::parse(&image).expect("ELF");
-        if Arch::of(&elf) != Some(Arch::Aarch64) {
-            assert!(find(&elf).is_err());
-            return;
-        }
         let found = find(&elf).expect("readable").expect("crypto/tls");
         assert!(
             found.read.returns.len() >= 2 && found.write.returns.len() >= 2,
@@ -132,13 +128,21 @@ mod tests {
         // The go command is a client only: the server's handshake is not linked in.
         assert_eq!(found.handshakes.len(), 1, "{found:?}");
         assert!(!found.handshakes[0].returns.is_empty(), "{found:?}");
+        let returns = found.read.returns.iter().chain(&found.write.returns);
+        if Arch::of(&elf) == Some(Arch::X86_64) {
+            // ret
+            for at in returns {
+                assert_eq!(image[*at as usize], 0xc3, "{found:?}");
+            }
+            return;
+        }
         // Probed past the stack check, at its b.ls.
         for f in [&found.read, &found.write, &found.handshakes[0]] {
             let at = f.entry as usize;
             let word = u32::from_le_bytes(image[at..at + 4].try_into().unwrap());
             assert_eq!(word & 0xff00_001f, 0x5400_0009, "{found:?}");
         }
-        for at in found.read.returns.iter().chain(&found.write.returns) {
+        for at in returns {
             let at = *at as usize;
             // ret
             assert_eq!(&image[at..at + 4], &0xd65f_03c0u32.to_le_bytes());

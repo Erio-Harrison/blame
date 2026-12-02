@@ -145,7 +145,7 @@ request writing or flushing the same file, is shown with it
 With `--tls`, requests over TLS (HTTPS, gRPC over TLS) are read where the
 TLS library hands their plaintext over: OpenSSL's libssl loaded as a shared
 library (`SSL_read`, `SSL_write` and their `_ex` forms), Go's `crypto/tls`
-(`(*Conn).Read` and `Write`, found in stripped binaries too; arm64 only), and
+(`(*Conn).Read` and `Write`, found in stripped binaries too), and
 rustls 0.23 (`take_received_plaintext` and `send_appdata_encrypt`, which
 keep their symbols with fat or thin LTO). A session that is given its socket
 other than by `SSL_set_fd` (Apache's mod_ssl, HAProxy) is placed by the socket
@@ -170,7 +170,7 @@ counted as `tls_unread`, so that requests not seen for that are not silent
 (in a server started while the agent runs, when they close);
 those that kernel TLS takes up during the handshake are read from their
 socket calls instead. What it does not
-read: other TLS libraries (Java's own, rustls before 0.23), Go on x86-64, a
+read: other TLS libraries (Java's own, rustls before 0.23), a
 TLS library linked into the program but Go's and rustls (the BoringSSL that
 gRPC's CMake build and the `grpcio` wheels bring), and OpenSSL used over
 buffers in memory rather than the socket: gRPC's C++ core, also when built on
