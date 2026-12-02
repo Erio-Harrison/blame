@@ -18,6 +18,21 @@ pub(crate) struct Mapping<'a> {
     /// Where in the file `start` is.
     offset: u64,
     pub(crate) path: &'a str,
+    /// The file is no longer under that name: deleted, or another put in its place.
+    pub(crate) deleted: bool,
+}
+
+impl Mapping<'_> {
+    /// The mapped file itself, whatever became of its name: the kernel's
+    /// link to it, which only root may follow.
+    pub(crate) fn map_file(&self, proc: &Path, pid: u32) -> String {
+        format!(
+            "{}/{pid}/map_files/{:x}-{:x}",
+            proc.display(),
+            self.start,
+            self.end
+        )
+    }
 }
 
 pub(crate) fn mappings(maps: &str) -> impl Iterator<Item = Mapping<'_>> {
@@ -34,6 +49,7 @@ pub(crate) fn mappings(maps: &str) -> impl Iterator<Item = Mapping<'_>> {
             end: u64::from_str_radix(end, 16).ok()?,
             offset: u64::from_str_radix(offset, 16).ok()?,
             path: path.strip_suffix(" (deleted)").unwrap_or(path),
+            deleted: path.ends_with(" (deleted)"),
         })
     })
 }
