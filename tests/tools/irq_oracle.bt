@@ -2,6 +2,9 @@
 // Per thread of one process: how long its CPU spent handling interrupts while
 // it was the current thread, in stretches from the first entry to the exit
 // that leaves none open. Hard and soft apart by what opened the stretch.
+// Stretches of 200 us and more are summed apart as well (@long_ns, @long_n):
+// on a virtual machine those are the ones two tools do not time alike
+// (workloads/irq_check.py says why).
 // Usage: bpftrace irq_oracle.bt <pid>; SIGINT prints. Read by workloads/irq_check.py.
 tracepoint:irq:irq_handler_entry /pid == (uint32)$1/ {
   if (@d[tid] == 0) { @t[tid] = nsecs; @k[tid] = 1; }
@@ -14,9 +17,11 @@ tracepoint:irq:softirq_entry /pid == (uint32)$1/ {
 tracepoint:irq:irq_handler_exit, tracepoint:irq:softirq_exit /pid == (uint32)$1 && @d[tid] > 0/ {
   @d[tid]--;
   if (@d[tid] == 0) {
-    @ns[tid] = sum(nsecs - @t[tid]);
+    $x = nsecs - @t[tid];
+    @ns[tid] = sum($x);
     @n[tid] = count();
-    if (@k[tid] == 1) { @hard_ns = sum(nsecs - @t[tid]); } else { @soft_ns = sum(nsecs - @t[tid]); }
+    if ($x >= 200000) { @long_ns[tid] = sum($x); @long_n[tid] = count(); }
+    if (@k[tid] == 1) { @hard_ns = sum($x); } else { @soft_ns = sum($x); }
   }
 }
 END { clear(@d); clear(@t); clear(@k); }
