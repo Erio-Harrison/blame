@@ -387,6 +387,10 @@ pub(super) fn attach(opt: &SlowOpt) -> Result<Attached> {
     };
     let table_bytes =
         bytes(&skel.maps.REQ_CONNS) + bytes(&skel.maps.REQ_TABLE) + u64::from(RING_BYTES);
+    // And again now that the programs are on: a thread born while they were
+    // being put on, after the look above and before the one that sees new
+    // threads was there, is asleep unknown to them like the ones before it.
+    follow_sleepers(&skel);
     let (rt_gen, req_attaching) = skel
         .maps
         .data_data
