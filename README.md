@@ -24,7 +24,9 @@ built without BTF, pass a BTF file for it (e.g. from BTFHub) with `--btf PATH`.
 `slow` also needs tracefs (`/sys/kernel/tracing`), where its tracepoints are
 found. In a container, run it privileged and give it the host's tracefs
 (`-v /sys/kernel/tracing:/sys/kernel/tracing`); the host's PID namespace is
-not needed, but then it sees only the processes of its own.
+not needed, but then it sees only the processes of its own and of the
+namespaces under it (containers started from where it runs, as from a WSL2
+distribution).
 The binary links libbpf statically and libelf, zlib and zstd dynamically.
 
 ## Build & Run
@@ -145,7 +147,15 @@ TLS library hands their plaintext over: OpenSSL's libssl loaded as a shared
 library (`SSL_read`, `SSL_write` and their `_ex` forms), Go's `crypto/tls`
 (`(*Conn).Read` and `Write`, found in stripped binaries too; arm64 only), and
 rustls 0.23 (`take_received_plaintext` and `send_appdata_encrypt`, which
-keep their symbols with fat or thin LTO). They are broken down the same way:
+keep their symbols with fat or thin LTO). A session that is given its socket
+other than by `SSL_set_fd` (Apache's mod_ssl, HAProxy) is placed by the socket
+calls made inside its calls, its handshake's too (`SSL_do_handshake`,
+`SSL_accept`). Without `--pid`, libssl's probes go on the file, for every
+process that runs it: a worker a server starts later (Apache, PHP, gunicorn)
+is read from its first connection, and other programs that use the same
+libssl pay the same trap on each of those calls. With `--pid` they are in the
+named processes only, and not in the ones those fork. They are broken down
+the same way:
 the Go, tokio, grpc-go and tonic servers the acceptance tests check against
 pass the same checks over TLS as without it, on connections opened before
 blame as after (a few reads on those older connections, made before their
@@ -156,7 +166,8 @@ light requests, with one CPU saturated, another 10-17% of throughput for
 gRPC calls and 25-30% for HTTP/1.1 on top of what the agent costs without
 it, and 40-50% with OpenSSL at 60k requests/s, so it is off unless asked
 for. Without it, client connections that begin with a TLS handshake are
-counted as `tls_unread`, so that requests not seen for that are not silent;
+counted as `tls_unread`, so that requests not seen for that are not silent
+(in a server started while the agent runs, when they close);
 those that kernel TLS takes up during the handshake are read from their
 socket calls instead. What it does not
 read: other TLS libraries (Java's own, rustls before 0.23), Go on x86-64, a

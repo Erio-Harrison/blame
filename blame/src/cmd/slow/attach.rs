@@ -223,6 +223,8 @@ fn load_programs(opt: &SlowOpt, fsvc: bool) -> Result<Skel> {
     // are slow enough to list is decided there.
     rodata.req_slow_ns = 0;
     rodata.req_only_listed = u8::from(!opt.pids.is_empty());
+    // As the kernel side: every server, or the ones named.
+    crate::tls::shared::set_everywhere(opt.pids.is_empty());
     open.maps
         .EVENTS
         .set_max_entries(RING_BYTES)

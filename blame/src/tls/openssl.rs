@@ -26,10 +26,14 @@ pub enum SslFn {
     WriteEx,
     /// `SSL_sendfile` (3.0 and later, kernel TLS): entry and return.
     Sendfile,
+    /// `SSL_do_handshake` and `SSL_accept`: entry and return, for the socket
+    /// calls made inside them.
+    DoHandshake,
+    Accept,
 }
 
 impl SslFn {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 9] = [
         Self::SetFd,
         Self::Free,
         Self::Read,
@@ -37,6 +41,8 @@ impl SslFn {
         Self::ReadEx,
         Self::WriteEx,
         Self::Sendfile,
+        Self::DoHandshake,
+        Self::Accept,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -48,6 +54,8 @@ impl SslFn {
             Self::ReadEx => "SSL_read_ex",
             Self::WriteEx => "SSL_write_ex",
             Self::Sendfile => "SSL_sendfile",
+            Self::DoHandshake => "SSL_do_handshake",
+            Self::Accept => "SSL_accept",
         }
     }
 
@@ -142,11 +150,11 @@ mod tests {
         let maps = format!("7f9a2e000000-7f9a2e330000 r-xp 00000000 fd:01 5678    {path}\n");
         let found = libssl_in(&maps, |path| std::fs::read(path).ok()).expect("libssl");
         assert_eq!(found.path, path);
-        // OpenSSL 3: all seven, each at a distinct place.
-        assert_eq!(found.functions.len(), 7, "{:?}", found.functions);
+        // OpenSSL 3: all nine, each at a distinct place.
+        assert_eq!(found.functions.len(), 9, "{:?}", found.functions);
         let mut at: Vec<u64> = found.functions.iter().map(|(_, a)| *a).collect();
         at.sort_unstable();
         at.dedup();
-        assert_eq!(at.len(), 7);
+        assert_eq!(at.len(), 9);
     }
 }

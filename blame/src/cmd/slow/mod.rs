@@ -118,7 +118,9 @@ pub struct SlowOpt {
     /// large share of throughput (measured with one CPU saturated, on top of
     /// what the agent costs without it: some 10-17% for gRPC calls, 25-30%
     /// for HTTP/1.1 requests of 100 bytes, 40-50% with OpenSSL at 60k
-    /// requests/s), so it is off unless asked for. Without it, client
+    /// requests/s), so it is off unless asked for. Without `--pid`, libssl's
+    /// probes are on the file: other programs that use the same libssl pay
+    /// that trap as well. Without it, client
     /// connections that begin with a TLS handshake are counted as
     /// `tls_unread`.
     #[clap(long)]

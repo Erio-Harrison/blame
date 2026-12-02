@@ -11,7 +11,10 @@
  *   (tls_place, at SSL_set_fd), or by a socket call made inside one of its
  *   calls (call_exit sets the carrier's tls_sk), which is trusted over what
  *   was known: so are placed sessions set up before the probes were there and
- *   sessions given their socket another way. A call that made none on a
+ *   sessions given their socket another way. The handshake's calls are
+ *   followed for that alone: a server may read a connection's first request
+ *   from the socket along with the end of the handshake, and its first read
+ *   of plaintext then makes no socket call. A call that made none on a
  *   session not placed yet is not looked at (TLS_NO_SOCKET); one over memory
  *   buffers (Python's asyncio) never is. A session freed is forgotten.
  * - A client connection seen in a session is a TLS one from then on: its
@@ -186,20 +189,23 @@ static __always_inline void tls_deliver(struct carrier *cr, struct tls_key *key,
 {
 	u64 *skp;
 
-	if (!cr || n <= 0)
+	if (!cr || (n <= 0 && !sk))
 		return;
 	skp = bpf_map_lookup_elem(&TLS_SESSIONS, key);
 	if (sk) {
 		/*
-		 * The socket call it just made shows where it is: a session set up
-		 * before the probes, or given its socket other than by the library
-		 * call that tells (SSL_set_bio), whose object may sit where one of
-		 * another connection was freed.
+		 * The socket call it just made shows where it is, whether or not it
+		 * moved plaintext (a handshake): a session set up before the probes,
+		 * or given its socket other than by the library call that tells
+		 * (SSL_set_bio), whose object may sit where one of another connection
+		 * was freed.
 		 */
 		if (!skp || *skp != sk) {
 			bpf_map_update_elem(&TLS_SESSIONS, key, &sk, BPF_ANY);
 			tls_mark((struct sock *)sk);
 		}
+		if (n <= 0)
+			return;
 	} else if (skp) {
 		sk = *skp;
 	} else {

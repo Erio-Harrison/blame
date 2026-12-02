@@ -13,7 +13,8 @@
  * as a TLS handshake record (0x16, version 3.x) or not. Such a connection
  * is left to the TLS library's probes (conn.tls 2: its socket calls carry
  * ciphertext, not looked at), and counted as unread (tls_hello 2) where the
- * process's library is not read. One that kernel TLS takes up later is
+ * process's library is not read; in a process not looked at yet (tls_hello
+ * 3), when it closes without a library's probe having shown it. One that kernel TLS takes up later is
  * given back to the socket calls then (req_enter_setsockopt), and counted
  * again (TLS_KERNEL), which user space takes off. True: not to be parsed.
  */
@@ -33,6 +34,9 @@ static __noinline bool tls_hello(struct sock *sk, struct conn *c, struct carrier
 	if (cr->rt.runtime != RT_UNKNOWN && !(cr->rt.flags & PROC_F_TLS_READ)) {
 		bump(TLS_UNREAD);
 		c->tls_hello = 2;
+	} else if (cr->rt.runtime == RT_UNKNOWN) {
+		/* A process user space has not looked at yet: told at the close. */
+		c->tls_hello = 3;
 	}
 	return true;
 }
@@ -485,6 +489,14 @@ int BPF_PROG(req_tcp_close, struct sock *sk)
 	if (!c)
 		return 0;
 	if (c->cls == CONN_CLIENT) {
+		/*
+		 * It began with a handshake in a process not looked at yet, and
+		 * no TLS library's probe ever showed it (the process started while
+		 * the agent ran, and its connections came before its probes):
+		 * unread.
+		 */
+		if (c->tls == 2 && c->tls_hello == 3 && !c->ktls)
+			bump(TLS_UNREAD);
 		h2_abort_streams(key, c);
 		/* A response without a length ends with the connection. */
 		if (c->tx.st == HS_BODY_EOF && c->popped != c->pushed) {
