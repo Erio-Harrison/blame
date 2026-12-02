@@ -83,7 +83,7 @@ const (
 	// spun, by the clock, not what the kernel counted for their threads
 	// (which has the interrupts their CPUs handled meanwhile in it).
 	recCPUSpin = 8
-	fDown     = 8
+	fDown      = 8
 )
 
 // struct rec of http_truth.c.
@@ -204,10 +204,7 @@ func kid(did *work, mu *sync.Mutex, cpu, fsyncKB int, nest bool) {
 	var io uint64
 	if fsyncKB > 0 {
 		f := syncFiles.Get().(*os.File)
-		t0 := time.Now()
-		f.Write(body[:fsyncKB*1024])
-		f.Sync()
-		io = uint64(time.Since(t0))
+		io = writeAndSync(f.Fd(), body[:fsyncKB*1024])
 		syncFiles.Put(f)
 	}
 	child.Wait()
