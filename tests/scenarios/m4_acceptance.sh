@@ -820,6 +820,23 @@ lost=$(grep -o '"lost":{[^}]*}' "$WORK/sleepers.json" | tail -1)
 [[ "$lost" == '"lost":{}' ]] \
     && ok "threads asleep at the start, woken together by one interrupt, are all followed" \
     || bad "threads asleep at the start, woken together by one interrupt: ${lost:-no summary}"
+# The same for threads born while the agent attaches, one every 20 ms: some
+# after it has looked at the threads there are and before the program that
+# sees new ones is on, asleep like the rest when the interrupt comes (without
+# a second look once the programs are on, 23 to 40 of them went without).
+spawn python3 "$WORKLOADS/sleepers.py" 2000 12 20
+sleepers=${_TRACKED[-1]}
+sleep 1
+sudo -n "$BIN" slow --json --above 0 --list 0 --interval 0 --pid "$sleepers" \
+    >"$WORK/born.json" 2>"$WORK/born.err" &
+AGENT_JOB=$!
+sleep 14
+stop_agent
+stop_servers
+lost=$(grep -o '"lost":{[^}]*}' "$WORK/born.json" | tail -1)
+[[ "$lost" == '"lost":{}' ]] \
+    && ok "threads born while the agent attaches, woken together by one interrupt, are all followed" \
+    || bad "threads born while the agent attaches, woken together by one interrupt: ${lost:-no summary}"
 }
 
 # --- [6] discovery ------------------------------------------------------------
