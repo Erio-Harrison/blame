@@ -19,10 +19,7 @@ use anyhow::{Context as _, Result};
 use blame_common::{PROC_F_GO_TLS, PROC_F_TLS_READ};
 use libbpf_rs::{Link, ProgramMut};
 
-use crate::{
-    bpf::Skel,
-    runtime::{self, elf::Elf},
-};
+use crate::{bpf::Skel, runtime::elf::Elf};
 
 /// The TLS libraries found in a process, and what was found but cannot be read.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -69,10 +66,11 @@ impl Found {
 
 /// The TLS libraries `pid` reads and writes its connections through.
 pub fn find(proc: &Path, pid: u32) -> Found {
-    let mut found = Found {
-        openssl: openssl::libssl(proc, pid),
-        ..Found::default()
-    };
+    let mut found = Found::default();
+    match openssl::libssl(proc, pid) {
+        Ok(libssl) => found.openssl = libssl,
+        Err(why) => found.unread.push(why),
+    }
     let Ok(image) = std::fs::read(proc.join(pid.to_string()).join("exe")) else {
         return found;
     };
@@ -100,9 +98,8 @@ pub fn attach(skel: &Skel, pid: u32, found: &Found) -> Result<Option<(String, Ve
     }
     let mut links = Vec::new();
     let progs = &skel.progs;
-    let proc = Path::new("/proc");
     let libssl = found.openssl.as_ref().map(|lib| {
-        let file = runtime::omp::file_of(proc, pid, &lib.path);
+        let file = lib.file.clone();
         // Every process (no `--pid`): the probes go on the file once, for
         // whichever process runs it, not on each process in turn.
         let everywhere = shared::everywhere();

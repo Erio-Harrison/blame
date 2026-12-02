@@ -9,7 +9,10 @@
 
 use std::path::Path;
 
-use crate::runtime::{elf::Elf, omp::mappings};
+use crate::runtime::{
+    elf::Elf,
+    omp::{Mapping, mappings},
+};
 
 /// A function of libssl the kernel side probes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,11 +69,16 @@ impl SslFn {
     }
 }
 
-/// A process's libssl: the path it is mapped from, and where in that file
-/// each function is.
+/// A process's libssl: the path it is mapped from, the file to open for it,
+/// and where in that file each function is.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Libssl {
     pub path: String,
+    /// What to read it and put its probes by: its path through the process's
+    /// root, or the mapping itself when the file has lost that name (a
+    /// library deleted or replaced under a running server: the name is then
+    /// no file, or another one, with its functions elsewhere).
+    pub file: String,
     pub functions: Vec<(SslFn, u64)>,
 }
 
@@ -80,12 +88,20 @@ fn is_libssl(path: &str) -> bool {
     })
 }
 
-fn libssl_in(maps: &str, read: impl Fn(&str) -> Option<Vec<u8>>) -> Option<Libssl> {
-    let path = mappings(maps)
-        .map(|m| m.path)
-        .find(|path| is_libssl(path))?;
-    let image = read(path)?;
-    let elf = Elf::parse(&image)?;
+/// `Ok(None)`: no libssl. `Err`: one that cannot be read, and why.
+fn libssl_in(
+    maps: &str,
+    file_of: impl Fn(&Mapping<'_>) -> String,
+    read: impl Fn(&str) -> Option<Vec<u8>>,
+) -> Result<Option<Libssl>, String> {
+    let Some(mapping) = mappings(maps).find(|m| is_libssl(m.path)) else {
+        return Ok(None);
+    };
+    let path = mapping.path;
+    let file = file_of(&mapping);
+    let not_read = |why: &str| format!("OpenSSL ({path}) is not read: {why}");
+    let image = read(&file).ok_or_else(|| not_read("the file cannot be opened"))?;
+    let elf = Elf::parse(&image).ok_or_else(|| not_read("not a library that is understood"))?;
     let mut functions = Vec::new();
     for f in SslFn::ALL {
         let at = elf
@@ -94,22 +110,33 @@ fn libssl_in(maps: &str, read: impl Fn(&str) -> Option<Vec<u8>>) -> Option<Libss
             .and_then(|addr| elf.file_offset(*addr));
         match at {
             Some(offset) => functions.push((f, offset)),
-            None if f.required() => return None,
+            None if f.required() => return Err(not_read(&format!("no {} in it", f.name()))),
             None => {}
         }
     }
-    Some(Libssl {
+    Ok(Some(Libssl {
         path: path.to_owned(),
+        file,
         functions,
-    })
+    }))
 }
 
 /// The libssl `pid` has loaded, if any, with the functions that are probed.
-pub fn libssl(proc: &Path, pid: u32) -> Option<Libssl> {
-    let maps = std::fs::read_to_string(proc.join(pid.to_string()).join("maps")).ok()?;
-    libssl_in(&maps, |path| {
-        std::fs::read(crate::runtime::omp::file_of(proc, pid, path)).ok()
-    })
+pub fn libssl(proc: &Path, pid: u32) -> Result<Option<Libssl>, String> {
+    let Ok(maps) = std::fs::read_to_string(proc.join(pid.to_string()).join("maps")) else {
+        return Ok(None);
+    };
+    libssl_in(
+        &maps,
+        |mapping| {
+            if mapping.deleted {
+                mapping.map_file(proc, pid)
+            } else {
+                crate::runtime::omp::file_of(proc, pid, mapping.path)
+            }
+        },
+        |file| std::fs::read(file).ok(),
+    )
 }
 
 #[cfg(test)]
@@ -126,13 +153,44 @@ mod tests {
         assert!(!is_libssl("/opt/libssl.so.3/python3"));
     }
 
+    fn by_path(mapping: &Mapping<'_>) -> String {
+        mapping.path.to_owned()
+    }
+
     #[test]
     fn a_process_without_libssl_has_none() {
         let maps = "55d0c0a40000-55d0c0d1f000 r-xp 00000000 fd:01 1234 /usr/bin/python3.12\n";
-        assert_eq!(libssl_in(maps, |_| panic!("nothing to read")), None);
+        assert_eq!(
+            libssl_in(maps, by_path, |_| panic!("nothing to read")),
+            Ok(None)
+        );
+    }
+
+    #[test]
+    fn a_libssl_that_cannot_be_read_is_said() {
         let maps = "7f00c0a40000-7f00c0d1f000 r-xp 00000000 fd:01 1234 /usr/lib/libssl.so.3\n";
-        assert_eq!(libssl_in(maps, |_| None), None);
-        assert_eq!(libssl_in(maps, |_| Some(b"not ELF".to_vec())), None);
+        let why = libssl_in(maps, by_path, |_| None).unwrap_err();
+        assert!(why.contains("/usr/lib/libssl.so.3") && why.contains("cannot be opened"));
+        assert!(libssl_in(maps, by_path, |_| Some(b"not ELF".to_vec())).is_err());
+    }
+
+    #[test]
+    fn a_deleted_libssl_is_read_through_its_mapping() {
+        let maps =
+            "7f00c0a40000-7f00c0d1f000 r-xp 00000000 fd:01 1234 /tmp/x/libssl.so.3 (deleted)\n";
+        let file_of = |m: &Mapping<'_>| {
+            assert!(m.deleted);
+            m.map_file(Path::new("/proc"), 42)
+        };
+        let asked = std::cell::RefCell::new(String::new());
+        let _ = libssl_in(maps, file_of, |file| {
+            *asked.borrow_mut() = file.to_owned();
+            None
+        });
+        assert_eq!(
+            *asked.borrow(),
+            "/proc/42/map_files/7f00c0a40000-7f00c0d1f000"
+        );
     }
 
     #[test]
@@ -148,7 +206,9 @@ mod tests {
             return;
         };
         let maps = format!("7f9a2e000000-7f9a2e330000 r-xp 00000000 fd:01 5678    {path}\n");
-        let found = libssl_in(&maps, |path| std::fs::read(path).ok()).expect("libssl");
+        let found = libssl_in(&maps, by_path, |path| std::fs::read(path).ok())
+            .expect("read")
+            .expect("libssl");
         assert_eq!(found.path, path);
         // OpenSSL 3: all nine, each at a distinct place.
         assert_eq!(found.functions.len(), 9, "{:?}", found.functions);
