@@ -9,11 +9,9 @@ pub(crate) struct Elf<'a> {
     /// Loaded segments: (address, offset in the file, bytes in the file).
     loads: Vec<(u64, u64, u64)>,
     pub tls: Option<TlsSegment>,
-    /// `e_machine`: [`EM_AARCH64`], 62 for x86-64, ...
+    /// `e_machine`: which processor it is for (`arch::Arch::of`).
     pub machine: u16,
 }
-
-pub(crate) const EM_AARCH64: u16 = 183;
 
 struct Section<'a> {
     name: &'a [u8],

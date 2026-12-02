@@ -61,12 +61,12 @@ static __always_inline void ossl_enter(struct pt_regs *ctx, u8 fn)
 
 	tls_begin(fn, c_arg(ctx, 0),
 		  fn == TLS_FN_SENDFILE || fn == TLS_FN_HANDSHAKE ? 0 : c_arg(ctx, 1),
-		  ex ? c_arg(ctx, 3) : 0, c_sp(ctx));
+		  ex ? c_arg(ctx, 3) : 0, reg_sp(ctx));
 }
 
 static __always_inline void ossl_exit(struct pt_regs *ctx, u8 fn, s64 n)
 {
-	tls_end(fn, fn == TLS_FN_READ || fn == TLS_FN_READ_EX, n, c_sp(ctx));
+	tls_end(fn, fn == TLS_FN_READ || fn == TLS_FN_READ_EX, n, reg_sp(ctx));
 }
 
 /* int SSL_write(SSL *ssl, const void *buf, int num) and SSL_read(SSL *ssl, void *buf, int num) */

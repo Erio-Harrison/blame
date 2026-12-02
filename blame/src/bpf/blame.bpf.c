@@ -6,6 +6,7 @@
 #include <bpf/bpf_endian.h>
 #include "blame.h"
 #include "pidns.h"
+#include "arch.h"
 
 /* Power-of-two multiple of the page size; the agent can override it. */
 #define RINGBUF_BYTES (256 * 1024)

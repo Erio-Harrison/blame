@@ -5,14 +5,16 @@
 //! The functions are found in the table the Go runtime itself uses
 //! (`.gopclntab`), which stripping leaves in place; it gives where each one
 //! ends too. Go moves goroutine stacks, so the returns are probed where they
-//! are, at each return instruction, instead of by a return probe. On arm64
-//! every instruction is a 4-byte word, so those are the words that are one;
-//! x86-64 instructions have no fixed length, and a byte that looks like a
-//! return can be inside another instruction: not done there.
+//! are, at each return instruction, instead of by a return probe: which of
+//! a function's instructions those are is the processor's to say
+//! (`arch::Arch::returns_in`).
 
-use crate::runtime::{
-    elf::{EM_AARCH64, Elf},
-    go::{go_function_ranges, go_probe_offset},
+use crate::{
+    arch::Arch,
+    runtime::{
+        elf::Elf,
+        go::{go_function_ranges, go_probe_offset},
+    },
 };
 
 const FN_READ: &str = "crypto/tls.(*Conn).Read";
@@ -30,9 +32,6 @@ const FN_HANDSHAKES: [&str; 2] = [
     "crypto/tls.(*Conn).serverHandshake",
     "crypto/tls.(*Conn).clientHandshake",
 ];
-/// `ret` on arm64.
-const ARM64_RET: u32 = 0xd65f_03c0;
-
 /// A function probed at entry and at its returns: offsets in the file.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EntryAndReturns {
@@ -73,25 +72,19 @@ pub fn find(elf: &Elf) -> Result<Option<GoTls>, String> {
     if server.is_none() && client.is_none() {
         return Err("crypto/tls without a handshake function".into());
     }
-    if elf.machine != EM_AARCH64 {
-        return Err(
-            "Go's crypto/tls is read on arm64 only (where its functions return is not found \
-             on x86-64 yet)"
-                .into(),
-        );
-    }
+    let Some(arch) = Arch::of(elf) else {
+        return Err("Go's crypto/tls in a program for a processor that is not known".into());
+    };
     let probe = |(start, end): (u64, u64)| -> Result<EntryAndReturns, String> {
         let not_read = || format!("crypto/tls: {start:#x}..{end:#x} not in the file");
         let code = elf
             .bytes_at(start, usize::try_from(end - start).map_err(|_| not_read())?)
             .ok_or_else(not_read)?;
-        let returns: Vec<u64> = code
-            .chunks_exact(4)
-            .enumerate()
-            .filter(|(_, word)| {
-                u32::from_le_bytes([word[0], word[1], word[2], word[3]]) == ARM64_RET
-            })
-            .filter_map(|(i, _)| elf.file_offset(start + 4 * i as u64))
+        let returns: Vec<u64> = arch
+            .returns_in(code)
+            .map_err(|why| format!("Go's crypto/tls is not read on {} ({why})", arch.name()))?
+            .into_iter()
+            .filter_map(|at| elf.file_offset(start + at as u64))
             .collect();
         if returns.is_empty() {
             return Err(format!(
@@ -127,7 +120,7 @@ mod tests {
         };
         let image = std::fs::read(go).expect("read");
         let elf = Elf::parse(&image).expect("ELF");
-        if elf.machine != EM_AARCH64 {
+        if Arch::of(&elf) != Some(Arch::Aarch64) {
             assert!(find(&elf).is_err());
             return;
         }
@@ -147,7 +140,8 @@ mod tests {
         }
         for at in found.read.returns.iter().chain(&found.write.returns) {
             let at = *at as usize;
-            assert_eq!(&image[at..at + 4], &ARM64_RET.to_le_bytes());
+            // ret
+            assert_eq!(&image[at..at + 4], &0xd65f_03c0u32.to_le_bytes());
         }
     }
 }

@@ -43,12 +43,12 @@ static __always_inline u8 go_sema_kind(struct pt_regs *ctx, u32 tgid)
 {
 	struct go_sema_key key = { .tgid = tgid };
 	u64 *base = bpf_map_lookup_elem(&GO_PARK_BASE, &tgid);
-	u64 fp = go_frame_pointer(ctx), shift;
+	u64 fp = reg_fp(ctx), shift;
 	u8 *kind;
 
 	if (!base || !fp)
 		return PARK_SYNC;
-	shift = go_probe_pc(ctx) - *base;
+	shift = reg_pc(ctx) - *base;
 	for (int i = 0; i < GO_SEMA_FRAMES && fp; i++) {
 		key.ret = user_u64(fp + 8) - shift;
 		kind = bpf_map_lookup_elem(&GO_SEMA_CALLER, &key);
@@ -99,12 +99,8 @@ int up_go_park(struct pt_regs *ctx)
  */
 static __always_inline u64 go_curg_goid(struct pt_regs *ctx, const struct proc_cfg *cfg)
 {
-	u64 g, m, curg;
+	u64 g = go_g(ctx), m, curg;
 
-	if (bpf_core_field_exists(ctx->regs))
-		g = BPF_CORE_READ(ctx, regs[28]);
-	else
-		g = BPF_CORE_READ((struct pt_regs___x86 *)ctx, r14);
 	m = g ? user_u64(g + cfg->go_g_m) : 0;
 	curg = m ? user_u64(m + cfg->go_m_curg) : 0;
 	return curg ? user_u64(curg + cfg->go_g_goid) : 0;

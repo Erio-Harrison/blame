@@ -10,12 +10,8 @@
 /* The id of the tokio task `task` is polling; 0 = none. `task` must be current. */
 static __always_inline u64 tokio_task_id(const struct proc_cfg *cfg, struct task_struct *task)
 {
-	u64 tp;
+	u64 tp = task_thread_pointer(task);
 
-	if (bpf_core_field_exists(task->thread.uw.tp_value))
-		tp = task->thread.uw.tp_value;
-	else
-		tp = ((struct thread_struct___x86 *)&task->thread)->fsbase;
 	return tp ? user_u64(tp + cfg->tokio_task_id) : 0;
 }
 

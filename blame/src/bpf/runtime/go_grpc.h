@@ -48,47 +48,11 @@
 #ifndef BLAME_RUNTIME_GO_GRPC_H
 #define BLAME_RUNTIME_GO_GRPC_H
 
-static __always_inline u64 go_arg(struct pt_regs *regs, int n)
-{
-	struct pt_regs___x86 *x86 = (struct pt_regs___x86 *)regs;
-
-	if (bpf_core_field_exists(regs->regs)) {
-		switch (n) {
-		case 0:
-			return BPF_CORE_READ(regs, regs[0]);
-		case 1:
-			return BPF_CORE_READ(regs, regs[1]);
-		case 2:
-			return BPF_CORE_READ(regs, regs[2]);
-		case 3:
-			return BPF_CORE_READ(regs, regs[3]);
-		default:
-			return BPF_CORE_READ(regs, regs[4]);
-		}
-	}
-	switch (n) {
-	case 0:
-		return BPF_CORE_READ(x86, ax);
-	case 1:
-		return BPF_CORE_READ(x86, bx);
-	case 2:
-		return BPF_CORE_READ(x86, cx);
-	case 3:
-		return BPF_CORE_READ(x86, di);
-	default:
-		return BPF_CORE_READ(x86, si);
-	}
-}
-
 /* The goroutine running the probed function. */
 static __always_inline u64 go_current_goid(struct pt_regs *regs, const struct proc_cfg *cfg)
 {
-	u64 g;
+	u64 g = go_g(regs);
 
-	if (bpf_core_field_exists(regs->regs))
-		g = BPF_CORE_READ(regs, regs[28]);
-	else
-		g = BPF_CORE_READ((struct pt_regs___x86 *)regs, r14);
 	return g ? user_u64(g + cfg->go_g_goid) : 0;
 }
 
@@ -287,7 +251,7 @@ int up_go_execute(struct pt_regs *ctx)
 		go_run_path(cr, &unit, now);
 	unit_set(cr, &unit, now);
 	/* Its memory names the goroutine a few instructions from here (units.h). */
-	cr->go_execute_pc = go_probe_pc(ctx);
+	cr->go_execute_pc = reg_pc(ctx);
 	return 0;
 }
 
