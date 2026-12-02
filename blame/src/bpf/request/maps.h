@@ -339,6 +339,14 @@ struct carrier {
 	/* Go: where runtime.execute starts in this process, as its probe saw it (0: not yet). */
 	u64 go_execute_pc;
 	/*
+	 * Go: the runtime's m of this thread, once one was found that names
+	 * the thread (runtime/go.h), and the thread's number as its process
+	 * sees it, which is how an m names it (0: not looked up yet).
+	 */
+	u64 go_m;
+	u32 go_tid;
+	u32 _pad_go;
+	/*
 	 * When the latest wait on each of this thread's timelines ended
 	 * (WAIT_TL; 0: it has none): whether a timeline is worth looking up
 	 * for a wait that began at a given time. And the same for the unit it

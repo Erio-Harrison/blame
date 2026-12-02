@@ -931,8 +931,8 @@ rt_attributed() {
             && ok "$name: which task runs is told by probes, not read from the runtime" \
             || bad "$name: unit_read=$reads although probes tell which task runs"
     else
-        (( reads > 1000 && bad_reads * 1000 <= reads )) \
-            && ok "$name: the runtime's state reads hold together ($bad_reads of $reads do not)" \
+        (( reads > 1000 && bad_reads == 0 )) \
+            && ok "$name: the runtime's memory names its threads wherever its scheduler ran ($reads reads)" \
             || bad "$name: unit_read=$reads unit_read_inconsistent=$bad_reads"
     fi
 }
