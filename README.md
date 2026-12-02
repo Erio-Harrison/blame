@@ -64,7 +64,13 @@ answer had arrived, and the process was short of CPU to pass it on (the
 goroutine or task that reads the connection waiting to run, Go's netpoll or
 tokio's I/O driver waiting for a CPU). It is a lower bound: where data of
 several HTTP/2 streams is read together, the wait before the last of it
-arrived is not counted. And what the goroutine, task or thread that had to
+arrived is not counted, and behind a lock that many goroutines queue for
+(the write lock of an HTTP/2 client connection, say) the wakes pass through
+dozens of hands and only part of the wait is followed. `late`, likewise:
+its data was there and the runtime had not looked for it yet (its threads
+ran other goroutines or tasks first), or it waited to be run once woken for
+it. `waker_gc` (Go): the goroutine that had to wake it was itself stopped
+for the garbage collector on its way there. And what the goroutine, task or thread that had to
 wake it was itself waiting for meanwhile, followed back along the wakes: the
 disk (`waker_disk`: a request parked on a channel or a join handle while a
 worker, a blocking pool or a helper reads or flushes the disk for it, also
@@ -91,8 +97,9 @@ nothing but its idle task (a wait counts from the wakeup, and an idle CPU
 takes a while to be woken). "Its own threads" says no more than that: other
 CPUs may have been idle meanwhile, with threads kept to too few CPUs or more
 Go threads allowed than CPUs, so it is not by itself a shortage of CPUs.
-Interrupts are not a part of their own: they are in whichever part the CPU
-was in when it handled them, "idle" included. Next to the four: what the
+Interrupts are not a part of these waits: they are in whichever part the CPU
+was in when it handled them, "idle" included (the time a request's own CPU
+handled interrupts is another matter: `interrupts`, below). Next to the four: what the
 hypervisor took from the CPUs the process used (steal, as `/proc/stat` says
 it; 0 also where the hypervisor does not say), and the most its control
 groups were throttled by a CPU limit (`cpu.stat`), which is what tells of a
@@ -112,9 +119,12 @@ or a timer's handler and the work those leave for right after (packets
 received, timers run out). The kernel counts that as the interrupted thread's
 own CPU time, and so do `top` and a thread's CPU clock; here it is a part of
 its own (`interrupts`), because it is not what the request computed: some 1%
-of the time on a CPU for a server on the loopback interface, and far more
-in stretches when a virtual machine's host is slow (single timer handlers
-of 0.1 to 1.6 ms were measured in one). Against the kernel's own
+of the time on a CPU for a server on the loopback interface, and some ten
+times that in stretches when a virtual machine's host is slow. (That is
+not what makes requests look slower on a CPU in such a stretch: there,
+interrupts were 7% of the time by which `on_cpu` was over what the server
+had computed. The rest was not found; a host that stops the whole virtual
+CPU is not seen from inside it.) Against the kernel's own
 tracepoints summed per thread it is within 2-5%, which is what the two
 tools' probes cost each other. On x86 the local timer's and some other
 vectors' handlers have entries of their own, which are not followed: their
@@ -172,7 +182,9 @@ cargo test                                # unit tests
 ./tests/scenarios/m1_acceptance.sh
 ./tests/scenarios/m2_acceptance.sh        # systemd; ENVS="systemd docker k8s" adds Docker and k3s
 ./tests/scenarios/m4_acceptance.sh        # requests against servers that log the answer; ONLY="1 3" runs sections;
-                                          # the Go server needs a Go toolchain (GO=/path/to/go, or go on PATH)
+                                          # the Go server needs a Go toolchain (GO=/path/to/go, or go on PATH);
+                                          # with bpftrace, interrupt time is compared too; the logs of a run
+                                          # in which a check failed are kept (KEEP_WORK=1: always)
 ./tests/scenarios/core_acceptance.sh      # CO-RE relocation against fake target layouts
 ./tests/scenarios/accuracy_acceptance.sh  # run-queue p99 / p99.9 against a known answer (systemd)
 ./tests/scenarios/cpu_wait.sh             # a process's four waits for a CPU against an oracle (bpftrace)
