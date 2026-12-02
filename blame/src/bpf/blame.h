@@ -511,7 +511,10 @@ enum counter {
 	REQ_DOWN_MIXED = 23,
 	/* Times a runtime was asked which unit is running on a thread ... */
 	UNIT_READ = 24,
-	/* ... and the answer did not hold together (wrong offsets, foreign code). */
+	/*
+	 * Times the runtime's own scheduler ran on a thread (Go: runtime.execute)
+	 * and its memory did not name the thread: the offsets are wrong.
+	 */
 	UNIT_READ_INCONSISTENT = 25,
 	/*
 	 * CPU time, in ns, during which a thread went from one unit to another

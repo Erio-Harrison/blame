@@ -741,7 +741,7 @@ static __always_inline void unit_sync(struct carrier *cr, struct task_struct *ta
 	if (cr->rt.flags & PROC_F_UNIT_PROBES)
 		return;
 	if (cr->rt.runtime == RT_GO) {
-		id = go_goid(&cr->rt, task);
+		id = go_goid(&cr->rt, &cr->go_m, &cr->go_tid, task);
 		/* Not told: the thread runs what it ran, as far as is known. */
 		if (id == GO_GOID_UNKNOWN) {
 			bump(UNIT_READ);

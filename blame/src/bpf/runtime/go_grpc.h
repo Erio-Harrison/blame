@@ -241,6 +241,14 @@ int up_go_execute(struct pt_regs *ctx)
 	carrier_cfg(cr);
 	if (cr->rt.runtime != RT_GO)
 		return 0;
+	/*
+	 * The runtime's own code, on the thread's g0: here the register holds
+	 * a g of the thread's m, and if the m found from it does not name
+	 * the thread, the offsets are not this runtime's.
+	 */
+	if (!go_m_seen(&cr->rt, &cr->go_m, &cr->go_tid, (struct task_struct *)bpf_get_current_task(),
+		       ctx))
+		bump(UNIT_READ_INCONSISTENT);
 	gp = go_arg(ctx, 0);
 	goid = gp ? user_u64(gp + cr->rt.go_g_goid) : 0;
 	if (!goid)

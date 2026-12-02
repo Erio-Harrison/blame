@@ -9,17 +9,9 @@
 #ifndef BLAME_RUNTIME_GO_H
 #define BLAME_RUNTIME_GO_H
 
-/* Not read: the register did not hold a g of the thread. */
+/* Not read: no m of the thread is known. */
 #define GO_GOID_UNKNOWN (~0ULL)
 
-/*
- * The id of the goroutine `task` is running; 0 = none; GO_GOID_UNKNOWN when
- * it cannot be told, which is not "none": C code may use the register for
- * something else for a while (the vDSO's clock functions do, and in a
- * program linked with libc so does pthread_create, by which Go's runtime
- * makes its threads there, and a new thread's start in libc), and the
- * goroutine goes on afterwards. `task` must be current.
- */
 /*
  * runtime.execute writes the goroutine into its thread's memory within its
  * first instructions (mp.curg = gp, after the stack check): this many bytes
@@ -33,24 +25,74 @@ static __always_inline u64 go_user_pc(struct task_struct *task)
 	return reg_pc((struct pt_regs *)bpf_task_pt_regs(task));
 }
 
-static __always_inline u64 go_goid(const struct proc_cfg *cfg, struct task_struct *task)
+/*
+ * A thread's number as its own process sees it, gettid(): what Go's runtime
+ * writes into the m it gives the thread (m.procid, set in minit, the field
+ * before m.gsignal in every version from 1.18 to 1.27).
+ */
+static __always_inline u32 go_tid(u32 *known, struct task_struct *task)
 {
-	struct pt_regs *regs = (struct pt_regs *)bpf_task_pt_regs(task);
-	u64 g = go_g(regs), m, curg;
+	struct pid *pid;
+	u32 level;
+	int nr = 0;
+
+	if (*known)
+		return *known;
+	pid = BPF_CORE_READ(task, thread_pid);
+	level = BPF_CORE_READ(pid, level);
+	bpf_probe_read_kernel(&nr, sizeof(nr),
+			      (void *)pid + bpf_core_field_offset(struct pid, numbers) +
+				      (u64)level * bpf_core_type_size(struct upid) +
+				      bpf_core_field_offset(struct upid, nr));
+	*known = nr;
+	return nr;
+}
+
+/*
+ * Whether the register Go keeps the running g in holds a g of this thread's
+ * m right now, by the m naming the thread; the m is kept if so. It does not
+ * always: C code may use the register for something else for a while (the
+ * vDSO's clock functions do, and in a program linked with libc so does
+ * pthread_create, by which Go's runtime makes its threads there), and a new
+ * thread starts with what the thread that made it had there, which may be
+ * that one's g. `own_m`, `own_tid`: where the thread's carrier keeps them;
+ * `regs`: the thread's in user space; `task` must be current.
+ */
+static __always_inline bool go_m_seen(const struct proc_cfg *cfg, u64 *own_m, u32 *own_tid,
+				      struct task_struct *task, struct pt_regs *regs)
+{
+	u64 g = go_g(regs), m, tid = go_tid(own_tid, task);
 
 	m = g ? user_u64(g + cfg->go_g_m) : 0;
-	if (!m) {
-		bump(UNIT_READ_INCONSISTENT);
-		return GO_GOID_UNKNOWN;
+	if (!m || !tid || user_u64(m + cfg->go_m_gsignal - 8) != tid)
+		return false;
+	*own_m = m;
+	return true;
+}
+
+/*
+ * The id of the goroutine `task` is running, as its m says; 0 = none;
+ * GO_GOID_UNKNOWN when no m of the thread is known, which is not "none":
+ * the register does not lead to one right now (go_m_seen) and none was seen
+ * before, as on a thread that has run no Go code yet, or one that is not
+ * the runtime's (a C library's own). Once its m is known the register is
+ * not needed: the m is the thread's for as long as it names it. Nothing is
+ * counted here as not holding together: wrong offsets and foreign code look
+ * the same from here, and are told apart where the runtime's own code is
+ * known to run (up_go_execute). `task` must be current.
+ */
+static __always_inline u64 go_goid(const struct proc_cfg *cfg, u64 *own_m, u32 *own_tid,
+				   struct task_struct *task)
+{
+	u64 m, curg;
+
+	if (!go_m_seen(cfg, own_m, own_tid, task, (struct pt_regs *)bpf_task_pt_regs(task))) {
+		m = *own_m;
+		if (!m || user_u64(m + cfg->go_m_gsignal - 8) != *own_tid)
+			return GO_GOID_UNKNOWN;
 	}
-	curg = user_u64(m + cfg->go_m_curg);
-	if (g == curg)
-		return user_u64(g + cfg->go_g_goid);
-	if (g == user_u64(m + cfg->go_m_g0) || g == user_u64(m + cfg->go_m_gsignal))
-		return curg ? user_u64(curg + cfg->go_g_goid) : 0;
-	/* Not a g of this m: the offsets are wrong, or C code owns the register. */
-	bump(UNIT_READ_INCONSISTENT);
-	return GO_GOID_UNKNOWN;
+	curg = user_u64(*own_m + cfg->go_m_curg);
+	return curg ? user_u64(curg + cfg->go_g_goid) : 0;
 }
 
 #endif
