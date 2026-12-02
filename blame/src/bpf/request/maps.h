@@ -12,6 +12,15 @@ const volatile u8 req_only_listed = 0;
 volatile u32 rt_gen = 1;
 
 /*
+ * Nonzero while user space is still attaching the programs. A connection
+ * that begins meanwhile is not one followed from its first byte: the
+ * programs that would have seen its first calls may not have been on yet
+ * (the accepts' are attached before the reads' and writes', and the probes
+ * of TLS libraries after both).
+ */
+volatile u32 req_attaching = 1;
+
+/*
  * A bit per pid (its low 16 bits) that may be a traced process: set with its
  * entry in REQ_PROCS, never cleared. Lets the scheduler hook pass over the
  * threads of every other process without a lookup.
