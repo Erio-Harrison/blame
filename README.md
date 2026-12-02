@@ -107,6 +107,20 @@ A request's `on_cpu` is all the time its thread, goroutine or task was on a
 CPU, in the kernel too, and so includes what the probes themselves cost there:
 some 10 us a request on a Go server whose requests each spawn three goroutines,
 and several times that when the VM it was measured on was slow.
+Not in it: the time its CPU spent handling interrupts meanwhile, a device's
+or a timer's handler and the work those leave for right after (packets
+received, timers run out). The kernel counts that as the interrupted thread's
+own CPU time, and so do `top` and a thread's CPU clock; here it is a part of
+its own (`interrupts`), because it is not what the request computed: some 1%
+of the time on a CPU for a server on the loopback interface, and far more
+in stretches when a virtual machine's host is slow (single timer handlers
+of 0.1 to 1.6 ms were measured in one). Against the kernel's own
+tracepoints summed per thread it is within 2-5%, which is what the two
+tools' probes cost each other. On x86 the local timer's and some other
+vectors' handlers have entries of their own, which are not followed: their
+time stays in `on_cpu`. The four programs this takes run on every interrupt
+of the machine, some 50 ns each: about 2% of throughput for the lightest
+requests on a saturated server.
 Waits for a file on network storage or a FUSE filesystem (NFS such as EFS or a
 NAS, SMB, virtiofs) are shown as `fileservice`, apart from the local disk;
 the part of it spent waiting for a lock another thread held, mostly another

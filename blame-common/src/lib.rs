@@ -12,7 +12,7 @@
 ///
 /// The agent rejects records carrying a version it does not know rather than
 /// reinterpreting their bytes. Bump this on any layout change.
-pub const EVENT_VERSION: u16 = 5;
+pub const EVENT_VERSION: u16 = 6;
 
 /// Length of a `comm` string, matching the kernel's `TASK_COMM_LEN`.
 pub const COMM_LEN: usize = 16;
@@ -408,6 +408,12 @@ pub struct RequestEvent {
     /// The same for the client: what had to wake the unit waited for the
     /// client to send.
     pub parked_waker_client_ns: u64,
+    /// On a CPU that was handling an interrupt meanwhile (a device's or a
+    /// timer's handler, the work those leave for right after): the kernel
+    /// counts it as the interrupted thread's time on the CPU, and it is not
+    /// in [`Self::cpu_ns`]. The request's, and its spawned units'.
+    pub irq_ns: u64,
+    pub helper_irq_ns: u64,
 }
 
 /// Bytes of an HTTP/2 header block carried by one event.
@@ -838,7 +844,8 @@ const _: () = {
     assert!(offset_of!(ProcCfg, tokio_task_id) == 12);
     assert!(size_of::<UnitKey>() == 16);
     assert!(offset_of!(UnitKey, id) == 8);
-    assert!(size_of::<RequestEvent>() == 544);
+    assert!(size_of::<RequestEvent>() == 560);
+    assert!(offset_of!(RequestEvent, irq_ns) == 544);
     assert!(offset_of!(RequestEvent, parked_task_ns) == 472);
     assert!(offset_of!(RequestEvent, parked_waker_disk_ns) == 512);
     assert!(offset_of!(RequestEvent, parked_waker_sleep_ns) == 528);

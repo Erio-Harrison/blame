@@ -55,6 +55,13 @@ enum seg {
 	 * or flush of the same file holds it.
 	 */
 	SEG_BLK_FSVC_LOCK,
+	/*
+	 * On a CPU, which was handling an interrupt meanwhile (a device's or a
+	 * timer's handler, or the work those leave for right after: packets
+	 * received, timers run out). The kernel counts that as the interrupted
+	 * thread's own time on the CPU; it is not what the thread computed.
+	 */
+	SEG_IRQ,
 	SEG_MAX,
 };
 
@@ -343,7 +350,9 @@ struct carrier {
 	u32 self_tid;
 	/* Its unit was taken by another thread while it waited for a CPU (units.h). */
 	u8 taken;
-	u8 _pad5[3];
+	/* How many interrupts deep the thread's CPU is (req_irq_enter); 0: in none. */
+	u8 irq_depth;
+	u8 _pad5[2];
 	struct proc_cfg rt;
 	/*
 	 * The unit last seen running on this thread: the thread itself, or what
@@ -444,7 +453,8 @@ struct carrier {
  * its CPU, and counted that wait (unit_on). The two threads settle who
  * counts it by changing BIND_WAITING or BIND_ASLEEP, whichever does first.
  */
-enum { BIND_OFF = 0, BIND_RUNNING, BIND_WAITING, BIND_ASLEEP, BIND_TAKEN };
+/* BIND_IRQ: running, and its CPU is handling an interrupt right now (SEG_IRQ). */
+enum { BIND_OFF = 0, BIND_RUNNING, BIND_WAITING, BIND_ASLEEP, BIND_TAKEN, BIND_IRQ };
 
 /* What a unit that is not a thread is bound to, wherever it runs next. */
 struct binding {

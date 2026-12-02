@@ -9,6 +9,10 @@
 //! subcommand the agent streams process starts: a check that the path from
 //! the kernel to user space works and says what it drops.
 
+// The description of the JSON fields (`slow --json-fields`) is one `json!`
+// of more entries than the default limit lets the macro expand.
+#![recursion_limit = "256"]
+
 mod bpf;
 mod cgroupfs;
 mod clock;

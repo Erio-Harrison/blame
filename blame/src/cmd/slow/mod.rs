@@ -631,6 +631,8 @@ mod test_event {
             parked_waker_down_ns: 0,
             parked_waker_sleep_ns: 0,
             parked_waker_client_ns: 0,
+            irq_ns: 0,
+            helper_irq_ns: 0,
             lport: 8080,
             rport: 51234,
             status: 200,
