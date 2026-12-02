@@ -5,8 +5,10 @@ sessions placed by SSL_set_fd), for `blame slow --tls`.
     tls_http.py server PORT CERT KEY       GET /sleep: sleeps 20 ms, answers "ok";
                                            with KTLS=1, kernel TLS (TLS 1.2,
                                            AES-GCM: both ways on OpenSSL 3.0)
-    tls_http.py load PORT SECONDS CONNS    each connection keeps alive for 20
-                                           requests, then a new one is opened;
+    tls_http.py load PORT SECONDS CONNS [PER_CONN]
+                                           each connection keeps alive for 20
+                                           requests (or PER_CONN), then a new
+                                           one is opened;
                                            prints `connections=N` it opened
                                            and `requests=N` answered
 
@@ -54,7 +56,7 @@ def server(port, cert, key):
     srv.serve_forever()
 
 
-def load(port, seconds, conns):
+def load(port, seconds, conns, per_conn=20):
     ctx = ssl.create_default_context()
     ctx.check_hostname = False
     ctx.verify_mode = ssl.CERT_NONE
@@ -66,7 +68,7 @@ def load(port, seconds, conns):
             c = http.client.HTTPSConnection("127.0.0.1", port, context=ctx)
             opened.append(1)
             try:
-                for _ in range(20):
+                for _ in range(per_conn):
                     if time.monotonic() >= end:
                         break
                     c.request("GET", "/sleep")
@@ -89,4 +91,4 @@ if __name__ == "__main__":
     if sys.argv[1] == "server":
         server(int(sys.argv[2]), sys.argv[3], sys.argv[4])
     else:
-        load(int(sys.argv[2]), float(sys.argv[3]), int(sys.argv[4]))
+        load(int(sys.argv[2]), float(sys.argv[3]), int(sys.argv[4]), *map(int, sys.argv[5:6]))

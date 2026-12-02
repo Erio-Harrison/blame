@@ -2119,6 +2119,31 @@ else
         && ok "tls: nothing lost" \
         || bad "tls: lost: $(grep -o '"lost":{[^}]*}' "$WORK/tls.json" | tail -1)"
 
+    # Connections opened while the agent attaches: one request each, so some
+    # begin in every stretch of it. One whose handshake went by before all
+    # the programs were on is not one seen from its start: its bytes must not
+    # be read as if they were (ciphertext taken for a message is a desync).
+    spawn python3 "$WORKLOADS/tls_http.py" server "$PORT" "$WORK/tls.crt" "$WORK/tls.key"
+    tls_server=${_TRACKED[-1]}
+    sleep 0.5
+    spawn python3 "$WORKLOADS/tls_http.py" load "$PORT" "$((DUR + 4))" 8 1
+    sleep 2
+    sudo -n "$BIN" slow --json --tls --above 0 --list 0 --interval 0 --pid "$tls_server" \
+        >"$WORK/tls_churn.json" 2>"$WORK/tls_churn.err" &
+    AGENT_JOB=$!
+    for _ in $(seq 100); do
+        grep -q '"type":"process"' "$WORK/tls_churn.json" 2>/dev/null && break
+        sleep 0.1
+    done
+    sleep "$DUR"
+    stop_agent
+    stop_servers
+    calls=$(grep -c '"type":"call"' "$WORK/tls_churn.json")
+    lost=$(grep -o '"lost":{[^}]*}' "$WORK/tls_churn.json" | tail -1)
+    (( calls > 100 )) && [[ "${lost:-\"lost\":{\}}" == '"lost":{}' ]] \
+        && ok "tls: connections opened while the agent attaches lose nothing ($calls requests, one a connection)" \
+        || bad "tls: connections opened while the agent attaches: $calls requests, $lost"
+
     # Without --tls nothing over TLS is read, and that is not silent: each
     # connection that began with a handshake is counted as unread. (Python's
     # OpenSSL sets the socket up for kernel TLS here, puts no keys in: not
