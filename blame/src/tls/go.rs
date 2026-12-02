@@ -12,7 +12,7 @@
 use crate::{
     arch::Arch,
     runtime::{
-        elf::Elf,
+        elf::{self, Elf},
         go::{go_function_ranges, go_probe_offset},
     },
 };
@@ -51,9 +51,9 @@ pub struct GoTls {
 /// `Ok(None)`: not a Go binary, or one without crypto/tls. `Err`: one whose
 /// crypto/tls cannot be read, and why.
 pub fn find(elf: &Elf) -> Result<Option<GoTls>, String> {
-    if elf.section(".gopclntab").is_none() {
+    let Some(table) = elf.section(".gopclntab") else {
         return Ok(None);
-    }
+    };
     let [Some(read), Some(write), context, server, client] = go_function_ranges(
         elf,
         [
@@ -64,7 +64,18 @@ pub fn find(elf: &Elf) -> Result<Option<GoTls>, String> {
             FN_HANDSHAKES[1],
         ],
     ) else {
-        return Ok(None);
+        // The table holds the functions' names whatever its layout: crypto/tls
+        // is in the program, and where is not understood (Go 1.17 and older
+        // lay the table out another way). Said, not passed over in silence.
+        let named = [FN_READ.as_bytes(), &[0]].concat();
+        return match elf::find(table, &named) {
+            Some(_) => Err(
+                "Go's crypto/tls, in a function table that is not understood \
+                            (Go older than 1.18, or a layout not known yet)"
+                    .into(),
+            ),
+            None => Ok(None),
+        };
     };
     if context.is_none() {
         return Err("crypto/tls without (*Conn).handshakeContext (Go older than 1.17)".into());
