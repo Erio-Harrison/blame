@@ -13,8 +13,9 @@ mod summary;
 
 use std::{
     cell::RefCell,
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     io::Write,
+    path::Path,
     rc::Rc,
     time::{Duration, Instant},
 };
@@ -196,6 +197,8 @@ pub async fn run(opt: SlowOpt) -> Result<()> {
     let mut drain = tokio::time::interval(DRAIN_EVERY);
     let mut look = tokio::time::interval(INSPECT_EVERY);
 
+    // The named processes whose own processes were said not to be followed.
+    let mut children_warned = HashSet::new();
     let mut previous: HashMap<u64, Hist> = HashMap::new();
     // The first read is where steal and cgroup throttling are counted from.
     let mut cpu_tracker = proc_cpu::Tracker::default();
@@ -206,7 +209,10 @@ pub async fn run(opt: SlowOpt) -> Result<()> {
             _ = sigint.recv() => break,
             _ = sigterm.recv() => break,
             _ = &mut timer => break,
-            _ = look.tick() => inspect_new_processes(&attached, &opt),
+            _ = look.tick() => {
+                inspect_new_processes(&attached, &opt);
+                process::warn_of_children(Path::new("/proc"), &opt.pids, &mut children_warned);
+            }
             _ = drain.tick() => {
                 follow_openmp_functions(&attached);
                 events.drain()?;

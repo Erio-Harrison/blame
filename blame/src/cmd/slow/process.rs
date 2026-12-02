@@ -2,7 +2,7 @@
 //! needs in its binary, the tables those probes read, OpenMP teams to
 //! follow, and what to tell the user about it.
 
-use std::path::Path;
+use std::{collections::HashSet, path::Path};
 
 use anyhow::{Context as _, Result};
 use blame_common::{PROC_F_GO_TLS, PROC_F_TLS_READ, ProcCfg};
@@ -483,6 +483,64 @@ pub(super) fn inspect_new_processes(attached: &Attached, opt: &SlowOpt) {
                 .rt_gen
                 .write_volatile(attached.rt_gen.read_volatile().wrapping_add(1))
         };
+    }
+}
+
+/// The processes the threads of `pid` have started that are still there,
+/// from what the kernel lists for each thread. Empty where it lists none
+/// (a kernel without `CONFIG_PROC_CHILDREN`).
+fn children(proc: &Path, pid: u32) -> Vec<u32> {
+    let Ok(tasks) = std::fs::read_dir(proc.join(pid.to_string()).join("task")) else {
+        return Vec::new();
+    };
+    tasks
+        .flatten()
+        .filter_map(|task| std::fs::read_to_string(task.path().join("children")).ok())
+        .flat_map(|list| {
+            list.split_ascii_whitespace()
+                .filter_map(|child| child.parse().ok())
+                .collect::<Vec<u32>>()
+        })
+        .collect()
+}
+
+/// With `--pid`: a named process that has started others which are not
+/// named. Those are not followed, and nothing else would say so: a server
+/// that replaces its workers (nginx on reload, gunicorn, PHP-FPM) goes on
+/// answering from processes that were not there to be named. Said once for
+/// each named process.
+pub(super) fn warn_of_children(proc: &Path, pids: &[u32], warned: &mut HashSet<u32>) {
+    for &pid in pids {
+        if warned.contains(&pid) {
+            continue;
+        }
+        let mut unnamed: Vec<u32> = children(proc, pid)
+            .into_iter()
+            .filter(|child| !pids.contains(child))
+            .collect();
+        if unnamed.is_empty() {
+            continue;
+        }
+        unnamed.sort_unstable();
+        warned.insert(pid);
+        let some: Vec<String> = unnamed.iter().take(4).map(u32::to_string).collect();
+        eprintln!(
+            "blame: pid {pid} has started {} that {} not followed ({}{}): --pid names processes \
+             one by one, not the ones they start; name those too, or leave --pid out to follow \
+             every server",
+            if unnamed.len() == 1 {
+                "a process"
+            } else {
+                "processes"
+            },
+            if unnamed.len() == 1 { "is" } else { "are" },
+            some.join(", "),
+            if unnamed.len() > some.len() {
+                ", ..."
+            } else {
+                ""
+            },
+        );
     }
 }
 
