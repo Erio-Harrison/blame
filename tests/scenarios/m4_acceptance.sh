@@ -531,6 +531,37 @@ if sudo -n mkdir "$MEM_CG" 2>/dev/null && [[ -e "$MEM_CG/memory.high" ]]; then
 else
     note "no cgroup v2 memory controller; memory stall case skipped"
 fi
+
+# The time a request's CPU spent handling interrupts is a part of its own,
+# not in its time on a CPU. Against the kernel's own tracepoints, summed per
+# thread by bpftrace: a thread of this server is on a CPU for requests only.
+if command -v bpftrace >/dev/null; then
+    start_server tpc "$PORT" "$WORK/a_irq.bin"
+    start_agent "$WORK/a_irq.log" --pid "$SERVER_PID" && {
+        sudo -n bpftrace "$SCN_DIR/../tools/irq_oracle.bt" "$SERVER_PID" >"$WORK/a_irq.oracle" 2>"$WORK/a_irq.oracle.err" &
+        for _ in $(seq 100); do
+            grep -q 'Attaching' "$WORK/a_irq.oracle" "$WORK/a_irq.oracle.err" 2>/dev/null && break
+            sleep 0.1
+        done
+        sleep 1
+        load 16 "$DUR" 0 "/n?size=200&cpu=500"
+        sleep 0.3
+        sudo -n pkill -INT -x bpftrace
+        for _ in $(seq 50); do pgrep -x bpftrace >/dev/null || break; sleep 0.1; done
+        stop_agent
+        stop_servers
+        run_checker IRQ "$WORKLOADS/irq_check.py" "$WORK/a_irq.log" "$WORK/a_irq.oracle"
+        iv() { echo "$IRQ " | grep -oP "(?<=\b$1=)-?[0-9.]+"; }
+        note "$IRQ"
+        (( $(iv requests) > 1000 && $(iv oracle_us) > 1000 )) && le "$(abs "$(iv err_pct)")" 10 \
+            && (( $(iv threads_ok) == $(iv threads) )) \
+            && ok "interrupt time is the kernel's, thread by thread ($(iv irq_us)us against $(iv oracle_us)us, $(iv err_pct)%, $(iv threads) threads)" \
+            || bad "interrupt time: $IRQ"
+    }
+    stop_servers
+else
+    note "no bpftrace; interrupt time not compared"
+fi
 }
 
 # --- [4] limits ---------------------------------------------------------------
@@ -1282,7 +1313,7 @@ if [[ -n "${GO_CMD:=${GO:-$(command -v go || true)}}" ]] \
                 && ok "nothing slow enough to list: the summary by method is complete all the same" \
                 || bad "quiet: reported=$(gval reported) methods=$(gval m_paths) calls_ok=$(gval m_calls_ok) ends_ok=$(gval m_ends_ok)"
         else
-            grep -qE '^  service +method +calls +errors +reset +p50 +p99 +max +on_cpu +runq +disk +fileservice +memory +other +off_thread +before +after +parked +not_seen$' "$q.log" \
+            grep -qE '^  service +method +calls +errors +reset +p50 +p99 +max +on_cpu +irq +runq +disk +fileservice +memory +other +off_thread +before +after +parked +not_seen$' "$q.log" \
                 && (( $(grep -cE '^  \S+ +/x\.S/(U|SS|CS|BI) +[0-9]+ +[0-9]+ +[0-9]+ ' "$q.log") == 4 )) \
                 && ok "the summary for people is a table with a row per method" \
                 || bad "no method table: $(grep -m3 -A3 'method' "$q.log")"
@@ -2002,7 +2033,7 @@ for line in open(sys.argv[1]):
     if not line.startswith("req "):
         continue
     d = {k: int(v) for k, v in re.findall(r" (\w+)=(-?\d+)", line)}
-    on = sum(d[k] for k in ("cpu_ns", "runq_ns", "blocked_down_ns", "blocked_client_ns", "blocked_io_ns",
+    on = sum(d[k] for k in ("cpu_ns", "irq_ns", "runq_ns", "blocked_down_ns", "blocked_client_ns", "blocked_io_ns",
                             "blocked_mem_ns", "blocked_fsvc_ns", "blocked_other_ns"))
     off += max(0, d["end_ns"] - d["start_ns"] - on)
     run += d["parked_runnable_ns"]

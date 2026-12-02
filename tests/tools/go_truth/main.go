@@ -79,6 +79,10 @@ const (
 	recPark = 4
 	// What the goroutine the handler waited for on a channel was waiting for.
 	recBehind = 7
+	// Says of the whole log: its CPU figures are how long the handlers
+	// spun, by the clock, not what the kernel counted for their threads
+	// (which has the interrupts their CPUs handled meanwhile in it).
+	recCPUSpin = 8
 	fDown     = 8
 )
 
@@ -570,6 +574,7 @@ func main() {
 		}
 		connsMu.Unlock()
 		var out bytes.Buffer
+		binary.Write(&out, binary.LittleEndian, rec{Type: recCPUSpin})
 		binary.Write(&out, binary.LittleEndian, logRecs)
 		os.WriteFile(os.Args[2], out.Bytes(), 0o644)
 		os.Exit(0)

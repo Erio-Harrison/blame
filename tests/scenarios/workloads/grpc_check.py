@@ -110,6 +110,7 @@ def pctl(values, p):
 def main():
     server_path, slow_path = sys.argv[1:3]
     served = []
+    spin = False
     # Calls whose headers the server read (H lines), where it logs them.
     heard = set()
     # When the server read a call's headers, where it logs that.
@@ -118,6 +119,11 @@ def main():
         f = line.split()
         if len(f) == 10 and f[0] == "T":
             served.append((f[1], f[2], *(int(v) for v in f[3:])))
+        elif f == ["C", "spin"]:
+            # CPU figures are how long handlers spun by the clock; without
+            # this line, the kernel's per-thread CPU time, which has the
+            # interrupts the agent shows apart (irq_ns) in it.
+            spin = True
         elif len(f) in (3, 4) and f[0] == "H":
             heard.add(f[1])
             if len(f) == 4:
@@ -236,10 +242,11 @@ def main():
         unit_ok += k["unit_id"] == unit
         inside += k["start_ns"] <= t0 and t1 <= k["end_ns"]
         tol = max(CPU_TOL_NS, cpu // 10)
-        cpu_right = k["cpu_ns"] <= cpu + tol and k["cpu_ns"] + k["runq_ns"] >= cpu - tol
+        k_cpu = k["cpu_ns"] + (0 if spin else k.get("irq_ns", 0))
+        cpu_right = k_cpu <= cpu + tol and k_cpu + k["runq_ns"] >= cpu - tol
         cpu_ok += cpu_right
         cpu_truth += cpu
-        cpu_seen += k["cpu_ns"]
+        cpu_seen += k_cpu
         runq_seen += k["runq_ns"]
         # Begun after attaching: its headers were read after, not just its
         # handler run after (a handler can wait tens of ms for a thread).
