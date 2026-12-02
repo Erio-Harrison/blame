@@ -353,6 +353,17 @@ struct carrier {
 	/* How many interrupts deep the thread's CPU is (req_irq_enter); 0: in none. */
 	u8 irq_depth;
 	u8 _pad5[2];
+	/*
+	 * Interrupt time (units.h): since when the stretch that is open has
+	 * not been counted (0: none open, or not said yet), all that was
+	 * counted while the thread was on its CPU, and how much of that has
+	 * been charged. The programs on interrupts write the first two and
+	 * nothing else of the thread's times; what charges CPU time
+	 * (settle_cpu) writes the third.
+	 */
+	u64 irq_from;
+	u64 irq_total;
+	u64 irq_seen;
 	struct proc_cfg rt;
 	/*
 	 * The unit last seen running on this thread: the thread itself, or what
@@ -453,8 +464,7 @@ struct carrier {
  * its CPU, and counted that wait (unit_on). The two threads settle who
  * counts it by changing BIND_WAITING or BIND_ASLEEP, whichever does first.
  */
-/* BIND_IRQ: running, and its CPU is handling an interrupt right now (SEG_IRQ). */
-enum { BIND_OFF = 0, BIND_RUNNING, BIND_WAITING, BIND_ASLEEP, BIND_TAKEN, BIND_IRQ };
+enum { BIND_OFF = 0, BIND_RUNNING, BIND_WAITING, BIND_ASLEEP, BIND_TAKEN };
 
 /* What a unit that is not a thread is bound to, wherever it runs next. */
 struct binding {
@@ -493,7 +503,11 @@ struct binding {
 	 * sleep); by then another thread may run the unit, and it has not left.
 	 */
 	u32 on_tid;
-	u32 _pad2;
+	/*
+	 * Of the time since `since`, what its thread's CPU spent handling
+	 * interrupts while it ran the unit (ns; it stops counting at 4 s).
+	 */
+	u32 irq_open;
 	/*
 	 * All the time its request had been given when it left its thread
 	 * (units.h: req_cov), with what its own thread still held for it. What

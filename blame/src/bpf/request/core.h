@@ -216,14 +216,18 @@ __noinline int req_end_of(u64 id)
 				    hb->since && end_ns > hb->since) {
 					open = end_ns - hb->since;
 
-					if (hb->doing == BIND_RUNNING)
-						req->acc.ns[SEG_CPU] += open;
+					if (hb->doing == BIND_RUNNING) {
+						u64 irq = hb->irq_open;
+
+						if (irq > open)
+							irq = open;
+						req->acc.ns[SEG_IRQ] += irq;
+						req->acc.ns[SEG_CPU] += open - irq;
+					}
 					else if (hb->doing == BIND_WAITING)
 						req->acc.ns[SEG_RUNQ] += open;
 					else if (hb->doing == BIND_ASLEEP)
 						req->acc.ns[SEG_BLK_OTHER] += open;
-					else if (hb->doing == BIND_IRQ)
-						req->acc.ns[SEG_IRQ] += open;
 					else
 						open = 0;
 				}

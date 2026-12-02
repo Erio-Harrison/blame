@@ -578,6 +578,9 @@ if command -v bpftrace >/dev/null; then
         (( $(iv long_reqs) <= 2 * $(iv oracle_long) + 10 && $(iv oracle_long) <= 2 * $(iv long_reqs) + 10 )) \
             && ok "long interrupts are as many as the kernel's ($(iv long_reqs) requests, $(iv oracle_long) stretches)" \
             || bad "long interrupts: $IRQ"
+        (( $(iv parts_off) == 0 )) \
+            && ok "every request's parts add up to its time, interrupts in between or not ($(iv requests))" \
+            || bad "requests whose parts do not add up: $(iv parts_off) of $(iv requests)"
     }
     stop_servers
 else

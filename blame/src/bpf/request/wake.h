@@ -583,12 +583,17 @@ int BPF_PROG(req_switch, bool preempt, struct task_struct *prev, struct task_str
 					cr->taken = 1;
 				}
 			}
-			if (until > cr->on_ns)
-				add_time(cr, SEG_CPU, until - cr->on_ns);
+			settle_cpu(cr, until);
 		}
 		cr->on_ns = 0;
-		/* No thread leaves its CPU inside an interrupt: an end that was not seen. */
+		/*
+		 * No thread leaves its CPU inside an interrupt: an end that was
+		 * not seen. And what interrupts there were is charged or, past
+		 * `until`, nobody's.
+		 */
 		cr->irq_depth = 0;
+		cr->irq_from = 0;
+		cr->irq_seen = cr->irq_total;
 		if (preempt || runnable_now(prev)) {
 			cr->runq_ns = now;
 			cr->off_ns = 0;
