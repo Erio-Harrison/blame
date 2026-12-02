@@ -741,6 +741,25 @@ start_agent "$WORK/late_down.log" --pid "$SERVER_PID" && {
         && ok "after attaching mid-call, downstream waits still count as the request's ($(val blk_ok_pct)% of $(val blk_n) right)" \
         || bad "after attaching mid-call: time asleep ok $(val blk_ok_pct)% of $(val blk_n), total $(val blk_err_pct)%"
 }
+
+# Threads that were asleep when the agent started and are all woken by one
+# timer interrupt: each is first seen there, being woken, and every one must
+# be (the kernel has few spare pieces to make a thread's storage from inside
+# an interrupt: without having been given theirs beforehand, all but one of
+# these went without, and their wakeups were not seen).
+spawn python3 "$WORKLOADS/sleepers.py" 64 4
+sleepers=${_TRACKED[-1]}
+sleep 1
+sudo -n "$BIN" slow --json --above 0 --list 0 --interval 0 --pid "$sleepers" \
+    >"$WORK/sleepers.json" 2>"$WORK/sleepers.err" &
+AGENT_JOB=$!
+sleep 5
+stop_agent
+stop_servers
+lost=$(grep -o '"lost":{[^}]*}' "$WORK/sleepers.json" | tail -1)
+[[ "$lost" == '"lost":{}' ]] \
+    && ok "threads asleep at the start, woken together by one interrupt, are all followed" \
+    || bad "threads asleep at the start, woken together by one interrupt: ${lost:-no summary}"
 }
 
 # --- [6] discovery ------------------------------------------------------------
