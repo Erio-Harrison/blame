@@ -189,15 +189,67 @@ static __always_inline void omp_team_wait(struct carrier *cr, u64 from, u64 now)
 }
 
 /*
- * Charge the CPU time up to now, before the binding changes: the thread's
- * own, or, asked from inside an interrupt, the interrupt's so far.
+ * The interrupt time of the current thread that has not been charged yet,
+ * with what the stretch that is open has run so far if this is asked from
+ * inside it.
  */
+static __always_inline u64 irq_pending(struct carrier *cr, u64 now)
+{
+	u64 from = cr->irq_from;
+
+	if (cr->irq_depth && from && now > from) {
+		cr->irq_total += now - from;
+		cr->irq_from = now;
+	}
+	return cr->irq_total - cr->irq_seen;
+}
+
+/*
+ * The time up to now is nobody's: so are the interrupts in it. Out of line,
+ * as settle_cpu_do.
+ */
+static __noinline int irq_skip(struct carrier *cr, u64 now)
+{
+	if (!cr)
+		return 0;
+	irq_pending(cr, now);
+	cr->irq_seen = cr->irq_total;
+	return 0;
+}
+
+/*
+ * Charge the time on a CPU up to now, before the binding changes: what its
+ * CPU spent handling interrupts meanwhile as that, the rest as the thread's
+ * own. The two add up to the time gone by, whatever came in between this
+ * program's reading of the clock and here: an interrupt that did is after
+ * `now`, and what of it does not fit before `now` stays for the next time.
+ * Never backwards: a program that read the clock before one that has
+ * settled since (one that ran in an interrupt) has nothing left to charge.
+ * Out of line: it is inlined into programs whose frames have no room to spare.
+ */
+static __noinline int settle_cpu_do(struct carrier *cr, u64 now)
+{
+	u64 gone, irq;
+
+	if (!cr || !cr->on_ns || now <= cr->on_ns)
+		return 0;
+	gone = now - cr->on_ns;
+	irq = irq_pending(cr, now);
+	if (irq > gone)
+		irq = gone;
+	cr->irq_seen += irq;
+	if (irq)
+		add_time(cr, SEG_IRQ, irq);
+	if (gone > irq)
+		add_time(cr, SEG_CPU, gone - irq);
+	cr->on_ns = now;
+	return 0;
+}
+
 static __always_inline void settle_cpu(struct carrier *cr, u64 now)
 {
 	if (cr->on_ns && now > cr->on_ns)
-		add_time(cr, cr->irq_depth ? SEG_IRQ : SEG_CPU, now - cr->on_ns);
-	if (cr->on_ns)
-		cr->on_ns = now;
+		settle_cpu_do(cr, now);
 }
 
 /* Whether a unit's binding has to outlive its stay on one thread. */
@@ -362,13 +414,11 @@ static __always_inline void unit_doing(struct carrier *cr, u64 now, u8 doing)
 
 	if (!cr->req_id || !unit_moves(&cr->unit) || !cr->self_tid || cr->taken)
 		return;
-	/* Said from inside an interrupt: running still, but not the unit's own code. */
-	if (doing == BIND_RUNNING && cr->irq_depth)
-		doing = BIND_IRQ;
 	b = bpf_map_lookup_elem(&UNIT_BINDING, &cr->unit);
 	if (b && b->on_tid == cr->self_tid && !b->off_ns) {
 		b->since = now;
 		b->doing = doing;
+		b->irq_open = 0;
 	}
 	if (!req_add(cr->req_id, &cr->acc, cr->source))
 		unbind(cr);
@@ -378,14 +428,21 @@ static __always_inline void unit_doing(struct carrier *cr, u64 now, u8 doing)
  * The CPU of the current thread begins to handle an interrupt, or is done
  * with one. An interrupt can come in while the work another left is being
  * done: the time from the first's beginning to the end of the last is one
- * stretch. What the thread did until then is settled as its own; the
- * stretch is the request's too (its thread could not go on meanwhile), as
- * time of a kind of its own.
+ * stretch. It is the request's too (its thread could not go on meanwhile),
+ * as time of a kind of its own.
+ *
+ * These run in the middle of anything, the other programs here included,
+ * which read the clock once and then change what the thread has: so they
+ * change none of it. They add up the stretches (irq_total), and whoever
+ * charges the thread's time on a CPU takes them out of it (settle_cpu).
+ * And they can interrupt each other, a device's handler the work another
+ * left: the depth is raised before the clock is read and lowered after the
+ * stretch is counted, so one that comes in between finds a stretch open
+ * and only counts itself in and out.
  */
 static __always_inline void irq_enter(void)
 {
 	struct carrier *cr = carrier_of_current(false);
-	u64 now;
 
 	/* Not on a CPU by its own account: followed from its next switch on. */
 	if (!cr || !cr->on_ns)
@@ -395,28 +452,41 @@ static __always_inline void irq_enter(void)
 			cr->irq_depth++;
 		return;
 	}
-	now = bpf_ktime_get_boot_ns();
-	settle_cpu(cr, now);
+	cr->irq_from = 0;
 	cr->irq_depth = 1;
-	unit_doing(cr, now, BIND_IRQ);
+	cr->irq_from = bpf_ktime_get_boot_ns();
 }
 
 static __always_inline void irq_leave(void)
 {
 	struct carrier *cr = carrier_of_current(false);
-	u64 now;
+	u64 now, from, ns;
 
 	/* 0: begun before the programs were on, or before the thread was followed. */
 	if (!cr || !cr->irq_depth)
 		return;
-	if (--cr->irq_depth)
+	if (cr->irq_depth > 1) {
+		cr->irq_depth--;
 		return;
+	}
+	from = cr->irq_from;
+	cr->irq_from = 0;
 	now = bpf_ktime_get_boot_ns();
-	if (cr->on_ns && now > cr->on_ns)
-		add_time(cr, SEG_IRQ, now - cr->on_ns);
-	if (cr->on_ns)
-		cr->on_ns = now;
-	unit_doing(cr, now, BIND_RUNNING);
+	ns = from && now > from ? now - from : 0;
+	cr->irq_total += ns;
+	/*
+	 * A unit's request can end on another thread, which counts what this
+	 * one has been doing since it last said (request/core.h): how much of
+	 * that was this.
+	 */
+	if (ns && cr->req_id && unit_moves(&cr->unit) && cr->self_tid && !cr->taken) {
+		struct binding *b = bpf_map_lookup_elem(&UNIT_BINDING, &cr->unit);
+
+		if (b && b->on_tid == cr->self_tid && !b->off_ns && b->doing == BIND_RUNNING &&
+		    ns < (u32)-1 - b->irq_open)
+			__sync_fetch_and_add(&b->irq_open, (u32)ns);
+	}
+	cr->irq_depth = 0;
 }
 
 /* `b`, the binding of the unit the thread runs from now on: it is back. */
@@ -459,6 +529,7 @@ static __always_inline void unit_on(const struct carrier *cr, struct binding *b,
 	}
 	b->on_tid = (u32)cur_pid_tgid();
 	b->since = now;
+	b->irq_open = 0;
 	b->doing = BIND_RUNNING;
 	if (b->source == SRC_RUNTIME && !b->ran && switches_exact(cr)) {
 		b->ran = 1;
@@ -496,8 +567,10 @@ static __always_inline void taken_settle(struct carrier *cr, u64 now)
 	if (cr->taken) {
 		/* It was off its CPU then, or left it since: settled there (req_switch). */
 		cr->taken = 0;
-		if (cr->on_ns && cr->on_ns < now)
+		if (cr->on_ns && cr->on_ns < now) {
 			cr->on_ns = now;
+			irq_skip(cr, now);
+		}
 	} else if (unit_moves(&cr->unit) && cr->self_tid) {
 		struct binding *was = bpf_map_lookup_elem(&UNIT_BINDING, &cr->unit);
 
@@ -519,8 +592,10 @@ static __always_inline void taken_settle(struct carrier *cr, u64 now)
 			if (cr->on_ns && was->taken_ns > cr->on_ns)
 				settle_cpu(cr, was->taken_ns);
 			was->taken_ns = 0;
-			if (cr->on_ns && cr->on_ns < now)
+			if (cr->on_ns && cr->on_ns < now) {
 				cr->on_ns = now;
+				irq_skip(cr, now);
+			}
 		}
 	}
 }
@@ -566,8 +641,10 @@ static __always_inline void unit_set(struct carrier *cr, const struct unit_key *
 	 * the unit was still on the other thread meanwhile. It is this one's
 	 * from then on.
 	 */
-	if (b && b->off_ns > now && cr->on_ns)
+	if (b && b->off_ns > now && cr->on_ns) {
 		cr->on_ns = b->off_ns;
+		irq_skip(cr, now);
+	}
 	unit_on(cr, b, now);
 }
 
@@ -724,6 +801,7 @@ static __always_inline void unit_sync(struct carrier *cr, struct task_struct *ta
 			   now > cr->on_ns) {
 			bump_by(UNIT_CPU_UNSEEN_NS, now - cr->on_ns);
 			cr->on_ns = now;
+			irq_skip(cr, now);
 		}
 	}
 	cr->would_block = 0;
@@ -746,8 +824,10 @@ static __always_inline void unit_sync(struct carrier *cr, struct task_struct *ta
 	 * the unit was still on the other thread meanwhile. It is this one's
 	 * from then on.
 	 */
-	if (b && b->off_ns > now && cr->on_ns)
+	if (b && b->off_ns > now && cr->on_ns) {
 		cr->on_ns = b->off_ns;
+		irq_skip(cr, now);
+	}
 	unit_on(cr, b, now);
 }
 

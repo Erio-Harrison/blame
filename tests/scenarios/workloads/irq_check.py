@@ -15,7 +15,12 @@ long_us oracle_long oracle_long_us`: the first six without the long ones
 that long), summed over the threads that served any request (the one that
 accepts connections serves none), the difference in percent, and how many
 threads are within 10% (or 100 us). Then how many long ones each saw, and
-their time.
+their time. And `parts_off`: the requests whose parts (on a CPU, interrupts,
+waiting for one, blocked) do not add up to their time to the nanosecond,
+which they must on this server: the programs on interrupts run in the
+middle of the others, and when they changed what those were charging (a
+clock read before the interrupt, used after it), 23 requests in 1.17 million
+had up to twice their time on a CPU.
 
 Why the long ones are apart. The two tools' programs run on the same events,
 one after the other, each reading the clock for itself. On a virtual machine
@@ -53,12 +58,15 @@ def main():
 
     oracle, oracle_long, oracle_long_n = per_thread("ns"), per_thread("long_ns"), per_thread("long_n")
     blame = collections.Counter()
-    requests = long_reqs = long_ns = 0
+    requests = long_reqs = long_ns = parts_off = 0
     for line in open(sys.argv[1], errors="replace"):
         if not line.startswith("req "):
             continue
         d = {k: int(v) for k, v in re.findall(r" (\w+)=(-?\d+)", " " + line.partition(' line="')[0])}
         requests += 1
+        parts = d["cpu_ns"] + d["irq_ns"] + d["runq_ns"] + sum(
+            v for k, v in d.items() if k.startswith("blocked_") and k != "blocked_fsvc_lock_ns")
+        parts_off += parts != d["observed_ns"]
         if d["irq_ns"] >= LONG_NS:
             long_reqs += 1
             long_ns += d["irq_ns"]
@@ -74,7 +82,7 @@ def main():
     print(f"requests={requests} threads={len(tids)} irq_us={seen // 1000} oracle_us={truth // 1000} "
           f"err_pct={err:.2f} threads_ok={ok} long_reqs={long_reqs} long_us={long_ns // 1000} "
           f"oracle_long={sum(oracle_long_n.get(tid, 0) for tid in tids)} "
-          f"oracle_long_us={sum(oracle_long.get(tid, 0) for tid in tids) // 1000}")
+          f"oracle_long_us={sum(oracle_long.get(tid, 0) for tid in tids) // 1000} parts_off={parts_off}")
 
 
 if __name__ == "__main__":
