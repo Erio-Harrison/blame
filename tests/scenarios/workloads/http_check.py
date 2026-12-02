@@ -135,6 +135,11 @@ REC = "<BBHIQQIIQQQQII"
 REC_SIZE = struct.calcsize(REC)
 FIELDS = "type label flags tid t0 t1 port seq cpu blk tdeq tdown tid_read outst".split()
 R_REQ, R_BLK, R_HELP, R_PARK, R_WAIT, R_POOL, R_BEHIND = 1, 2, 3, 4, 5, 6, 7
+# The log's CPU figures are how long handlers spun by the clock (the Go
+# server). Without it they are the kernel's per-thread CPU time, which has in
+# it the interrupts the thread's CPU handled meanwhile: the agent shows those
+# apart (irq_ns), so they are added back before comparing.
+R_CPU_SPIN = 8
 L_DOWN, L_CLIENT, L_SLEEP, L_IO, L_MEM, L_FSVC = 2, 3, 5, 7, 8, 9
 F_DOWN = 8
 
@@ -261,7 +266,10 @@ def main():
     lat_truth = sum(t["t1"] - t["t0"] for t, _ in pairs)
     lat_kernel = sum(k["end_ns"] - k["start_ns"] for _, k in pairs)
 
-    cpu = [(k["cpu_ns"], t["cpu"]) for t, k in pairs if t["cpu"]]
+    spin = any(r["type"] == R_CPU_SPIN for r in records)
+    irq = (lambda k, name="irq_ns": 0) if spin else (lambda k, name="irq_ns": k.get(name, 0))
+    cpu = [(k["cpu_ns"] + irq(k), t["cpu"]) for t, k in pairs if t["cpu"]]
+    irq_total = sum(k.get("irq_ns", 0) for _, k in pairs)
     blocked, idle = [], 0
     down, down_missed, down_split = [], 0, 0
     client, client_extra = [], 0
@@ -337,14 +345,15 @@ def main():
         # than it was off them.
         parks = sum(v for name, v in k.items() if name.startswith("parked_"))
         if parks:
-            on_thread_ns = sum(v for name, v in k.items() if name in ("cpu_ns", "runq_ns") or (name.startswith("blocked_") and name != "blocked_fsvc_lock_ns"))
+            on_thread_ns = sum(v for name, v in k.items() if name in ("cpu_ns", "irq_ns", "runq_ns") or (name.startswith("blocked_") and name != "blocked_fsvc_lock_ns"))
             park_sum_n += 1
             park_sum_over += parks > k["end_ns"] - k["start_ns"] - on_thread_ns + 1_000_000
         h = helped.get(key)
         if h:
-            spawn.append((k.get("helpers", 0), h["tdeq"] + framework_spawns, k.get("helper_cpu_ns", 0), h["cpu"],
+            helper_cpu = k.get("helper_cpu_ns", 0) + irq(k, "helper_irq_ns")
+            spawn.append((k.get("helpers", 0), h["tdeq"] + framework_spawns, helper_cpu, h["cpu"],
                           k.get("helper_io_ns", 0), h["blk"],
-                          k.get("helper_cpu_ns", 0) + k.get("helper_runq_ns", 0),
+                          helper_cpu + k.get("helper_runq_ns", 0),
                           k.get("helper_other_ns", 0) + k.get("helper_down_ns", 0) + k.get("helper_client_ns", 0)))
         else:
             spawn_extra += k.get("helper_cpu_ns", 0) + k.get("helper_io_ns", 0)
@@ -352,7 +361,7 @@ def main():
         p = pooled.get(key)
         if p:
             pool_wait.append((k.get("helper_runq_ns", 0), p["cpu"], p["blk"], p["tdeq"]))
-        not_asleep = k["runq_ns"] + k["cpu_ns"]
+        not_asleep = k["runq_ns"] + k["cpu_ns"] + k.get("irq_ns", 0)
         if key in io_wait:
             io.append((k["blocked_io_ns"], io_wait[key], not_asleep))
             io_other += k["blocked_other_ns"]
@@ -383,7 +392,7 @@ def main():
             down_split += k["down_calls"] > 1
         truth_client = client_wait.get((t["port"], t["seq"]), 0)
         if truth_client:
-            client.append((k["blocked_client_ns"], truth_client, k["runq_ns"] + k["cpu_ns"]))
+            client.append((k["blocked_client_ns"], truth_client, not_asleep))
         else:
             client_extra += k["blocked_client_ns"]
 
@@ -411,6 +420,7 @@ def main():
         f" paired_pct={pct(len(pairs), len(truth)):.2f} spurious={spurious}"
         f" latency_err_pct={100.0 * (lat_kernel - lat_truth) / lat_truth if lat_truth else float('nan'):.2f}"
         f" cpu_n={len(cpu)} cpu_ok_pct={ok_pct(cpu):.2f} cpu_err_pct={err_pct(cpu):.2f}"
+        f" irq_us={irq_total // 1000}"
         f" blk_n={len(blocked)} blk_ok_pct={ok_pct(blocked):.2f} blk_err_pct={err_pct(blocked):.2f}"
         f" down_n={len(down)} down_ok_pct={ok_pct(down):.2f} down_missed={down_missed} down_split={down_split}"
         f" idle_us={idle // 1000}"

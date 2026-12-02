@@ -281,7 +281,9 @@ func main() {
 	go func() {
 		<-stop
 		mu.Lock()
-		os.WriteFile(os.Args[2], out.Bytes(), 0o644)
+		// The CPU figures below are how long handlers spun by the clock, not
+		// what the kernel counted for their threads (grpc_check.py).
+		os.WriteFile(os.Args[2], append([]byte("C spin\n"), out.Bytes()...), 0o644)
 		os.Exit(0)
 	}()
 	s.Serve(lis)
