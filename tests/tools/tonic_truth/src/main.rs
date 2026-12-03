@@ -16,11 +16,7 @@
 //! when the handler ran (CLOCK_BOOTTIME ns); cpu is how long it computed.
 //! (The last field is the HTTP/2 stream id in the Go server's log; tonic
 //! does not let a handler see it.)
-use std::{
-    io::Write as _,
-    sync::Mutex,
-    time::Duration,
-};
+use std::{io::Write as _, sync::Mutex, time::Duration};
 
 use tonic::{transport::Server, Code, Request, Response, Status};
 
@@ -98,7 +94,9 @@ impl Greeter for Hello {
         if code != 0 {
             return Err(Status::new(Code::from(code), "as asked"));
         }
-        Ok(Response::new(pb::HelloReply { message: "ok".into() }))
+        Ok(Response::new(pb::HelloReply {
+            message: "ok".into(),
+        }))
     }
 }
 
@@ -119,7 +117,9 @@ fn trace_of<T>(request: &Request<T>) -> String {
 /// decoded, by however long hyper took to hand the call over.
 fn heard(request: Request<()>) -> Result<Request<()>, Status> {
     let trace = trace_of(&request);
-    LOG.lock().unwrap().push(format!("H {trace} /helloworld.Greeter/SayHello"));
+    LOG.lock()
+        .unwrap()
+        .push(format!("H {trace} /helloworld.Greeter/SayHello"));
     Ok(request)
 }
 
@@ -127,9 +127,14 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let workers: usize = args.get(3).and_then(|v| v.parse().ok()).unwrap_or(2);
     let rt = if workers == 0 {
-        tokio::runtime::Builder::new_current_thread().enable_all().build()
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
     } else {
-        tokio::runtime::Builder::new_multi_thread().worker_threads(workers).enable_all().build()
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(workers)
+            .enable_all()
+            .build()
     }
     .unwrap();
     let path = args[2].clone();
