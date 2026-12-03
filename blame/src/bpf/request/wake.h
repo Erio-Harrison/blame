@@ -48,6 +48,39 @@ int BPF_PROG(req_readable_done, struct sock *sk)
 }
 
 /*
+ * Timers expiring: what wakes threads asleep for a while (a sleep, a wait
+ * with a timeout). The timer's interrupt can cut into the delivery of data
+ * above, on the same CPU, and its wakeups have nothing to do with that
+ * socket. Where the preempt count is per thread (arm64) in_hard_interrupt()
+ * says so; elsewhere it cannot, and a handler's 20 ms sleep, woken so, was
+ * taken for a wait for another connection: the thread idle, its request's
+ * sleep dropped (dozens a run of the TLS server on x86-64). The ends are
+ * attached first; a count, as a timer of the soft interrupt can be cut into
+ * by one of the hard.
+ */
+SEC("tp_btf/hrtimer_expire_entry")
+int BPF_PROG(req_hrtimer_enter)
+{
+	u32 zero = 0;
+	struct wake_ctx *wake = bpf_map_lookup_elem(&REQ_WAKE, &zero);
+
+	if (wake && wake->timers < 255)
+		wake->timers++;
+	return 0;
+}
+
+SEC("tp_btf/hrtimer_expire_exit")
+int BPF_PROG(req_exit_hrtimer)
+{
+	u32 zero = 0;
+	struct wake_ctx *wake = bpf_map_lookup_elem(&REQ_WAKE, &zero);
+
+	if (wake && wake->timers)
+		wake->timers--;
+	return 0;
+}
+
+/*
  * Whether `current` is only the thread that happened to be interrupted. Known
  * where the preempt count is per thread (arm64); elsewhere the answer is "no".
  */
@@ -434,9 +467,12 @@ int BPF_PROG(req_waking, struct task_struct *p)
 	/*
 	 * Data is delivered in a soft interrupt or by the sender itself. A hard
 	 * interrupt that cuts in, a timer expiring say, issues wakeups that have
-	 * nothing to do with the socket being served underneath it.
+	 * nothing to do with the socket being served underneath it (told by the
+	 * preempt count where it is the thread's, by the timer otherwise).
 	 */
 	wake = in_hard_interrupt(current) ? NULL : bpf_map_lookup_elem(&REQ_WAKE, &zero);
+	if (wake && wake->timers)
+		wake = NULL;
 	cr->wake_sk = wake ? wake->sk : 0;
 	cr->wake_state = wake ? wake->state : 0;
 	cr->waker_req = 0;
