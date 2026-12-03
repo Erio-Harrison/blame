@@ -349,6 +349,9 @@ mod tls {
     }
 }
 
+/// The bytes answers are cut from.
+static BODY: std::sync::LazyLock<Vec<u8>> = std::sync::LazyLock::new(|| vec![b'x'; 1 << 20]);
+
 /// `vectored`: answer with the head and the body as two buffers of one write
 /// (over TLS: rustls is then handed a list of them), not as one.
 async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
@@ -360,7 +363,7 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
     let mut down = None;
     let mut buf: Vec<u8> = Vec::with_capacity(8192);
     let mut chunk = [0u8; 8192];
-    let body = vec![b'x'; 1 << 20];
+    let body: &[u8] = &BODY;
     let mut seq = 0u32;
     loop {
         // A request starts at the read that brings its first byte.
