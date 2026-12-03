@@ -88,9 +88,18 @@ impl Rec {
     fn write(&self, out: &mut Vec<u8>) {
         self.write_as(out, REC_REQ, [self.cpu, self.blk, self.tdeq, self.tdown]);
         if self.spawned > 0 {
-            self.write_as(out, REC_HELP, [self.help_cpu, self.help_io, self.spawned, 0]);
+            self.write_as(
+                out,
+                REC_HELP,
+                [self.help_cpu, self.help_io, self.spawned, 0],
+            );
         }
-        let waits = [self.wait_task, self.wait_blocking, self.wait_sleep, self.wait_net];
+        let waits = [
+            self.wait_task,
+            self.wait_blocking,
+            self.wait_sleep,
+            self.wait_net,
+        ];
         if waits.iter().any(|&w| w > 0) {
             self.write_as(out, REC_WAIT, waits);
         }
@@ -130,7 +139,10 @@ fn now() -> u64 {
 
 /// CPU time this thread has used, in ns.
 fn thread_cpu_ns() -> u64 {
-    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
     // SAFETY: `ts` is a valid timespec to write.
     unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
     ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
@@ -203,7 +215,9 @@ async fn worker(mut jobs: tokio::sync::mpsc::UnboundedReceiver<Job>, backend: Op
         let mut did = [0u64; 3];
         if job.disk_kb > 0 {
             let kb = job.disk_kb;
-            did[0] = tokio::task::spawn_blocking(move || write_and_flush(kb).0).await.unwrap_or(0);
+            did[0] = tokio::task::spawn_blocking(move || write_and_flush(kb).0)
+                .await
+                .unwrap_or(0);
         }
         if job.sleep_us > 0 {
             let before = Instant::now();
@@ -221,7 +235,11 @@ async fn worker(mut jobs: tokio::sync::mpsc::UnboundedReceiver<Job>, backend: Op
 }
 
 /// What a spawned task did: (CPU, write-and-flush time, tasks it spawned).
-fn kid(cpu: i64, fsync_kb: i64, nest: bool) -> std::pin::Pin<Box<dyn std::future::Future<Output = (u64, u64, u64)> + Send>> {
+fn kid(
+    cpu: i64,
+    fsync_kb: i64,
+    nest: bool,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = (u64, u64, u64)> + Send>> {
     Box::pin(async move {
         let child = nest.then(|| tokio::spawn(kid(cpu, fsync_kb, false)));
         let c = spin(cpu);
@@ -310,7 +328,11 @@ async fn accepted(stream: TcpStream, backend: Option<u16>) {
 
 /// All of `head` then `body`, handed over as a list of two buffers (a vectored
 /// write) as far as the stream takes them.
-async fn write_all_vectored<S: AsyncWrite + Unpin>(stream: &mut S, head: &[u8], body: &[u8]) -> bool {
+async fn write_all_vectored<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    head: &[u8],
+    body: &[u8],
+) -> bool {
     let (mut head, mut body) = (head, body);
     while !head.is_empty() || !body.is_empty() {
         let slices = [std::io::IoSlice::new(head), std::io::IoSlice::new(body)];
@@ -333,8 +355,8 @@ async fn write_all_vectored<S: AsyncWrite + Unpin>(stream: &mut S, head: &[u8], 
 mod tls {
     use std::sync::{Arc, OnceLock};
 
-    use rustls_pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
-    use tokio_rustls::{TlsAcceptor, rustls::ServerConfig};
+    use rustls_pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
+    use tokio_rustls::{rustls::ServerConfig, TlsAcceptor};
 
     pub fn acceptor() -> Option<TlsAcceptor> {
         static ACCEPTOR: OnceLock<Option<TlsAcceptor>> = OnceLock::new();
@@ -420,8 +442,14 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
         }
         let kids = param(path, "kids");
         if kids > 0 {
-            let (cpu, fsync_kb, nest) = (param(path, "kcpu"), param(path, "kfsync"), param(path, "knest") > 0);
-            let handles: Vec<_> = (0..kids).map(|_| tokio::spawn(kid(cpu, fsync_kb, nest))).collect();
+            let (cpu, fsync_kb, nest) = (
+                param(path, "kcpu"),
+                param(path, "kfsync"),
+                param(path, "knest") > 0,
+            );
+            let handles: Vec<_> = (0..kids)
+                .map(|_| tokio::spawn(kid(cpu, fsync_kb, nest)))
+                .collect();
             rec.spawned += kids as u64;
             let waiting = Instant::now();
             for handle in handles {
@@ -453,13 +481,22 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
             }
             rec.wait_blocking += waiting.elapsed().as_nanos() as u64;
         }
-        let (sleep_us, disk_kb, down_us) = (param(path, "wsleep"), param(path, "wdisk"), param(path, "wdown"));
+        let (sleep_us, disk_kb, down_us) = (
+            param(path, "wsleep"),
+            param(path, "wdisk"),
+            param(path, "wdown"),
+        );
         if sleep_us > 0 || disk_kb > 0 || down_us > 0 {
             let free = WORKERS.lock().unwrap().pop();
             if let Some(to) = free {
                 let (reply, answer) = tokio::sync::oneshot::channel();
                 let waiting = Instant::now();
-                let _ = to.send(Job { sleep_us, disk_kb, down_us, reply });
+                let _ = to.send(Job {
+                    sleep_us,
+                    disk_kb,
+                    down_us,
+                    reply,
+                });
                 if let Ok(did) = answer.await {
                     rec.wait_task += waiting.elapsed().as_nanos() as u64;
                     rec.behind = Some(did);
