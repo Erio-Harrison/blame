@@ -46,7 +46,7 @@ sudo ./target/release/blame slow --json --duration 30   # the same as JSON, one 
 ./target/release/blame slow --json-fields      # what the JSON fields mean
 ```
 
-`slow` needs Linux 5.17 or newer (6.0 on arm64) and has only been run on arm64.
+`slow` needs Linux 5.17 or newer (6.0 on arm64).
 Processes built with Go 1.18–1.27, or with tokio 1.48–1.54 and a symbol table,
 are attributed by goroutine or task instead of by thread; `--threads-only`
 turns that off. gRPC calls (plaintext HTTP/2) are shown by method, status and
@@ -178,8 +178,8 @@ the system's libssl, and Python's asyncio, whose calls are counted as
 `tls_no_socket`.
 Not covered yet: TLS other than the above, io_uring, a time breakdown for
 HTTP/2 servers other than grpc-go and tonic (they get latency, method, status
-and trace id), runtimes other than Go and tokio (they are seen thread by
-thread), and x86_64 (written, not run).
+and trace id), and runtimes other than Go and tokio (they are seen thread by
+thread).
 
 (`CARGO_TARGET_DIR` may point elsewhere.) `cargo run` runs the agent as your
 user, which cannot load eBPF programs; either run the built binary with sudo as
