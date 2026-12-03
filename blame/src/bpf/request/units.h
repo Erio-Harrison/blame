@@ -397,10 +397,35 @@ static __always_inline void unit_off(struct carrier *cr, u64 now, u8 why)
 	if (other)
 		return;
 	if ((park && b->source != SRC_SPAWN) || (exact && b->source == SRC_RUNTIME)) {
-		b->off_ns = now;
 		b->off_why = why;
 		b->doing = BIND_OFF;
 		unit_off_note(b, cr, now);
+		/*
+		 * A take can still come in between the look above and here (this
+		 * thread kept off its CPU inside the probe): the taker found the
+		 * unit on, and an off written after it would stand for the rest of
+		 * the request, the unit's later runs and its last leave on the
+		 * other thread unseen (that one finds it off already). So the off
+		 * is written first, with a barrier, and the take looked for after:
+		 * the taker writes taken_ns first and reads off_ns last (unit_on),
+		 * so one of the two sees the other. Taken unseen by the taker: the
+		 * off is taken back, as if the take had been seen above. Seen by it
+		 * (it is 0 again): the taker counted the wait from it.
+		 */
+		__sync_lock_test_and_set(&b->off_ns, now);
+		taken = __sync_fetch_and_add(&b->taken_ns, 0);
+		if (!taken || !cr->self_tid || b->taken_from != cr->self_tid)
+			return;
+		if (__sync_val_compare_and_swap(&b->off_ns, now, 0) == now) {
+			__sync_val_compare_and_swap(&b->doing, BIND_OFF, BIND_RUNNING);
+			if (park && taken > now) {
+				struct req_state *req = bpf_map_lookup_elem(&REQ_TABLE, &b->req_id);
+
+				if (req)
+					__sync_fetch_and_add(&req->park[PARK_QUEUE], taken - now);
+			}
+		}
+		b->taken_ns = 0;
 	}
 }
 
