@@ -14,8 +14,13 @@
 // request's traceparent is passed on. On SIGTERM or
 // SIGINT each role writes one line per request (CLOCK_BOOTTIME ns):
 //
-//	C <trace id> <call start> <call end> <headers>   the front (headers: when
-//	                                                 the response's headers were in)
+//	C <trace id> <call start> <call end> <headers> <handler start> <no earlier>
+//	                                                 the front (headers: when
+//	                                                 the response's headers were in;
+//	                                                 no earlier: when the handler
+//	                                                 before it on its connection
+//	                                                 ended, or the connection was
+//	                                                 taken: the client sent it after)
 //	T <trace id> <handler start> <handler end>       the h2c backend
 //	H <trace id> <headers sent>                      the h2c backend, with hd=
 package main
@@ -24,6 +29,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -64,7 +70,7 @@ type rec struct {
 	kind  byte
 	n     byte
 	trace string
-	v     [3]int64
+	v     [5]int64
 }
 
 var (
@@ -182,6 +188,11 @@ func main() {
 	}
 	logOnSignal(os.Args[4])
 	http.HandleFunc("/c", func(w http.ResponseWriter, r *http.Request) {
+		r0 := boot()
+		// The connection's requests are handled one after the other: no lock.
+		slot := r.Context().Value(connSlot{}).(*int64)
+		from := *slot
+		defer func() { *slot = boot() }()
 		for s0 := boot(); boot()-s0 < int64(param(r, "cpu"))*1000; {
 		}
 		for i := param(r, "alloc"); i > 0; i-- {
@@ -195,9 +206,20 @@ func main() {
 			http.Error(w, err.Error(), 500)
 			return
 		}
-		record('C', traceOf(tp), t0, t1, h)
+		record('C', traceOf(tp), t0, t1, h, r0, from)
 		w.Write([]byte("ok"))
 	})
-	fmt.Fprintln(os.Stderr, http.ListenAndServe("127.0.0.1:"+os.Args[2], nil))
+	// Each connection keeps when its last handler ended (when it was taken,
+	// to begin with): its next request was sent after, its answer flushed
+	// once the handler returned. net/http's connection may read the start of
+	// that request before the handler before it is done.
+	srv := &http.Server{Addr: "127.0.0.1:" + os.Args[2], ConnContext: func(ctx context.Context, _ net.Conn) context.Context {
+		at := boot()
+		return context.WithValue(ctx, connSlot{}, &at)
+	}}
+	fmt.Fprintln(os.Stderr, srv.ListenAndServe())
 	os.Exit(1)
 }
+
+// The context key of a connection's last handler end.
+type connSlot struct{}

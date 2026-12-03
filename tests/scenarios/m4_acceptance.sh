@@ -2022,6 +2022,9 @@ PY
         (( $(val n) > 500 && $(val over) * 1000 <= $(val n) )) \
             && ok "$name: none of it is time the backend took ($(val over) of $(val n) over)" \
             || bad "$name: $(val over) of $(val n) requests counted time the backend took"
+        (( $(val n) > 500 && $(val early) == 0 )) \
+            && ok "$name: no request starts before the client could send it" \
+            || bad "$name: $(val early) of $(val n) requests started before the answer before them on their connection"
         # The connection followed from its preface, every read of it walked
         # to its end, every frame the client handled placed (a handful at
         # most). Counters that are not printed fail: they are not zero.
