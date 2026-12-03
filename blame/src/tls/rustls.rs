@@ -45,7 +45,18 @@ pub fn find(elf: &Elf) -> Result<Option<Rustls>, String> {
             .functions(&["6rustls", "process_new_packets"])
             .is_empty()
         {
-            return Ok(None);
+            // No symbol of rustls: none in the program, or a program without
+            // its symbols (stripped), which still holds the names rustls
+            // logs under. Said then: its connections would be counted as
+            // unread with no word on what holds them.
+            return match contains(elf.image, b"rustls::common_state") {
+                Some(_) => Err(
+                    "rustls in a program without its symbols (stripped): where it hands \
+                     over plaintext cannot be found"
+                        .into(),
+                ),
+                None => Ok(None),
+            };
         }
         return Err(
             "rustls found, but not where 0.23 hands over plaintext: an older rustls, or \

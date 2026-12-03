@@ -25,6 +25,10 @@
  *   64 KiB): a longer response ends at the write that sends its last part,
  *   not at the last byte of that part. Anything else: not looked at (TLS_NO_SOCKET). The
  *   connection object moves after its handshake, so it identifies nothing.
+ * - A request starts where rustls takes its record in, not where the
+ *   program reads it from rustls, which is not seen: one sent right after
+ *   the client's end of the handshake is taken in with it, and what the
+ *   program does before its first read is in the request's time.
  */
 #ifndef BLAME_TLS_RUSTLS_H
 #define BLAME_TLS_RUSTLS_H
