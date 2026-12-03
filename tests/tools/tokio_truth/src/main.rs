@@ -156,10 +156,13 @@ fn spin(us: i64) -> u64 {
 static SYNC_FILES: Mutex<Vec<std::fs::File>> = Mutex::new(Vec::new());
 static SYNC_DIR: Mutex<String> = Mutex::new(String::new());
 
-/// Append `kb` to a file and flush it to disk; the time it took.
-fn write_and_flush(kb: i64) -> u64 {
+/// Append `kb` to a file and flush it to disk: the time it took, and the CPU
+/// it took (in the kernel: on a virtual machine's disk 100 to 250 us for 4
+/// KiB, which the agent counts, rightly, as the task's CPU). On one thread
+/// throughout: nothing in it awaits.
+fn write_and_flush(kb: i64) -> (u64, u64) {
     if kb <= 0 {
-        return 0;
+        return (0, 0);
     }
     let pooled = SYNC_FILES.lock().unwrap().pop();
     let mut file = pooled.unwrap_or_else(|| {
@@ -169,12 +172,15 @@ fn write_and_flush(kb: i64) -> u64 {
         let _ = std::fs::remove_file(&path);
         file
     });
+    let data = vec![b'x'; kb as usize * 1024];
     let start = Instant::now();
-    let _ = file.write_all(&vec![b'x'; kb as usize * 1024]);
+    let cpu = thread_cpu_ns();
+    let _ = file.write_all(&data);
     let _ = file.sync_all();
+    let used = thread_cpu_ns() - cpu;
     let took = start.elapsed().as_nanos() as u64;
     SYNC_FILES.lock().unwrap().push(file);
-    took
+    (took, used)
 }
 
 /// Work for one of the tasks started with the server, and where its answer
@@ -197,7 +203,7 @@ async fn worker(mut jobs: tokio::sync::mpsc::UnboundedReceiver<Job>, backend: Op
         let mut did = [0u64; 3];
         if job.disk_kb > 0 {
             let kb = job.disk_kb;
-            did[0] = tokio::task::spawn_blocking(move || write_and_flush(kb)).await.unwrap_or(0);
+            did[0] = tokio::task::spawn_blocking(move || write_and_flush(kb).0).await.unwrap_or(0);
         }
         if job.sleep_us > 0 {
             let before = Instant::now();
@@ -218,7 +224,9 @@ async fn worker(mut jobs: tokio::sync::mpsc::UnboundedReceiver<Job>, backend: Op
 fn kid(cpu: i64, fsync_kb: i64, nest: bool) -> std::pin::Pin<Box<dyn std::future::Future<Output = (u64, u64, u64)> + Send>> {
     Box::pin(async move {
         let child = nest.then(|| tokio::spawn(kid(cpu, fsync_kb, false)));
-        let mut did = (spin(cpu), write_and_flush(fsync_kb), u64::from(nest));
+        let c = spin(cpu);
+        let (io, in_kernel) = write_and_flush(fsync_kb);
+        let mut did = (c + in_kernel, io, u64::from(nest));
         if let Some(child) = child {
             let (c, io, n) = child.await.unwrap_or_default();
             did = (did.0 + c, did.1 + io, did.2 + n);
@@ -428,7 +436,13 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
         if blocking > 0 {
             let (cpu, fsync_kb) = (param(path, "bcpu"), param(path, "bfsync"));
             let handles: Vec<_> = (0..blocking)
-                .map(|_| tokio::task::spawn_blocking(move || (spin(cpu), write_and_flush(fsync_kb))))
+                .map(|_| {
+                    tokio::task::spawn_blocking(move || {
+                        let c = spin(cpu);
+                        let (io, in_kernel) = write_and_flush(fsync_kb);
+                        (c + in_kernel, io)
+                    })
+                })
                 .collect();
             rec.spawned += blocking as u64;
             let waiting = Instant::now();

@@ -204,7 +204,10 @@ func kid(did *work, mu *sync.Mutex, cpu, fsyncKB int, nest bool) {
 	var io uint64
 	if fsyncKB > 0 {
 		f := syncFiles.Get().(*os.File)
-		io = writeAndSync(f.Fd(), body[:fsyncKB*1024])
+		var inKernel uint64
+		io, inKernel = writeAndSync(f.Fd(), body[:fsyncKB*1024])
+		// The CPU the write and the flush took is the goroutine's too.
+		c += inKernel
 		syncFiles.Put(f)
 	}
 	child.Wait()
