@@ -24,7 +24,8 @@ use crate::{bpf::Skel, runtime::elf::Elf};
 /// The TLS libraries found in a process, and what was found but cannot be read.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Found {
-    pub openssl: Option<openssl::Libssl>,
+    /// Every libssl the process has loaded and that is read.
+    pub openssl: Vec<openssl::Libssl>,
     pub go: Option<go::GoTls>,
     pub rustls: Option<rustls::Rustls>,
     /// For the user: TLS in the process that is not read, and why.
@@ -35,7 +36,7 @@ impl Found {
     /// What the kernel side is told about the process (`PROC_F_*`).
     pub fn flags(&self) -> u8 {
         let mut flags = 0;
-        if self.openssl.is_some() || self.go.is_some() || self.rustls.is_some() {
+        if !self.openssl.is_empty() || self.go.is_some() || self.rustls.is_some() {
             flags |= PROC_F_TLS_READ;
         }
         if self.go.is_some() {
@@ -51,7 +52,7 @@ impl Found {
     /// For the user: what is read, and from where.
     fn note(&self) -> String {
         let mut what = Vec::new();
-        if let Some(lib) = &self.openssl {
+        for lib in &self.openssl {
             what.push(format!("OpenSSL ({})", lib.path));
         }
         if self.go.is_some() {
@@ -67,9 +68,11 @@ impl Found {
 /// The TLS libraries `pid` reads and writes its connections through.
 pub fn find(proc: &Path, pid: u32) -> Found {
     let mut found = Found::default();
-    match openssl::libssl(proc, pid) {
-        Ok(libssl) => found.openssl = libssl,
-        Err(why) => found.unread.push(why),
+    for libssl in openssl::libssls(proc, pid) {
+        match libssl {
+            Ok(libssl) => found.openssl.push(libssl),
+            Err(why) => found.unread.push(why),
+        }
     }
     let Ok(image) = std::fs::read(proc.join(pid.to_string()).join("exe")) else {
         return found;
@@ -98,16 +101,16 @@ pub fn attach(skel: &Skel, pid: u32, found: &Found) -> Result<Option<(String, Ve
     }
     let mut links = Vec::new();
     let progs = &skel.progs;
-    let libssl = found.openssl.as_ref().map(|lib| {
-        let file = lib.file.clone();
+    for lib in &found.openssl {
+        use openssl::SslFn;
+
+        let file = &lib.file;
         // Every process (no `--pid`): the probes go on the file once, for
         // whichever process runs it, not on each process in turn.
         let everywhere = shared::everywhere();
-        let there = everywhere && shared::has_probes(Path::new(&file));
-        (lib, file, everywhere, there)
-    });
-    if let Some((lib, file, everywhere, false)) = &libssl {
-        use openssl::SslFn;
+        if everywhere && shared::has_probes(Path::new(file)) {
+            continue;
+        }
 
         // A server that starts workers as it goes (Apache, a PHP or Python
         // server that replaces them) has connections on a new one at once,
@@ -118,7 +121,7 @@ pub fn attach(skel: &Skel, pid: u32, found: &Found) -> Result<Option<(String, Ve
         // containers of one image) gets them twice, which does no harm: at
         // a call's entry the second writes what the first did, at its
         // return the second finds the call taken.
-        let target = if *everywhere { -1 } else { pid as i32 };
+        let target = if everywhere { -1 } else { pid as i32 };
         let mut at = |program: &ProgramMut<'_>, ret: bool, file: &Path, offset: u64, what: &str| {
             let offset = usize::try_from(offset).context("probe offset")?;
             let link = program
@@ -157,9 +160,9 @@ pub fn attach(skel: &Skel, pid: u32, found: &Found) -> Result<Option<(String, Ve
                 at(program, *ret, Path::new(file), *offset, f.name())?;
             }
         }
-    }
-    if let Some((_, file, true, false)) = &libssl {
-        shared::got_probes(Path::new(file));
+        if everywhere {
+            shared::got_probes(Path::new(file));
+        }
     }
     let mut at = |program: &ProgramMut<'_>, ret: bool, file: &Path, offset: u64, what: &str| {
         let offset = usize::try_from(offset).context("probe offset")?;
