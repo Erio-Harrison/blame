@@ -56,6 +56,8 @@ server's, and its CPU plus run-queue time not below, by more than 100 us or
   resets        requests reported as reset, by either side
   timeouts      calls the client gave up on (CLIENT_LOG: `X <trace id> <path>` lines;
                 counted only where the agent could know the trace id)
+  unhandled_given_up  reported calls the client gave up on that the server
+                never handled: they cannot be joined
   late_calls    joined calls whose handler started after the agent was
                 attached (GRPC_ATTACHED_NS, CLOCK_BOOTTIME ns: when the test saw
                 it say so, so no earlier than it was); 0 without it
@@ -185,6 +187,8 @@ def main():
     late_calls = late_no_trace = read_after_end = 0
     found = int(os.environ.get("GRPC_FOUND_NS", "0"))
     before_found = found_wait = answered_after = statuses_after = 0
+    handled = {t for t, *_ in served}
+    unhandled_given_up = sum(1 for t in given_up if t in by_trace and t not in handled)
     for trace, path in given_up.items():
         k = by_trace.get(trace)
         if k is None:
@@ -297,7 +301,7 @@ def main():
         f" before_us={before_sum // max(handler_timed, 1) // 1000} after_us={after_sum // max(handler_timed, 1) // 1000}"
         f" lead_p50_us={pctl(leads, 50) // 1000} lead_p99_us={pctl(leads, 99) // 1000}"
         f" unnamed_followed={unnamed_followed} timed={timed} resets={resets}"
-        f" timeouts={timeouts} timeout_ok={timeout_ok} late_calls={late_calls} late_no_trace={late_no_trace} read_after_end={read_after_end}"
+        f" timeouts={timeouts} timeout_ok={timeout_ok} unhandled_given_up={unhandled_given_up} late_calls={late_calls} late_no_trace={late_no_trace} read_after_end={read_after_end}"
         f" before_found={before_found} found_wait={found_wait} answered_after={answered_after} statuses_after={statuses_after}"
         f" m_paths={len(methods)} m_calls_ok={m_calls_ok} m_ends_ok={m_ends_ok} m_listed_ok={m_listed_ok}"
     )

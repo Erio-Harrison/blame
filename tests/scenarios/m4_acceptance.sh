@@ -1400,10 +1400,13 @@ if [[ -n "${GO_CMD:=${GO:-$(command -v go || true)}}" ]] \
     go_late_checks() {
         # Not joined: the calls in flight when the probes were attached, whose
         # headers were read before. 32 streams are in flight at a time; three
-        # times that is allowed, whatever the number of calls.
-        (( $(gval reported) > 1000 && $(gval reported) - $(gval joined) <= 96 )) \
-            && ok "$1: calls on connections older than the agent are reported ($(gval reported), $(minus "$(gval reported)" "$(gval joined)") from before the probes)" \
-            || bad "$1: reported=$(gval reported) joined=$(gval joined)"
+        # times that is allowed, whatever the number of calls. Not counted
+        # among them: calls the client gave up on before the server handled
+        # them, which no handler's record joins (50 to 60 a run, all through it).
+        local before=$(( $(gval reported) - $(gval joined) - $(gval unhandled_given_up) ))
+        (( $(gval reported) > 1000 && before <= 96 )) \
+            && ok "$1: calls on connections older than the agent are reported ($(gval reported), $before from before the probes, $(gval unhandled_given_up) given up on before a handler ran)" \
+            || bad "$1: reported=$(gval reported) joined=$(gval joined) given up on unhandled=$(gval unhandled_given_up)"
         (( $(gval paths) * 100 >= $(gval joined) * 99 && $(gval path_ok) == $(gval paths) )) \
             && ok "$1: nearly all get their method ($(gval paths) of $(gval joined)), none a wrong one" \
             || bad "$1: paths=$(gval paths) path_ok=$(gval path_ok) of $(gval joined)"
