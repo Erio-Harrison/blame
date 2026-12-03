@@ -600,9 +600,10 @@ enum counter {
 	 */
 	H2C_UNSYNCED = 41,
 	/*
-	 * Frames such a client handled whose arrival was not known (the read
-	 * that brought them was not walked): the wait it ends is cut at the
-	 * read's latest arrival, short of the frame's own.
+	 * Frames such a client handled whose arrival was not known: the read
+	 * that brought them was not walked, or more than H2C_ARR arrivals came
+	 * after theirs, or it came before the connection was followed. The
+	 * wait it ends is cut at a later arrival, short of the frame's own.
 	 */
 	H2C_UNPLACED = 42,
 	/* Client connections followed so (request/h2c.h). */

@@ -17,7 +17,9 @@
  * such frames to the next DATA, HEADERS or CONTINUATION, so it is never
  * before theirs. A read that is not walked to its end leaves its frames'
  * places unknown; they are cut at the socket's latest arrival, never at an
- * older frame's.
+ * older frame's. A frame whose arrival is no longer kept (H2C_ARR) is cut
+ * at the earliest one that is, which came after it; both are counted
+ * (H2C_UNPLACED).
  */
 #ifndef BLAME_REQUEST_H2C_H
 #define BLAME_REQUEST_H2C_H
@@ -35,22 +37,54 @@ static __always_inline void h2c_arrived(u64 sk, u64 now)
 		h->first_ns = now;
 	i = h->arr_i++ % H2C_ARR;
 	if (i < H2C_ARR) {
+		/* The one written over reached this far: the bytes up to it lose their arrival. */
+		if (h->arr_i > H2C_ARR)
+			h->known_from = h->arr_seq[i];
 		h->arr_t[i] = now;
 		h->arr_seq[i] = BPF_CORE_READ(tp, rcv_nxt);
 	}
 }
 
-/* The arrival that brought the byte before `end` in the byte stream (0: not kept any more). */
-static __always_inline u64 h2c_arrival(const struct h2c *h, u32 end)
+/* The arrival `back` before the latest one kept (`back` < kept ones). */
+static __always_inline u32 h2c_back(const struct h2c *h, u32 back)
 {
-	u64 best = 0;
+	return (h->arr_i - 1 - back) % H2C_ARR;
+}
 
+/*
+ * When the byte before `end` in the byte stream arrived: the first arrival
+ * that reached past it. 0 if none kept did. `*known`: whether that is so,
+ * or only the first kept arrival, which is no earlier (the byte came before
+ * the connection was followed, or more than H2C_ARR arrivals ago).
+ */
+static __always_inline u64 h2c_arrival(const struct h2c *h, u32 end, bool *known)
+{
+	u32 kept = h->arr_i < H2C_ARR ? h->arr_i : H2C_ARR, lo = 0, hi = kept, i;
+
+	*known = false;
+	/* Arrivals from the latest back reach less and less far: the last one back that reaches `end`. */
+	i = h2c_back(h, 0);
+	if (!kept || i >= H2C_ARR || (s32)(h->arr_seq[i] - end) < 0)
+		return 0;
+	/* Reaching: back < lo + 1; not reaching or not kept: back >= hi. */
+	lo = 1;
 #pragma unroll
-	for (int i = 0; i < H2C_ARR; i++) {
-		if (h->arr_t[i] && (s32)(h->arr_seq[i] - end) >= 0 && (!best || h->arr_t[i] < best))
-			best = h->arr_t[i];
+	for (int step = 0; step < H2C_ARR_STEPS; step++) {
+		u32 mid = (lo + hi) / 2;
+		bool reaches;
+
+		i = h2c_back(h, mid);
+		reaches = i < H2C_ARR && (s32)(h->arr_seq[i] - end) >= 0;
+		if (lo < hi && reaches)
+			lo = mid + 1;
+		else if (lo < hi)
+			hi = mid;
 	}
-	return best;
+	i = h2c_back(h, lo - 1);
+	if (i >= H2C_ARR)
+		return 0;
+	*known = (s32)(end - h->known_from) > 0;
+	return h->arr_t[i];
 }
 
 struct h2c_walk {
@@ -68,6 +102,8 @@ struct h2c_walk {
 	u8 gap;
 	u8 record;
 	u8 ok;
+	/* Bytes of a frame header the read ends in (record only). */
+	u8 tail;
 };
 
 static __always_inline void h2c_place(struct h2c_walk *w, u32 sid, u32 end)
@@ -80,41 +116,78 @@ static __always_inline void h2c_place(struct h2c_walk *w, u32 sid, u32 end)
 	bpf_map_update_elem(&H2C_STREAMS, &key, &place, BPF_ANY);
 }
 
+/*
+ * The length of the frame whose header is `hdr`; -1 if it is not one: an
+ * unknown type, the reserved bit set, longer than any peer may send.
+ */
+static __always_inline s32 h2c_flen(const u8 *hdr)
+{
+	u32 flen = (u32)hdr[0] << 16 | (u32)hdr[1] << 8 | hdr[2];
+
+	if (hdr[3] > 9 || hdr[5] & 0x80 || flen > (1 << 20))
+		return -1;
+	return flen;
+}
+
+/*
+ * The frame with header `hdr` from `fstart` to `fend` in the byte stream,
+ * placed if its stream's: DATA, HEADERS or CONTINUATION (a header block
+ * ends with its last CONTINUATION).
+ */
+static __always_inline void h2c_frame(struct h2c_walk *w, const u8 *hdr, u32 fstart, u32 fend)
+{
+	if (!w->record)
+		return;
+	if (hdr[3] == 0 || hdr[3] == 1 || hdr[3] == 9) {
+		if (w->last && w->gap)
+			h2c_place(w, w->last_sid, fstart);
+		w->last_sid = ((u32)hdr[5] << 24 | (u32)hdr[6] << 16 | (u32)hdr[7] << 8 | hdr[8]) & 0x7fffffff;
+		w->last = 1;
+		w->gap = 0;
+		h2c_place(w, w->last_sid, fend);
+	} else if (w->last) {
+		w->gap = 1;
+	}
+}
+
 /* One frame header at walk->off: the frame, placed if asked; 1 = stop. */
 static long h2c_step(u32 i, void *ctx)
 {
 	struct h2c_walk *w = ctx;
 	u8 hdr[9];
-	u32 flen, end;
+	s32 flen;
+	u32 end;
 
 	if (w->off == w->len) {
 		w->ok = 1;
 		return 1;
 	}
-	if (w->off + 9 > w->len || bpf_probe_read_user(hdr, 9, (void *)(w->base + w->off)))
+	if (w->off + 9 > w->len) {
+		/* In step, the read ends in a header: the next one has the rest. */
+		if (w->record) {
+			w->tail = w->len - w->off;
+			w->ok = 1;
+		}
 		return 1;
-	flen = (u32)hdr[0] << 16 | (u32)hdr[1] << 8 | hdr[2];
-	if (hdr[3] > 9 || flen > (1 << 20))
+	}
+	if (bpf_probe_read_user(hdr, 9, (void *)(w->base + w->off)))
+		return 1;
+	flen = h2c_flen(hdr);
+	if (flen < 0)
 		return 1;
 	end = w->off + 9 + flen;
-	if (w->record) {
-		/* DATA, HEADERS or CONTINUATION: a header block ends with its last CONTINUATION. */
-		if (hdr[3] == 0 || hdr[3] == 1 || hdr[3] == 9) {
-			if (w->last && w->gap)
-				h2c_place(w, w->last_sid, w->start + w->off);
-			w->last_sid = ((u32)hdr[5] << 24 | (u32)hdr[6] << 16 | (u32)hdr[7] << 8 | hdr[8]) &
-				      0x7fffffff;
-			w->last = 1;
-			w->gap = 0;
-			h2c_place(w, w->last_sid, w->start + end);
-		} else if (w->last) {
-			w->gap = 1;
-		}
-	}
+	h2c_frame(w, hdr, w->start + w->off, w->start + end);
 	if (end >= w->len) {
-		/* The frame goes on into the next read (or ends this one exactly). */
+		/*
+		 * The frame goes on into the next read (or ends this one
+		 * exactly). Out of step, only a read that ends with a frame is
+		 * taken to begin with one: a length read from the middle of a
+		 * frame reaches past the read's end all too easily.
+		 */
 		if (end == w->len)
 			w->done = end;
+		else if (!w->record)
+			return 1;
 		w->off = end;
 		w->ok = 1;
 		return 1;
@@ -125,9 +198,42 @@ static long h2c_step(u32 i, void *ctx)
 }
 
 /*
+ * The read begins with the rest of a frame header the read before ended
+ * in: that frame, and where in this read it ends (w->off). 0 = not read.
+ */
+static __always_inline bool h2c_header_rest(struct h2c_walk *w, const struct h2c *h)
+{
+	u64 rest = 0, part, low;
+	u32 n = h->part_n, need = 9 - n;
+	u8 hdr[9];
+	s32 flen;
+
+	if (n < 1 || n > 8 || need > w->len || bpf_probe_read_user(&rest, need & 0xf, (void *)w->base))
+		return false;
+	/* Bytes in order, little-endian: the first n from part, the rest from rest. */
+	__builtin_memcpy(&part, h->part, 8);
+	if (n == 8) {
+		low = part;
+		hdr[8] = rest;
+	} else {
+		low = (part & ((1ULL << (8 * n)) - 1)) | rest << (8 * n);
+		hdr[8] = rest >> (8 * (8 - n));
+	}
+	__builtin_memcpy(hdr, &low, 8);
+	flen = h2c_flen(hdr);
+	if (flen < 0)
+		return false;
+	h2c_frame(w, hdr, w->start - n, w->start + need + flen);
+	w->off = need + flen;
+	if (w->off <= w->len)
+		w->done = w->off;
+	return true;
+}
+
+/*
  * The reader read `len` bytes at `base` from `sk`. Out of step (attached late,
- * or a frame header split between reads), a read is taken as starting with a
- * frame only if its frames chain to its end.
+ * a read not seen), a read is taken as starting with a frame only if its
+ * frames chain to its very end.
  */
 static __always_inline void h2c_read(u64 sk, u64 base, u32 len)
 {
@@ -162,11 +268,27 @@ static __always_inline void h2c_read(u64 sk, u64 base, u32 len)
 	w.gen = h->gen;
 	w.last = h->last;
 	w.last_sid = h->last_sid;
-	bpf_loop(H2C_FRAMES, h2c_step, &w, 0);
+	if (h->synced && h->part_n && !h2c_header_rest(&w, h))
+		goto unplaced;
+	if (w.off < len)
+		bpf_loop(H2C_FRAMES, h2c_step, &w, 0);
+	else
+		w.ok = 1;
 	if (!w.ok)
 		goto unplaced;
 	if (w.last && w.gap)
 		h2c_place(&w, w.last_sid, w.start + w.done);
+	h->part_n = 0;
+	if (w.tail) {
+		u64 end8, part;
+
+		/* The read's last 8 bytes, of which the last `tail` (a read this short is as one out of step). */
+		if (w.tail > 8 || len < 8 || bpf_probe_read_user(&end8, 8, (void *)(base + len - 8)))
+			goto unplaced;
+		part = end8 >> (8 * (8 - w.tail));
+		__builtin_memcpy(h->part, &part, 8);
+		h->part_n = w.tail;
+	}
 	h->synced = 1;
 	h->skip = w.off > len ? w.off - len : 0;
 	h->last = w.last;
@@ -179,6 +301,7 @@ unplaced:
 	 */
 	h->synced = 0;
 	h->last = 0;
+	h->part_n = 0;
 	h->gen++;
 	bump(H2C_UNSYNCED);
 }
@@ -193,6 +316,7 @@ static __always_inline void h2c_unread(u64 sk)
 	h->first_ns = 0;
 	h->synced = 0;
 	h->last = 0;
+	h->part_n = 0;
 	h->gen++;
 	bump(H2C_UNSYNCED);
 }
@@ -209,7 +333,15 @@ static __always_inline void h2c_new(u64 sk, bool synced, u64 how)
 
 	if (!h)
 		return;
-	__builtin_memset(h, 0, sizeof(*h));
+	/* Too big to clear as a whole; arrivals past arr_i are not looked at. */
+	h->arr_i = 0;
+	h->skip = 0;
+	h->last = 0;
+	h->part_n = 0;
+	h->last_sid = 0;
+	h->first_ns = 0;
+	/* What came before is not followed. */
+	h->known_from = BPF_CORE_READ((struct tcp_sock *)sk, rcv_nxt);
 	h->synced = synced;
 	h->gen = bpf_get_prandom_u32();
 	if (!bpf_map_update_elem(&H2C_CONNS, &sk, h, how))
@@ -243,16 +375,17 @@ static __always_inline void h2c_handle(const struct unit_key *reader, u64 sk, u3
 	struct unit_path *p = path_of(reader, false);
 	struct h2c_key key = { .sk = sk, .sid = sid };
 	struct h2c_place *place;
+	bool known = false;
 	u64 at = 0;
 
 	place = h ? bpf_map_lookup_elem(&H2C_STREAMS, &key) : NULL;
 	if (h && place && place->gen == h->gen)
-		at = h2c_arrival(h, place->end);
-	if (!at) {
-		/* Not known: the socket's latest arrival, which is no earlier than the frame's. */
-		at = sk_arrived(sk);
+		at = h2c_arrival(h, place->end, &known);
+	if (!known)
 		bump(H2C_UNPLACED);
-	}
+	/* Not known: the socket's latest arrival, which is no earlier than the frame's. */
+	if (!at)
+		at = sk_arrived(sk);
 	if (p)
 		p->data_clip = at;
 	/* First seen: followed from its next reads on. */

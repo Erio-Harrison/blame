@@ -2029,6 +2029,15 @@ PY
         followed=$(kernel_counter "$WORK/h_$name.log" h2c_followed)
         unsynced=$(kernel_counter "$WORK/h_$name.log" h2c_unsynced)
         unplaced=$(kernel_counter "$WORK/h_$name.log" h2c_unplaced)
+        if [[ -n "${H2_PAST_KEPT:-}" ]]; then
+            # More arrivals come after a frame's than are kept: those frames
+            # are counted, not given a later arrival as if it were theirs.
+            isnum "$followed" && isnum "$unsynced" && isnum "$unplaced" \
+                && (( followed > 0 && unsynced == 0 && unplaced * 100 > $(val n) )) \
+                && ok "$name: frames whose arrival is no longer kept are counted (h2c_unplaced=$unplaced of $(val n) requests)" \
+                || bad "$name: h2c_followed=${followed:-none} h2c_unsynced=${unsynced:-none} h2c_unplaced=${unplaced:-none} of $(val n) requests (wanted many counted)"
+            return
+        fi
         isnum "$followed" && isnum "$unsynced" && isnum "$unplaced" \
             && (( followed > 0 && unsynced == 0 && unplaced * 100 <= $(val n) )) \
             && ok "$name: every frame's arrival is known (h2c_followed=$followed h2c_unplaced=$unplaced)" \
@@ -2043,6 +2052,11 @@ PY
         # its body: a read of the connection brings the frames of a hundred
         # streams and more, the body of each in a later read than its headers.
         h2_case h2-http-many http net/http 1 128 "/c?cpu=50&d=500&hd=3000" "" -- "$WORK/h2_front" back
+        # 512 in flight: by the time the reader handles a frame, more than
+        # the 256 arrivals a connection keeps came after it (128 in flight:
+        # up to 195 did). With 16 kept, 80% of the frames above were so, and
+        # were given a later arrival without a word.
+        H2_PAST_KEPT=1 h2_case h2-http-past-kept http net/http 1 240 "/c?cpu=50&d=500&hd=3000" "" -- "$WORK/h2_front" back
         # Four scheduler threads on two CPUs: the goroutine reading the
         # connection is on another thread when it handles a frame than
         # when it read it, a quarter of the time. (Told by its thread's last
