@@ -13,13 +13,21 @@ Prints key=value:
   waker_us      mean parked_waker_cpu_ns, late_us: mean parked_late_ns,
                 gc_us: mean parked_waker_gc_ns
   explained_pct (waker + late + gc) / after, in total
-  over          requests where waker + late + gc is more than the call less the
-                handler, 50 us of slack: time counted that was the backend's.
+  over          requests where waker + late + gc is more than the request
+                less the backend's handler, 50 us of slack: time counted that
+                was the backend's. The request from no earlier than the
+                front's handler before it on its connection ended: what the
+                front did before the call is the request's too, and net/http
+                takes the start of the next request in while it is still
+                ending the one before (it waits there for its background
+                reader, which may wait for a CPU).
                 When the backend sent the headers first (an H line), the
-                body later: more than the call took to reach the handler,
+                body later: more than the request took to reach the handler,
                 from the headers' sending to when the front had them, and
                 from the later of that and the handler's end to the call's
                 end.
+  early         requests blame started before that: before the client could
+                have sent them (a newer front only).
 
 What `over` cannot see: time put in the wrong place while the total stays
 within those bounds. The backend stamps the headers' and the handler's end
@@ -33,10 +41,14 @@ import sys
 
 front_log, back_log, agent_log = sys.argv[1:4]
 front = {}
+bound = {}
 for line in open(front_log):
     f = line.split()
     if f and f[0] == "C":
-        front[f[1]] = (int(f[2]), int(f[3]), int(f[4]) if len(f) > 4 else 0)
+        # The request's start, no earlier than this (an older front: its call's).
+        front[f[1]] = (int(f[6]) if len(f) > 6 else int(f[2]), int(f[3]), int(f[4]) if len(f) > 4 else 0)
+        if len(f) > 6:
+            bound[f[1]] = int(f[6])
 back = {}
 headers = {}
 for line in open(back_log):
@@ -48,7 +60,7 @@ for line in open(back_log):
         # grpc_go_truth's server: T trace method status goroutine start end ...;
         # the h2c backend: T trace start end.
         back[f[1]] = (int(f[2]), int(f[3])) if len(f) == 4 else (int(f[5]), int(f[6]))
-n = after = waker = late = gc = over = 0
+n = after = waker = late = gc = over = early = 0
 for line in open(agent_log, errors="replace"):
     if not line.startswith("req "):
         continue
@@ -74,7 +86,8 @@ for line in open(agent_log, errors="replace"):
     else:
         allowed = (c1 - c0) - (b1 - b0)
     over += w + l + g > allowed + 50_000
+    early += t in bound and d.get("start_ns", bound[t]) < bound[t]
 if not n:
     sys.exit("no request joined")
 print(f"calls={len(front)} n={n} after_us={after // n // 1000} waker_us={waker // n // 1000} late_us={late // n // 1000} "
-      f"gc_us={gc // n // 1000} explained_pct={100 * (waker + late + gc) / max(after, 1):.1f} over={over}")
+      f"gc_us={gc // n // 1000} explained_pct={100 * (waker + late + gc) / max(after, 1):.1f} over={over} early={early}")
