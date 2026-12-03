@@ -13,7 +13,8 @@
 //	T <trace id> <method path> <status> <goroutine> <start> <end> <cpu ns> <client port> <stream>
 //
 // The trace id is from the call's traceparent header; start and end are when
-// the handler ran (CLOCK_BOOTTIME ns); cpu is how long it computed; the
+// the handler ran (CLOCK_BOOTTIME ns); cpu is the CPU its threads took to
+// compute (by the thread's CPU clock); the
 // stream is the call's HTTP/2 stream id on the connection from that port.
 // And one line per call whose headers it read, handled or not (a call the
 // client gave up on may never reach a handler), with when it read them
@@ -74,26 +75,34 @@ func goid() uint64 {
 	return id
 }
 
-// Compute for `us` microseconds; the time it computed. A gap between two
-// readings of the clock is time the goroutine was not running (the garbage
-// collector preempts it in a spin, and it waits milliseconds for a thread
-// when all are busy): left out, as in go_truth, and the spin goes on until
-// it has computed its time.
+// Compute for `us` microseconds of the thread's CPU, as the kernel counts
+// it; the CPU it took. On one thread throughout (locked to it), so that the
+// thread's CPU clock is the goroutine's: preempted (the garbage collector
+// takes it off now and then), the goroutine leaves the thread asleep, not
+// running another goroutine. Not by the wall clock with its gaps left out:
+// on a virtual machine the host takes the CPU from under a running thread
+// for 100 to 400 us at a time, which the kernel (and so the agent, and Go's
+// own tracer) counts as the thread's, and those gaps were left out with the
+// waits for a thread (the CPU 3% short over a run, 5% of calls out of bounds).
 func spin(us int) int64 {
 	if us <= 0 {
 		return 0
 	}
-	want := time.Duration(us) * time.Microsecond
-	var done time.Duration
-	last := time.Now()
-	for done < want {
-		now := time.Now()
-		if d := now.Sub(last); d < 100*time.Microsecond {
-			done += d
-		}
-		last = now
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	want := int64(us) * 1000
+	start := threadCPU()
+	for threadCPU()-start < want {
 	}
-	return int64(done)
+	return threadCPU() - start
+}
+
+// The current thread's CPU time, in ns: no call into the scheduler, which a
+// spin must not make.
+func threadCPU() int64 {
+	var ts syscall.Timespec
+	syscall.RawSyscall(syscall.SYS_CLOCK_GETTIME, 3 /* CLOCK_THREAD_CPUTIME_ID */, uintptr(unsafe.Pointer(&ts)), 0)
+	return ts.Nano()
 }
 
 func trace(ctx context.Context) string {
@@ -281,9 +290,9 @@ func main() {
 	go func() {
 		<-stop
 		mu.Lock()
-		// The CPU figures below are how long handlers spun by the clock, not
-		// what the kernel counted for their threads (grpc_check.py).
-		os.WriteFile(os.Args[2], append([]byte("C spin\n"), out.Bytes()...), 0o644)
+		// The CPU figures are what the kernel counted for the threads, with
+		// the interrupts taken on them (grpc_check.py).
+		os.WriteFile(os.Args[2], out.Bytes(), 0o644)
 		os.Exit(0)
 	}()
 	s.Serve(lis)
