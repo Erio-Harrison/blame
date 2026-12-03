@@ -636,6 +636,8 @@ struct listen_key {
 struct wake_ctx {
 	u64 sk;
 	u8 state;
+	/* Timers expiring on the CPU, one inside another (request/wake.h). */
+	u8 timers;
 };
 
 /* Connections, keyed by the address of their struct sock. */
