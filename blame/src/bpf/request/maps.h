@@ -897,7 +897,14 @@ struct {
  * stream they reached, and where its frames are, to tell when each
  * stream's data arrived.
  */
-#define H2C_ARR 16
+/*
+ * Arrivals kept: a frame's is known while fewer than this many came after
+ * it, which grows with the streams answered at once (128 in flight: up to
+ * 195 by the time the reader handled a frame, in the acceptance test). A
+ * power of two: the ring is searched by halving (h2c_arrival).
+ */
+#define H2C_ARR 256
+#define H2C_ARR_STEPS 9
 #define H2C_FRAMES 4096
 
 struct h2c {
@@ -910,9 +917,17 @@ struct h2c {
 	u8 synced;
 	/* The walk's last DATA/HEADERS/CONTINUATION frame so far was of stream last_sid. */
 	u8 last;
-	u8 _pad[2];
+	/* The first part_n bytes of a frame header the last read ended in. */
+	u8 part_n;
+	u8 _pad;
+	u8 part[8];
 	u32 last_sid;
-	u32 _pad2;
+	/*
+	 * How far into the byte stream arrivals are no longer known: those up
+	 * to here came before the connection was followed, or were written
+	 * over by later ones.
+	 */
+	u32 known_from;
 	/*
 	 * Bumped by every read whose frames were not all placed: a stream's
 	 * place from before it may be older than its frame that read brought.
@@ -925,7 +940,8 @@ struct h2c {
 
 struct {
 	__uint(type, BPF_MAP_TYPE_LRU_HASH);
-	__uint(max_entries, 4096);
+	/* A client has few: each carries many streams. 3 KB each. */
+	__uint(max_entries, 1024);
 	__type(key, u64);
 	__type(value, struct h2c);
 } H2C_CONNS SEC(".maps");

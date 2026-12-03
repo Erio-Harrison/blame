@@ -150,7 +150,12 @@ static __always_inline void path_read(const struct carrier *cr, u64 sk)
 
 	if (!(cr->rt.flags & PROC_F_PARK) || !unit_moves(&cr->unit))
 		return;
-	p = path_of(&cr->unit, false);
+	/*
+	 * The reader of an HTTP/2 client connection (request/h2c.h) has one
+	 * from its first read: it may hand on frames of many streams before it
+	 * ever waits, its first read late with answers that piled up.
+	 */
+	p = path_of(&cr->unit, !!bpf_map_lookup_elem(&H2C_CONNS, &sk));
 	if (!p)
 		return;
 	p->rd_sk = sk;
