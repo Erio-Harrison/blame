@@ -81,7 +81,8 @@ const (
 	recBehind = 7
 	// Says of the whole log: its CPU figures are how long the handlers
 	// spun, by the clock, not what the kernel counted for their threads
-	// (which has the interrupts their CPUs handled meanwhile in it).
+	// (which has the interrupts their CPUs handled meanwhile in it). No
+	// longer written: the spins are timed by the threads' CPU clocks.
 	recCPUSpin = 8
 	fDown      = 8
 )
@@ -372,33 +373,35 @@ func param(r *http.Request, name string) int {
 	return v
 }
 
-// Compute for `us` microseconds without a system call; the time it computed.
-//
-// A gap between two readings of the clock is time the goroutine was not
-// running: the garbage collector preempts goroutines in the middle of a spin,
-// and one waits milliseconds for a thread again when all are busy. Counted as
-// computing (as it was: the wall time of the spin), that made the server's
-// total 5-10% more than the CPU its requests had. The gap is left out, and the
-// spin goes on until it has computed its time.
+// Compute for `us` microseconds of the thread's CPU, as the kernel counts
+// it; the CPU it took. On one thread throughout (locked to it), so that the
+// thread's CPU clock is the goroutine's: preempted (the garbage collector
+// takes goroutines off in the middle of a spin), the goroutine leaves the
+// thread asleep, not running another goroutine. Not by the wall clock with
+// its gaps left out: on a virtual machine the host takes the CPU from under
+// a running thread for 100 to 400 us at a time, which the kernel (and so the
+// agent, and Go's own tracer) counts as the thread's, and those gaps were
+// left out with the waits for a thread.
 func spin(us int) uint64 {
 	if us <= 0 {
 		return 0
 	}
-	want := time.Duration(us) * time.Microsecond
-	var done time.Duration
-	last := time.Now()
-	for done < want {
-		now := time.Now()
-		if d := now.Sub(last); d < spinGap {
-			done += d
-		}
-		last = now
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	want := int64(us) * 1000
+	start := threadCPU()
+	for threadCPU()-start < want {
 	}
-	return uint64(done)
+	return uint64(threadCPU() - start)
 }
 
-// Longer than an interrupt takes, shorter than any wait for a thread.
-const spinGap = 100 * time.Microsecond
+// The current thread's CPU time, in ns: no call into the scheduler, which a
+// spin must not make.
+func threadCPU() int64 {
+	var ts syscall.Timespec
+	syscall.RawSyscall(syscall.SYS_CLOCK_GETTIME, clockThreadCPU, uintptr(unsafe.Pointer(&ts)), 0)
+	return ts.Nano()
+}
 
 // Where alloc= keeps its last pieces, so the compiler cannot drop them.
 var allocSink atomic.Pointer[[][]byte]
@@ -574,7 +577,6 @@ func main() {
 		}
 		connsMu.Unlock()
 		var out bytes.Buffer
-		binary.Write(&out, binary.LittleEndian, rec{Type: recCPUSpin})
 		binary.Write(&out, binary.LittleEndian, logRecs)
 		os.WriteFile(os.Args[2], out.Bytes(), 0o644)
 		os.Exit(0)
