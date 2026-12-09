@@ -130,8 +130,13 @@ fn integer(buf: &[u8], prefix_bits: u8) -> Result<(usize, usize), Broken> {
 type Entry = (Option<Box<[u8]>>, Box<[u8]>);
 
 /// Entries a decoder that started mid-connection keeps: far more than a
-/// table of any usual size holds.
+/// table of any usual size holds. They are also kept to the bytes of the
+/// largest table the encoder may use (`Decoder::joining_limit`).
 const JOINING_ENTRIES: usize = 4096;
+
+fn entry_cost((name, value): &Entry) -> usize {
+    name.as_ref().map_or(0, |name| name.len()) + value.len() + ENTRY_OVERHEAD
+}
 
 pub struct Decoder {
     /// Newest first.
@@ -143,6 +148,10 @@ pub struct Decoder {
     /// Started mid-connection: entries older than `table`'s exist and are
     /// not known.
     joining: bool,
+    /// While joining: the most the real table can hold, as far as is known
+    /// (the largest allowed, until the encoder says a size). An entry
+    /// beyond that many bytes of newer ones is in no real table.
+    joining_limit: usize,
     /// Scratch for Huffman-decoded strings.
     name: Vec<u8>,
     value: Vec<u8>,
@@ -156,6 +165,7 @@ impl Decoder {
             max_size: TABLE_DEFAULT,
             max_allowed: max_allowed.max(TABLE_DEFAULT),
             joining: false,
+            joining_limit: max_allowed.max(TABLE_DEFAULT),
             name: Vec::new(),
             value: Vec::new(),
         }
@@ -173,9 +183,7 @@ impl Decoder {
     fn evict_to(&mut self, limit: usize) {
         while self.size > limit {
             match self.table.pop_back() {
-                Some((name, value)) => {
-                    self.size -= name.map_or(0, |name| name.len()) + value.len() + ENTRY_OVERHEAD;
-                }
+                Some(old) => self.size -= entry_cost(&old),
                 None => break,
             }
         }
@@ -183,9 +191,20 @@ impl Decoder {
 
     fn insert(&mut self, name: Option<&[u8]>, value: &[u8]) {
         if self.joining {
-            // The real table's size is not known: keep everything recent.
+            // The real table's size is not known: keep everything recent
+            // that the largest it can be would hold. A name that is not
+            // known counts for nothing, so no entry goes too early. (By
+            // their number alone, 4096 values of 8 KB each were kept for
+            // every connection: 180 MiB for six.)
+            let cost = name.map_or(0, <[u8]>::len) + value.len() + ENTRY_OVERHEAD;
             self.table.push_front((name.map(Into::into), value.into()));
-            self.table.truncate(JOINING_ENTRIES);
+            self.size += cost;
+            while self.table.len() > JOINING_ENTRIES {
+                if let Some(old) = self.table.pop_back() {
+                    self.size -= entry_cost(&old);
+                }
+            }
+            self.evict_to(self.joining_limit);
             return;
         }
         let cost = name.map_or(0, <[u8]>::len) + value.len() + ENTRY_OVERHEAD;
@@ -240,7 +259,11 @@ impl Decoder {
                 self.max_size = size;
                 if !self.joining {
                     self.evict_to(size);
-                } else if size == 0 {
+                } else if size != 0 {
+                    // The real table is cut to this now.
+                    self.joining_limit = size;
+                    self.evict_to(size);
+                } else {
                     // The real table is empty: from here on all of it is known.
                     self.table.clear();
                     self.size = 0;
@@ -604,5 +627,39 @@ mod tests {
         // A size update beyond what is allowed.
         let mut small = Decoder::new(TABLE_DEFAULT);
         assert_eq!(fields(&mut small, &[0x3f, 0xe1, 0xff, 0x03]), Err(Broken));
+    }
+
+    /// What a decoder that joined late keeps is held to what the largest
+    /// table could hold, by bytes, and to the size the encoder says.
+    #[test]
+    fn a_decoder_that_joins_late_keeps_no_more_than_a_table_can_hold() {
+        // Literal with incremental indexing, new name `x`, a value of 8000 bytes.
+        let mut block = vec![0x40, 1, b'x', 0x7f];
+        let (mut rest, value) = (8000usize - 127, vec![b'v'; 8000]);
+        while rest >= 128 {
+            block.push((rest & 127) as u8 | 128);
+            rest >>= 7;
+        }
+        block.push(rest as u8);
+        block.extend_from_slice(&value);
+        let mut late = Decoder::joining(1 << 16);
+        for _ in 0..1000 {
+            let got = fields(&mut late, &block).unwrap();
+            assert_eq!(got.len(), 1);
+        }
+        assert!(late.size <= 1 << 16 && late.table.len() <= (1 << 16) / 8000);
+        assert_eq!(late.size, late.table.iter().map(entry_cost).sum::<usize>());
+        // The newest is still referred to by index: 62 is the first dynamic one.
+        assert_eq!(fields(&mut late, &[0x80 | 62]).unwrap().len(), 1);
+        // A size update to 10000: one such entry fits.
+        let mut update = vec![0x3f];
+        let mut rest = 10000usize - 31;
+        while rest >= 128 {
+            update.push((rest & 127) as u8 | 128);
+            rest >>= 7;
+        }
+        update.push(rest as u8);
+        fields(&mut late, &update).unwrap();
+        assert_eq!(late.table.len(), 1);
     }
 }
