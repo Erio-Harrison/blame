@@ -2,7 +2,11 @@
 //! needs in its binary, the tables those probes read, OpenMP teams to
 //! follow, and what to tell the user about it.
 
-use std::{collections::HashSet, path::Path};
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+    sync::mpsc,
+};
 
 use anyhow::{Context as _, Result};
 use blame_common::{PROC_F_GO_TLS, PROC_F_TLS_READ, ProcCfg};
@@ -258,7 +262,7 @@ pub(super) fn follow_openmp_functions(attached: &Attached) {
         // OMP_FN_PROBED, or OMP_FN_FAILED.
         let state = match attach() {
             Ok(links) => {
-                attached.probe_links.borrow_mut().extend(links);
+                attached.probes.borrow_mut().hold(pid, Held::links(links));
                 1u8
             }
             Err(err) => {
@@ -303,18 +307,21 @@ pub(super) fn follow_tls(
     pid: u32,
     tls: Option<crate::tls::Found>,
     found: &mut Inspected,
-) -> Vec<Link> {
+    probes: &mut Probes,
+) {
     let Some(tls) = tls else {
-        return Vec::new();
+        return;
     };
     match crate::tls::attach(skel, pid, &tls) {
-        Ok(None) => Vec::new(),
-        Ok(Some((what, links))) => {
+        Ok(None) => {}
+        Ok(Some(on)) => {
+            let what = on.note;
             found.note = Some(match found.note.take() {
                 Some(note) => format!("{note}; {what}"),
                 None => what,
             });
-            links
+            probes.files.extend(on.file_links);
+            probes.hold(pid, Held::links(on.links));
         }
         Err(err) => {
             let text = format!("{err:#}");
@@ -323,29 +330,121 @@ pub(super) fn follow_tls(
                 attach_hint(&text)
             );
             found.cfg.flags &= !(PROC_F_TLS_READ | PROC_F_GO_TLS);
-            Vec::new()
         }
     }
 }
 
 /// What [`inspect_and_attach`] found: how the process is attributed, the
 /// probes it attached, and the TLS libraries to follow ([`follow_tls`]).
-pub(super) type Looked = (Inspected, Vec<Link>, Option<crate::tls::Found>);
+pub(super) type Looked = (Inspected, Held, Option<crate::tls::Found>);
+
+/// What is held for one traced process: the probes in it.
+#[derive(Default)]
+pub(super) struct Held {
+    links: Vec<Link>,
+}
+
+impl Held {
+    fn links(links: Vec<Link>) -> Self {
+        Self { links }
+    }
+}
+
+/// The probes in traced processes. Those of a process are taken off when it
+/// is gone: kept until the agent exited, every restart of a tokio server
+/// left 60 probes (and their open files) behind.
+#[derive(Default)]
+pub(super) struct Probes {
+    /// On a library's file, for every process that maps it (`crate::tls`):
+    /// these stay.
+    pub(super) files: Vec<Link>,
+    of: HashMap<u32, Held>,
+    /// Where probes go to be taken off (`take_off`).
+    off: Option<mpsc::Sender<Vec<Link>>>,
+}
+
+impl Probes {
+    pub(super) fn hold(&mut self, pid: u32, more: Held) {
+        self.of.entry(pid).or_default().links.extend(more.links);
+    }
+
+    /// Let go of what is held for `pid`: its process is gone.
+    fn release(&mut self, skel: &Skel, pid: u32) {
+        let Some(held) = self.of.remove(&pid) else {
+            return;
+        };
+        // The functions of its parallel regions. Deleting what is not there
+        // fails, which is as good.
+        let fns = &skel.maps.OMP_FNS;
+        for key in fns.keys() {
+            if key.get(8..12) == Some(&pid.to_ne_bytes()[..]) {
+                let _ = fns.delete(&key);
+            }
+        }
+        self.take_off(held.links);
+    }
+
+    /// Take probes off, on a thread of their own: taking one off takes the
+    /// kernel some 16 ms, and those of 20 Go processes that ended together
+    /// kept the main loop from the ring buffer for 4 s. One thread: the
+    /// kernel takes them off one at a time however many ask (560 probes of
+    /// 40 processes: 10.6 s by one thread, 8.5 s by 16). If the thread
+    /// cannot be started they come off here.
+    fn take_off(&mut self, links: Vec<Link>) {
+        if links.is_empty() {
+            return;
+        }
+        if self.off.is_none() {
+            let (tx, rx) = mpsc::channel::<Vec<Link>>();
+            let started = std::thread::Builder::new()
+                .name("probes-off".to_owned())
+                .spawn(move || rx.into_iter().for_each(drop));
+            if started.is_ok() {
+                self.off = Some(tx);
+            }
+        }
+        if let Some(off) = &self.off {
+            // Not taken: the thread is gone, and they come off here.
+            let _ = off.send(links);
+        }
+    }
+
+    /// Let go of every process that is no longer traced: the kernel side
+    /// takes a process out of `REQ_PROCS` when it exits.
+    fn release_gone(&mut self, skel: &Skel) {
+        let gone: Vec<u32> = self
+            .of
+            .keys()
+            .copied()
+            .filter(|pid| {
+                !matches!(
+                    skel.maps
+                        .REQ_PROCS
+                        .lookup(&pid.to_ne_bytes(), MapFlags::ANY),
+                    Ok(Some(_))
+                )
+            })
+            .collect();
+        for pid in gone {
+            self.release(skel, pid);
+        }
+    }
+}
 
 /// Look at a process and attach what its attribution needs, but the TLS
 /// probes ([`follow_tls`]). If the probes cannot be attached, the process is
 /// attributed without them.
 pub(super) fn inspect_and_attach(skel: &Skel, opt: &SlowOpt, pid: u32) -> Looked {
-    let (mut found, links) = inspect_and_attach_runtime(skel, opt, pid);
+    let (mut found, held) = inspect_and_attach_runtime(skel, opt, pid);
     let tls = find_tls(opt, pid, &mut found);
-    (found, links, tls)
+    (found, held, tls)
 }
 
-fn inspect_and_attach_runtime(skel: &Skel, opt: &SlowOpt, pid: u32) -> (Inspected, Vec<Link>) {
+fn inspect_and_attach_runtime(skel: &Skel, opt: &SlowOpt, pid: u32) -> (Inspected, Held) {
     let mut found = inspect(opt, pid);
     if found.probes.is_empty() {
         let links = follow_openmp(skel, opt, pid, &mut found);
-        return (found, links);
+        return (found, Held::links(links));
     }
     // The tables the probes look things up in go first: a probe that fires
     // before they are there would take the runtime's own goroutines for a
@@ -358,11 +457,11 @@ fn inspect_and_attach_runtime(skel: &Skel, opt: &SlowOpt, pid: u32) -> (Inspecte
         note.push_str(&format!(" (tables not written, so not exact: {err:#})"));
     }
     match attach_probes(skel, pid, &found.probes) {
-        Ok(links) => (found, links),
+        Ok(links) => (found, Held::links(links)),
         Err(err) => {
             let text = format!("{err:#}");
             eprintln!("blame: pid {pid}: {text}{}", attach_hint(&text));
-            (found.without_probes(), Vec::new())
+            (found.without_probes(), Held::default())
         }
     }
 }
@@ -450,6 +549,8 @@ fn inspect(opt: &SlowOpt, pid: u32) -> Inspected {
 pub(super) fn inspect_new_processes(attached: &Attached, opt: &SlowOpt) {
     let procs = &attached.skel.maps.REQ_PROCS;
     let mut changed = false;
+    let mut probes = attached.probes.borrow_mut();
+    probes.release_gone(&attached.skel);
     for key in procs.keys() {
         let Ok(Some(value)) = procs.lookup(&key, MapFlags::ANY) else {
             continue;
@@ -462,10 +563,11 @@ pub(super) fn inspect_new_processes(attached: &Attached, opt: &SlowOpt) {
             continue;
         };
         // The request programs are on by now: the TLS probes can go on with the rest.
-        let (mut found, links, tls) = inspect_and_attach(&attached.skel, opt, pid);
-        attached.probe_links.borrow_mut().extend(links);
-        let links = follow_tls(&attached.skel, pid, tls, &mut found);
-        attached.probe_links.borrow_mut().extend(links);
+        // A process before it that had this number went unnoticed.
+        probes.release(&attached.skel, pid);
+        let (mut found, held, tls) = inspect_and_attach(&attached.skel, opt, pid);
+        probes.hold(pid, held);
+        follow_tls(&attached.skel, pid, tls, &mut found, &mut probes);
         // Only if the process is still there: it may have exited meanwhile.
         if procs
             .update(&key, &found.cfg.to_bytes(), MapFlags::EXIST)

@@ -20,7 +20,7 @@ use libbpf_rs::{
 use super::{
     SlowOpt,
     fsvc::{FSVC_PREFIX, attach_fsvc, fsvc_function, fsvc_present},
-    process::{ProcessNote, follow_tls, inspect_and_attach},
+    process::{Probes, ProcessNote, follow_tls, inspect_and_attach},
 };
 use crate::{
     bpf::{self, Skel},
@@ -47,8 +47,8 @@ const KERNEL_MIN: (u32, u32) = (5, 17);
 pub(super) struct Attached {
     /// Declared first so the programs are detached before the object closes.
     pub(super) _links: Vec<Link>,
-    /// Probes in traced processes; they stay until the agent exits.
-    pub(super) probe_links: RefCell<Vec<Link>>,
+    /// Probes in traced processes, and what the tables hold for each.
+    pub(super) probes: RefCell<Probes>,
     pub(super) skel: Skel,
     /// Held open to keep the kernel's run time accounting on.
     pub(super) _stats_fd: OwnedFd,
@@ -308,10 +308,10 @@ pub(super) fn attach(opt: &SlowOpt) -> Result<Attached> {
     };
     let mut procs_left_out = 0usize;
     let mut found_in = Vec::new();
-    let mut probe_links = Vec::new();
+    let mut probes = Probes::default();
     for pid in traced {
-        let (found, links, tls) = inspect_and_attach(&skel, opt, *pid);
-        probe_links.extend(links);
+        let (found, held, tls) = inspect_and_attach(&skel, opt, *pid);
+        probes.hold(*pid, held);
         if skel
             .maps
             .REQ_PROCS
@@ -370,7 +370,7 @@ pub(super) fn attach(opt: &SlowOpt) -> Result<Attached> {
     let mut notes = Vec::new();
     for (pid, mut found, tls) in found_in {
         let flags = found.cfg.flags;
-        probe_links.extend(follow_tls(&skel, pid, tls, &mut found));
+        follow_tls(&skel, pid, tls, &mut found, &mut probes);
         // Its probes could not go on: the process is told no TLS is read after all.
         if found.cfg.flags != flags {
             let _ = skel.maps.REQ_PROCS.update(
@@ -414,7 +414,7 @@ pub(super) fn attach(opt: &SlowOpt) -> Result<Attached> {
         rt_gen,
         notes,
         _links: links,
-        probe_links: RefCell::new(probe_links),
+        probes: RefCell::new(probes),
         skel,
         _stats_fd: stats_fd,
         traced_at_start: traced.len(),

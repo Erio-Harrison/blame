@@ -91,15 +91,27 @@ pub fn find(proc: &Path, pid: u32) -> Found {
     found
 }
 
+/// What [`attach`] put on.
+pub struct Attached {
+    /// What to tell the user.
+    pub note: String,
+    /// Probes in the process alone: of no use once it is gone.
+    pub links: Vec<Link>,
+    /// Probes on a library's file, for every process that maps it: they
+    /// stay when this process goes.
+    pub file_links: Vec<Link>,
+}
+
 /// The probes on the TLS libraries `found` in `pid`: what to tell the user,
 /// and the links. All of them are attached, or an error says which one was
 /// not (and none stays). Each function's returns go on before its entry: an
 /// entry with no return probe yet would leave a call in flight.
-pub fn attach(skel: &Skel, pid: u32, found: &Found) -> Result<Option<(String, Vec<Link>)>> {
+pub fn attach(skel: &Skel, pid: u32, found: &Found) -> Result<Option<Attached>> {
     if found.is_empty() {
         return Ok(None);
     }
     let mut links = Vec::new();
+    let mut file_links = Vec::new();
     // Files given their probes here: remembered as having them only once
     // everything is on. A failure further down takes these probes off again
     // with the rest; remembered before it, the file was passed over in
@@ -134,7 +146,11 @@ pub fn attach(skel: &Skel, pid: u32, found: &Found) -> Result<Option<(String, Ve
             let link = program
                 .attach_uprobe(ret, target, file, offset)
                 .with_context(|| format!("probe on {what} in {} at {offset:#x}", file.display()))?;
-            links.push(link);
+            if everywhere {
+                file_links.push(link);
+            } else {
+                links.push(link);
+            }
             anyhow::Ok(())
         };
         for (f, offset) in &lib.functions {
@@ -217,5 +233,9 @@ pub fn attach(skel: &Skel, pid: u32, found: &Found) -> Result<Option<(String, Ve
     for file in on_files {
         shared::got_probes(Path::new(file));
     }
-    Ok(Some((found.note(), links)))
+    Ok(Some(Attached {
+        note: found.note(),
+        links,
+        file_links,
+    }))
 }
