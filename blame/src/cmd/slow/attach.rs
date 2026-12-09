@@ -310,8 +310,7 @@ pub(super) fn attach(opt: &SlowOpt) -> Result<Attached> {
     let mut found_in = Vec::new();
     let mut probes = Probes::default();
     for pid in traced {
-        let (found, held, tls) = inspect_and_attach(&skel, opt, *pid);
-        probes.hold(*pid, held);
+        let (found, tls) = inspect_and_attach(&skel, opt, *pid, &mut probes);
         if skel
             .maps
             .REQ_PROCS

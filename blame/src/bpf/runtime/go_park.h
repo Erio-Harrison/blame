@@ -7,7 +7,7 @@
  * collector. It runs on the goroutine's own stack, so `g` is the goroutine
  * parking; `reason` is the third argument (a waitReason, whose values
  * change between Go versions: user space writes what each one is for the
- * process's version into GO_WAIT_KIND; `semacquire` is told apart by its
+ * binary's version into GO_WAIT_KIND; `semacquire` is told apart by its
  * caller, go_sema_kind). The goroutine's binding notes when
  * and why (unit_off), and the thread is taken off it at once: what the
  * scheduler does next is not the goroutine's time. runtime.execute puts it
@@ -39,10 +39,10 @@
  * shifted by where the probe is against where it was linked) says what;
  * none in those frames is a sync primitive's.
  */
-static __always_inline u8 go_sema_kind(struct pt_regs *ctx, u32 tgid)
+static __always_inline u8 go_sema_kind(struct pt_regs *ctx, u32 bin)
 {
-	struct go_sema_key key = { .tgid = tgid };
-	u64 *base = bpf_map_lookup_elem(&GO_PARK_BASE, &tgid);
+	struct go_addr_key key = { .bin = bin };
+	u64 *base = bpf_map_lookup_elem(&GO_PARK_BASE, &bin);
 	u64 fp = reg_fp(ctx), shift;
 	u8 *kind;
 
@@ -50,7 +50,7 @@ static __always_inline u8 go_sema_kind(struct pt_regs *ctx, u32 tgid)
 		return PARK_SYNC;
 	shift = reg_pc(ctx) - *base;
 	for (int i = 0; i < GO_SEMA_FRAMES && fp; i++) {
-		key.ret = user_u64(fp + 8) - shift;
+		key.addr = user_u64(fp + 8) - shift;
 		kind = bpf_map_lookup_elem(&GO_SEMA_CALLER, &key);
 		if (kind)
 			return *kind;
@@ -77,11 +77,11 @@ int up_go_park(struct pt_regs *ctx)
 	/* The thread's unit, as the execute probe set it, is the one parking. */
 	if (!goid || cr->unit.kind != UNIT_GOROUTINE || cr->unit.id != goid)
 		return 0;
-	key.tgid = cr->unit.tgid;
+	key.bin = cr->rt.go_bin;
 	key.reason = (u8)go_arg(ctx, 2);
 	kind = bpf_map_lookup_elem(&GO_WAIT_KIND, &key);
 	if (kind && *kind == GO_WAIT_SEMACQUIRE)
-		why = go_sema_kind(ctx, key.tgid);
+		why = go_sema_kind(ctx, key.bin);
 	else
 		why = kind && *kind < PARK_MAX ? *kind : PARK_OTHER;
 	unit_off(cr, now, why);

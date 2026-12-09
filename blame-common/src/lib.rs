@@ -152,6 +152,29 @@ pub struct ProcCfg {
     /// length, in the map. 0: not readable.
     pub rs_entries_ptr: u16,
     pub rs_entries_len: u16,
+    /// Go: the number the agent gave the process's binary. What is read
+    /// from a binary and looked up by its probes (which goroutine starts
+    /// and semaphore waits are the runtime's own, what each wait reason is)
+    /// is kept once for the binary, under this number, for however many
+    /// processes run it. 0: none.
+    pub go_bin: u32,
+}
+
+/// The key of a table that is looked up by a link-time address in a Go
+/// binary (the kernel side's `struct go_addr_key`).
+pub fn go_addr_key(addr: u64, bin: u32) -> [u8; 16] {
+    let mut key = [0u8; 16];
+    key[..8].copy_from_slice(&addr.to_ne_bytes());
+    key[8..12].copy_from_slice(&bin.to_ne_bytes());
+    key
+}
+
+/// The key of the table of a Go binary's wait reasons (`struct go_wait_key`).
+pub fn go_wait_key(bin: u32, reason: u32) -> [u8; 8] {
+    let mut key = [0u8; 8];
+    key[..4].copy_from_slice(&bin.to_ne_bytes());
+    key[4..].copy_from_slice(&reason.to_ne_bytes());
+    key
 }
 
 /// Probes in the process report every unit switch on its threads, so the
@@ -233,12 +256,13 @@ impl ProcCfg {
             grpc_id_off: 0,
             rs_entries_ptr: 0,
             rs_entries_len: 0,
+            go_bin: 0,
         }
     }
 
     /// The map value, in the kernel's layout.
-    pub fn to_bytes(self) -> [u8; 24] {
-        let mut out = [0u8; 24];
+    pub fn to_bytes(self) -> [u8; 28] {
+        let mut out = [0u8; 28];
         out[0] = self.runtime;
         out[1] = self.flags;
         out[16] = self.grpc_id_how;
@@ -252,6 +276,7 @@ impl ProcCfg {
         out[8..10].copy_from_slice(&self.go_m_curg.to_ne_bytes());
         out[10..12].copy_from_slice(&self.go_m_gsignal.to_ne_bytes());
         out[12..16].copy_from_slice(&self.tokio_task_id.to_ne_bytes());
+        out[24..28].copy_from_slice(&self.go_bin.to_ne_bytes());
         out
     }
 }
@@ -837,7 +862,7 @@ const _: () = {
     assert!(offset_of!(CgroupMkdirEvent, id) == 40);
     assert!(offset_of!(CgroupMkdirEvent, root) == 48);
     assert!(offset_of!(CgroupMkdirEvent, path) == 56);
-    assert!(size_of::<ProcCfg>() == 24);
+    assert!(size_of::<ProcCfg>() == 28);
     assert!(offset_of!(ProcCfg, grpc_id_off) == 18);
     assert!(offset_of!(ProcCfg, rs_entries_ptr) == 20);
     assert!(offset_of!(ProcCfg, rs_entries_len) == 22);

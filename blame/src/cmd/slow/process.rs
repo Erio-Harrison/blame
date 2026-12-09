@@ -3,13 +3,14 @@
 //! follow, and what to tell the user about it.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, hash_map::Entry},
+    os::unix::fs::MetadataExt as _,
     path::Path,
     sync::mpsc,
 };
 
 use anyhow::{Context as _, Result};
-use blame_common::{PROC_F_GO_TLS, PROC_F_TLS_READ, ProcCfg};
+use blame_common::{PROC_F_GO_TLS, PROC_F_TLS_READ, ProcCfg, go_addr_key, go_wait_key};
 use libbpf_rs::{Link, MapCore as _, MapFlags};
 
 use super::{
@@ -334,25 +335,50 @@ pub(super) fn follow_tls(
     }
 }
 
-/// What [`inspect_and_attach`] found: how the process is attributed, the
-/// probes it attached, and the TLS libraries to follow ([`follow_tls`]).
-pub(super) type Looked = (Inspected, Held, Option<crate::tls::Found>);
+/// What [`inspect_and_attach`] found: how the process is attributed, and the
+/// TLS libraries to follow ([`follow_tls`]).
+pub(super) type Looked = (Inspected, Option<crate::tls::Found>);
 
-/// What is held for one traced process: the probes in it.
+/// What is held for one traced process: the probes in it, and the Go
+/// binaries whose tables it uses.
 #[derive(Default)]
 pub(super) struct Held {
     links: Vec<Link>,
+    go_bins: Vec<FileId>,
 }
 
 impl Held {
     fn links(links: Vec<Link>) -> Self {
-        Self { links }
+        Self {
+            links,
+            go_bins: Vec::new(),
+        }
     }
 }
 
-/// The probes in traced processes. Those of a process are taken off when it
-/// is gone: kept until the agent exited, every restart of a tokio server
-/// left 60 probes (and their open files) behind.
+/// A file: its device and its number there.
+type FileId = (u64, u64);
+
+/// What the kernel side was given for a Go binary: kept once for however
+/// many processes run it, and deleted when the last of them is gone.
+struct GoBin {
+    /// What `ProcCfg::go_bin` says. Never given twice.
+    number: u32,
+    /// The processes that run it.
+    users: usize,
+    /// The addresses in `SPAWN_SKIP` and `GO_SEMA_CALLER`, and how many
+    /// wait reasons `GO_WAIT_KIND` has.
+    spawn_skip: Vec<u64>,
+    sema_callers: Vec<u64>,
+    wait_kinds: usize,
+    /// A table that could not be written, to tell of every process.
+    failed: Option<String>,
+}
+
+/// The probes in traced processes, and the tables they look things up in.
+/// Those of a process are taken off when it is gone: kept until the agent
+/// exited, every restart of a tokio server left 60 probes (and their open
+/// files) behind.
 #[derive(Default)]
 pub(super) struct Probes {
     /// On a library's file, for every process that maps it (`crate::tls`):
@@ -361,11 +387,96 @@ pub(super) struct Probes {
     of: HashMap<u32, Held>,
     /// Where probes go to be taken off (`take_off`).
     off: Option<mpsc::Sender<Vec<Link>>>,
+    go_bins: HashMap<FileId, GoBin>,
+    go_bins_numbered: u32,
 }
 
 impl Probes {
     pub(super) fn hold(&mut self, pid: u32, more: Held) {
-        self.of.entry(pid).or_default().links.extend(more.links);
+        let held = self.of.entry(pid).or_default();
+        held.links.extend(more.links);
+        held.go_bins.extend(more.go_bins);
+    }
+
+    /// The tables the probes in a Go process look things up in: written
+    /// when the first process of its binary is seen, used by the others.
+    /// The binary's number goes into `found.cfg`, and the binary is `held`
+    /// for the process. The tables are written each on its own: one being
+    /// full does not leave the others unwritten (the parks of a process
+    /// whose goroutine starts did not fit were then all of one kind).
+    fn go_tables(&mut self, skel: &Skel, pid: u32, found: &mut Inspected, held: &mut Held) {
+        if found.spawn_skip.is_empty() && found.go_wait_kinds.is_empty() {
+            return;
+        }
+        // The file the process runs: it cannot be another's while the
+        // process is there, and a binary put in its place is another file.
+        let Ok(meta) = std::fs::metadata(format!("/proc/{pid}/exe")) else {
+            return;
+        };
+        let file = (meta.dev(), meta.ino());
+        let bin = match self.go_bins.entry(file) {
+            Entry::Occupied(known) => known.into_mut(),
+            Entry::Vacant(new) => {
+                self.go_bins_numbered += 1;
+                let number = self.go_bins_numbered;
+                let written = [
+                    write_spawn_skip(skel, number, &found.spawn_skip),
+                    write_go_sema_callers(skel, number, found.go_park_base, &found.go_sema_callers),
+                    write_go_wait_kinds(skel, number, &found.go_wait_kinds),
+                ];
+                let failed: Vec<String> = written
+                    .into_iter()
+                    .filter_map(Result::err)
+                    .map(|err| format!("{err:#}"))
+                    .collect();
+                // Whatever of them got written: all of it is deleted with
+                // the binary's last process.
+                new.insert(GoBin {
+                    number,
+                    users: 0,
+                    spawn_skip: found.spawn_skip.iter().skip(1).copied().collect(),
+                    sema_callers: found.go_sema_callers.iter().map(|(ret, _)| *ret).collect(),
+                    wait_kinds: found.go_wait_kinds.len(),
+                    failed: (!failed.is_empty()).then(|| failed.join("; ")),
+                })
+            }
+        };
+        bin.users += 1;
+        held.go_bins.push(file);
+        found.cfg.go_bin = bin.number;
+        if let (Some(err), Some(note)) = (&bin.failed, &mut found.note) {
+            note.push_str(&format!(" (tables not written, so not exact: {err})"));
+        }
+    }
+
+    /// A process that used a Go binary's tables is gone, or does without
+    /// them: with the last one the tables go.
+    fn go_tables_unused(&mut self, skel: &Skel, file: FileId) {
+        let Some(bin) = self.go_bins.get_mut(&file) else {
+            return;
+        };
+        bin.users = bin.users.saturating_sub(1);
+        if bin.users != 0 {
+            return;
+        }
+        let Some(bin) = self.go_bins.remove(&file) else {
+            return;
+        };
+        // Deleting what is not there fails, which is as good.
+        let maps = &skel.maps;
+        for addr in bin.spawn_skip {
+            let _ = maps.SPAWN_SKIP.delete(&go_addr_key(addr, bin.number));
+        }
+        for addr in bin.sema_callers {
+            let _ = maps.GO_SEMA_CALLER.delete(&go_addr_key(addr, bin.number));
+        }
+        for reason in 0..bin.wait_kinds {
+            let _ = maps
+                .GO_WAIT_KIND
+                .delete(&go_wait_key(bin.number, reason as u32));
+        }
+        let _ = maps.SPAWN_BASE.delete(&bin.number.to_ne_bytes());
+        let _ = maps.GO_PARK_BASE.delete(&bin.number.to_ne_bytes());
     }
 
     /// Let go of what is held for `pid`: its process is gone.
@@ -382,6 +493,9 @@ impl Probes {
             }
         }
         self.take_off(held.links);
+        for file in held.go_bins {
+            self.go_tables_unused(skel, file);
+        }
     }
 
     /// Take probes off, on a thread of their own: taking one off takes the
@@ -433,94 +547,96 @@ impl Probes {
 
 /// Look at a process and attach what its attribution needs, but the TLS
 /// probes ([`follow_tls`]). If the probes cannot be attached, the process is
-/// attributed without them.
-pub(super) fn inspect_and_attach(skel: &Skel, opt: &SlowOpt, pid: u32) -> Looked {
-    let (mut found, held) = inspect_and_attach_runtime(skel, opt, pid);
+/// attributed without them. What is attached is held in `probes`.
+pub(super) fn inspect_and_attach(
+    skel: &Skel,
+    opt: &SlowOpt,
+    pid: u32,
+    probes: &mut Probes,
+) -> Looked {
+    let mut found = inspect_and_attach_runtime(skel, opt, pid, probes);
     let tls = find_tls(opt, pid, &mut found);
-    (found, held, tls)
+    (found, tls)
 }
 
-fn inspect_and_attach_runtime(skel: &Skel, opt: &SlowOpt, pid: u32) -> (Inspected, Held) {
+fn inspect_and_attach_runtime(
+    skel: &Skel,
+    opt: &SlowOpt,
+    pid: u32,
+    probes: &mut Probes,
+) -> Inspected {
     let mut found = inspect(opt, pid);
     if found.probes.is_empty() {
         let links = follow_openmp(skel, opt, pid, &mut found);
-        return (found, Held::links(links));
+        probes.hold(pid, Held::links(links));
+        return found;
     }
     // The tables the probes look things up in go first: a probe that fires
     // before they are there would take the runtime's own goroutines for a
     // request's, or every park for one of another kind.
-    if let Err(err) = write_spawn_skip(skel, pid, &found.spawn_skip)
-        .and_then(|()| write_go_sema_callers(skel, pid, found.go_park_base, &found.go_sema_callers))
-        .and_then(|()| write_go_wait_kinds(skel, pid, &found.go_wait_kinds))
-        && let Some(note) = &mut found.note
-    {
-        note.push_str(&format!(" (tables not written, so not exact: {err:#})"));
-    }
+    let mut held = Held::default();
+    probes.go_tables(skel, pid, &mut found, &mut held);
     match attach_probes(skel, pid, &found.probes) {
-        Ok(links) => (found, Held::links(links)),
+        Ok(links) => {
+            held.links = links;
+            probes.hold(pid, held);
+            found
+        }
         Err(err) => {
             let text = format!("{err:#}");
             eprintln!("blame: pid {pid}: {text}{}", attach_hint(&text));
-            (found.without_probes(), Held::default())
+            for file in held.go_bins {
+                probes.go_tables_unused(skel, file);
+            }
+            found.without_probes()
         }
     }
 }
 
-/// Tell the kernel side what each Go wait reason of `pid` is.
-fn write_go_wait_kinds(skel: &Skel, pid: u32, kinds: &[u8]) -> Result<()> {
+/// Tell the kernel side what each wait reason of a Go binary is.
+fn write_go_wait_kinds(skel: &Skel, bin: u32, kinds: &[u8]) -> Result<()> {
     for (reason, &kind) in kinds.iter().enumerate() {
-        let mut key = [0u8; 8];
-        key[..4].copy_from_slice(&pid.to_ne_bytes());
-        key[4..].copy_from_slice(&(reason as u32).to_ne_bytes());
         skel.maps
             .GO_WAIT_KIND
-            .update(&key, &[kind], MapFlags::ANY)
+            .update(&go_wait_key(bin, reason as u32), &[kind], MapFlags::ANY)
             .context("the table of Go wait reasons is full")?;
     }
     Ok(())
 }
 
-/// Tell the kernel side which `semacquire` waits of `pid` are the runtime's
-/// own (see [`runtime::Inspected::go_sema_callers`]). Written before the
-/// wait kinds: a `semacquire` park looked up before this is there is taken
-/// for a sync wait.
-fn write_go_sema_callers(skel: &Skel, pid: u32, base: u64, callers: &[(u64, u8)]) -> Result<()> {
+/// Tell the kernel side which `semacquire` waits of a Go binary are the
+/// runtime's own (see [`runtime::Inspected::go_sema_callers`]).
+fn write_go_sema_callers(skel: &Skel, bin: u32, base: u64, callers: &[(u64, u8)]) -> Result<()> {
     if base == 0 || callers.is_empty() {
         return Ok(());
     }
     for &(ret, kind) in callers {
-        let mut key = [0u8; 16];
-        key[..8].copy_from_slice(&ret.to_ne_bytes());
-        key[8..12].copy_from_slice(&pid.to_ne_bytes());
         skel.maps
             .GO_SEMA_CALLER
-            .update(&key, &[kind], MapFlags::ANY)
+            .update(&go_addr_key(ret, bin), &[kind], MapFlags::ANY)
             .context("the table of the Go runtime's semaphore waits is full")?;
     }
     skel.maps
         .GO_PARK_BASE
-        .update(&pid.to_ne_bytes(), &base.to_ne_bytes(), MapFlags::ANY)
+        .update(&bin.to_ne_bytes(), &base.to_ne_bytes(), MapFlags::ANY)
         .context("GO_PARK_BASE")
 }
 
-/// Tell the kernel side which goroutine starts of `pid` are the runtime's
-/// own (see [`runtime::Inspected::spawn_skip`]).
-fn write_spawn_skip(skel: &Skel, pid: u32, skip: &[u64]) -> Result<()> {
+/// Tell the kernel side which goroutine starts of a Go binary are the
+/// runtime's own (see [`runtime::Inspected::spawn_skip`]).
+fn write_spawn_skip(skel: &Skel, bin: u32, skip: &[u64]) -> Result<()> {
     let Some((&newproc, starts)) = skip.split_first() else {
         return Ok(());
     };
     for &addr in starts {
-        let mut key = [0u8; 16];
-        key[..8].copy_from_slice(&addr.to_ne_bytes());
-        key[8..12].copy_from_slice(&pid.to_ne_bytes());
         skel.maps
             .SPAWN_SKIP
-            .update(&key, &[1], MapFlags::ANY)
+            .update(&go_addr_key(addr, bin), &[1], MapFlags::ANY)
             .context("the table of the runtime's goroutines is full")?;
     }
     skel.maps
         .SPAWN_BASE
-        .update(&pid.to_ne_bytes(), &newproc.to_ne_bytes(), MapFlags::ANY)
+        .update(&bin.to_ne_bytes(), &newproc.to_ne_bytes(), MapFlags::ANY)
         .context("SPAWN_BASE")?;
     Ok(())
 }
@@ -565,8 +681,7 @@ pub(super) fn inspect_new_processes(attached: &Attached, opt: &SlowOpt) {
         // The request programs are on by now: the TLS probes can go on with the rest.
         // A process before it that had this number went unnoticed.
         probes.release(&attached.skel, pid);
-        let (mut found, held, tls) = inspect_and_attach(&attached.skel, opt, pid);
-        probes.hold(pid, held);
+        let (mut found, tls) = inspect_and_attach(&attached.skel, opt, pid, &mut probes);
         follow_tls(&attached.skel, pid, tls, &mut found, &mut probes);
         // Only if the process is still there: it may have exited meanwhile.
         if procs

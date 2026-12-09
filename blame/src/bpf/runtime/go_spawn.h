@@ -23,7 +23,8 @@
  * finalizer goroutine from one that sets a finalizer, and so on. They are
  * not the request's. The first argument is the funcval whose first word is
  * where the new goroutine starts; a start at one of the runtime's functions
- * (SPAWN_SKIP, link-time addresses, shifted by where the binary is loaded)
+ * (SPAWN_SKIP, link-time addresses, shifted by where the binary is loaded;
+ * kept by binary, proc_cfg.go_bin)
  * is not followed.
  */
 
@@ -31,16 +32,16 @@
 #define BLAME_RUNTIME_GO_SPAWN_H
 
 /* Whether the goroutine about to be created starts in the runtime itself. */
-static __always_inline bool runtime_goroutine(struct pt_regs *ctx, u32 tgid)
+static __always_inline bool runtime_goroutine(struct pt_regs *ctx, u32 bin)
 {
-	struct spawn_skip_key key = {};
-	u64 *link = bpf_map_lookup_elem(&SPAWN_BASE, &tgid);
+	struct go_addr_key key = {};
+	u64 *link = bpf_map_lookup_elem(&SPAWN_BASE, &bin);
 	u64 fn = go_arg(ctx, 0);
 
 	if (!link || !fn)
 		return false;
 	key.addr = user_u64(fn) - (reg_pc(ctx) - *link);
-	key.tgid = tgid;
+	key.bin = bin;
 	return bpf_map_lookup_elem(&SPAWN_SKIP, &key) != NULL;
 }
 SEC("uprobe")
@@ -56,7 +57,7 @@ int up_go_newproc(struct pt_regs *ctx)
 	if (cr->rt.runtime != RT_GO || !(cr->rt.flags & PROC_F_SPAWN))
 		return 0;
 	unit_sync(cr, task, bpf_ktime_get_boot_ns(), false);
-	if (cr->unit.kind == UNIT_GOROUTINE && cr->req_id && !runtime_goroutine(ctx, cr->unit.tgid))
+	if (cr->unit.kind == UNIT_GOROUTINE && cr->req_id && !runtime_goroutine(ctx, cr->rt.go_bin))
 		cr->spawn_req = cr->req_id;
 	return 0;
 }

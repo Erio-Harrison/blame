@@ -136,6 +136,13 @@ struct proc_cfg {
 	 */
 	u16 rs_entries_ptr;
 	u16 rs_entries_len;
+	/*
+	 * Go: the number the agent gave the process's binary: what its probes
+	 * look up (SPAWN_SKIP, GO_SEMA_CALLER, GO_WAIT_KIND and the two link
+	 * addresses) is kept once for the binary, for however many processes
+	 * run it. 0: none.
+	 */
+	u32 go_bin;
 };
 
 /*
@@ -632,11 +639,12 @@ ASSERT_OFFSET(struct cgroup_mkdir_event, root, 48);
 ASSERT_OFFSET(struct cgroup_mkdir_event, path, 56);
 ASSERT_LAYOUT(struct unit_key, 16);
 ASSERT_OFFSET(struct unit_key, id, 8);
-ASSERT_LAYOUT(struct proc_cfg, 24);
+ASSERT_LAYOUT(struct proc_cfg, 28);
 ASSERT_OFFSET(struct proc_cfg, tokio_task_id, 12);
 ASSERT_OFFSET(struct proc_cfg, grpc_id_off, 18);
 ASSERT_OFFSET(struct proc_cfg, rs_entries_ptr, 20);
 ASSERT_OFFSET(struct proc_cfg, rs_entries_len, 22);
+ASSERT_OFFSET(struct proc_cfg, go_bin, 24);
 ASSERT_LAYOUT(struct request_event, 560);
 ASSERT_OFFSET(struct request_event, req_id, 40);
 ASSERT_OFFSET(struct request_event, first_unit, 64);

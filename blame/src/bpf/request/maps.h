@@ -819,9 +819,16 @@ struct {
 } UNIT_READS SEC(".maps");
 
 /*
- * Go, following spawned goroutines: per process, the link-time address of
+ * Go: what is read from a binary for its probes to look up. All of it is the
+ * binary's (link-time addresses, and what its version's wait reasons are),
+ * so it is kept once for each binary, under the number the agent gave it
+ * (proc_cfg.go_bin), not for each process: of one binary's 50 processes
+ * each had its own 1400 goroutine starts, and the 47th did not fit. The
+ * agent deletes a binary's when the last process that runs it is gone.
+ *
+ * Following spawned goroutines: the link-time address of the probe on
  * runtime.newproc1 (where the binary is loaded follows from where the probe
- * on it fires) ...
+ * fires) ...
  */
 struct {
 	__uint(type, BPF_MAP_TYPE_HASH);
@@ -830,23 +837,29 @@ struct {
 	__type(value, u64);
 } SPAWN_BASE SEC(".maps");
 
-/* ... and the runtime's own functions a goroutine can start at, by link-time address. */
-struct spawn_skip_key {
+/* A link-time address in a Go binary. */
+struct go_addr_key {
 	u64 addr;
-	u32 tgid;
+	u32 bin;
 	u32 _pad;
 };
 
+/*
+ * ... and the runtime's own functions a goroutine can start at. Some 1400 a
+ * binary: room for 180 binaries. Entries are allocated as they are written,
+ * so the room costs its buckets only (4 MiB).
+ */
 struct {
 	__uint(type, BPF_MAP_TYPE_HASH);
-	__uint(max_entries, 65536);
-	__type(key, struct spawn_skip_key);
+	__uint(max_entries, 262144);
+	__uint(map_flags, BPF_F_NO_PREALLOC);
+	__type(key, struct go_addr_key);
 	__type(value, u8);
 } SPAWN_SKIP SEC(".maps");
 
-/* Go: what each wait reason of a process's Go version is (enum park). */
+/* Go: what each wait reason of a binary's Go version is (enum park). */
 struct go_wait_key {
-	u32 tgid;
+	u32 bin;
 	u32 reason;
 };
 
@@ -871,20 +884,14 @@ struct {
  * stopping the world) or PARK_OTHER (tracing, profiles, metrics). Any
  * other call is a sync primitive's (PARK_SYNC).
  */
-struct go_sema_key {
-	u64 ret;
-	u32 tgid;
-	u32 _pad;
-};
-
 struct {
 	__uint(type, BPF_MAP_TYPE_HASH);
 	__uint(max_entries, 16384);
-	__type(key, struct go_sema_key);
+	__type(key, struct go_addr_key);
 	__type(value, u8);
 } GO_SEMA_CALLER SEC(".maps");
 
-/* Go: the link-time address of the runtime.gopark probe, by process, from
+/* Go: the link-time address of the runtime.gopark probe, by binary, from
  * which where the binary is loaded is worked out. */
 struct {
 	__uint(type, BPF_MAP_TYPE_HASH);
