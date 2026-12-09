@@ -316,7 +316,8 @@ fn go_text_start(elf: &Elf, table: &[u8]) -> Option<u64> {
             let module = elf.section(".go.module")?;
             let text = u64_le(module, MODULE_TEXT)?;
             let etext = u64_le(module, MODULE_TEXT + 8)?;
-            let its_table = u64_le(module, 0)? == elf.section_addr(".gopclntab")?;
+            let its_table =
+                u64_le(module, 0)? == PCLNTAB.iter().find_map(|name| elf.section_addr(name))?;
             (its_table && text != 0 && text < etext && elf.file_offset(text).is_some())
                 .then_some(text)
         }
@@ -333,7 +334,7 @@ pub(crate) fn go_function_ranges<const N: usize>(
 ) -> [Option<(u64, u64)>; N] {
     let mut found = [None; N];
     let mut lookup = || -> Option<()> {
-        let table = elf.section(".gopclntab")?;
+        let table = pclntab(elf)?;
         let magic = u32_le(table, 0)?;
         if !(magic == 0xffff_fff0 || magic == 0xffff_fff1) || *table.get(7)? != 8 {
             return None;
@@ -364,11 +365,23 @@ pub(crate) fn go_function_ranges<const N: usize>(
     found
 }
 
+/// The names the linker gives the section of the function table: its own,
+/// and, in a position-independent executable up to Go 1.25, the one of the
+/// data made read-only after relocation that it is then part of. Looked for
+/// under the first alone, such a binary had no function found in it:
+/// `--deep` said `runtime.newproc1 not found` and followed nothing spawned.
+const PCLNTAB: [&str; 2] = [".gopclntab", ".data.rel.ro.gopclntab"];
+
+/// The Go function table of a binary, if it has one.
+pub(crate) fn pclntab<'a>(elf: &Elf<'a>) -> Option<&'a [u8]> {
+    PCLNTAB.iter().find_map(|name| elf.section(name))
+}
+
 /// Every function in the Go function table, by name and entry address.
 /// `None` if the table is not understood.
 fn walk_functions(elf: &Elf, mut visit: impl FnMut(&[u8], u64)) -> Option<()> {
     let mut lookup = || -> Option<()> {
-        let table = elf.section(".gopclntab")?;
+        let table = pclntab(elf)?;
         let magic = u32_le(table, 0)?;
         if !(magic == 0xffff_fff0 || magic == 0xffff_fff1) || *table.get(7)? != 8 {
             return None;

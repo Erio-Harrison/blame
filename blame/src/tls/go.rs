@@ -51,7 +51,7 @@ pub struct GoTls {
 /// `Ok(None)`: not a Go binary, or one without crypto/tls. `Err`: one whose
 /// crypto/tls cannot be read, and why.
 pub fn find(elf: &Elf) -> Result<Option<GoTls>, String> {
-    let Some(table) = elf.section(".gopclntab") else {
+    let Some(table) = crate::runtime::go::pclntab(elf) else {
         return Ok(None);
     };
     let [Some(read), Some(write), context, server, client] = go_function_ranges(
