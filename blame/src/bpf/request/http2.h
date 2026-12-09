@@ -108,7 +108,7 @@ static __always_inline void h2_apply(struct h2_pass *p, struct conn *c, struct c
 				continue;
 			req->flags |= REQ_F_HTTP2;
 			req->stream_id = key.sid;
-			req->conn = p->sk;
+			req->conn = c->ref.id;
 			if (bpf_map_update_elem(&REQ_STREAMS, &key, &id, BPF_ANY)) {
 				bump(REQ_STREAM_INSERT_FAILED);
 				req_abort(id);
@@ -226,7 +226,8 @@ static __always_inline bool h2_call(struct conn *c, u64 sk, struct carrier *cr, 
 	x->lost = 0;
 	x->fresh = c->fresh;
 	x->opened = 0;
-	x->sk = sk;
+	x->exported = 0;
+	x->conn = c->ref.id;
 	x->cgroup_id = bpf_get_current_cgroup_id();
 	x->tgid = c->tgid;
 	x->tid = pass.tid;
@@ -235,6 +236,8 @@ static __always_inline bool h2_call(struct conn *c, u64 sk, struct carrier *cr, 
 	if (rx)
 		c->ready_ns = 0;
 	bpf_loop(H2_ROUNDS, h2_round, &pass, 0);
+	if (x->exported)
+		c->h2_told = 1;
 	/* Out of steps with data left, or frames that make no sense. */
 	if (x->left || x->lost) {
 		bump(REQ_H2_LOST);
@@ -252,10 +255,10 @@ static __always_inline bool h2_call(struct conn *c, u64 sk, struct carrier *cr, 
 	 * adapter finds the connection of a handler through it.
 	 */
 	if ((owner || x->opened) && unit_moves(&cr->unit)) {
-		u64 *known = bpf_map_lookup_elem(&UNIT_READS, &cr->unit);
+		struct conn_ref *known = bpf_map_lookup_elem(&UNIT_READS, &cr->unit);
 
-		if (!known || *known != sk)
-			bpf_map_update_elem(&UNIT_READS, &cr->unit, &sk, BPF_ANY);
+		if (!known || known->id != c->ref.id)
+			bpf_map_update_elem(&UNIT_READS, &cr->unit, &c->ref, BPF_ANY);
 	}
 	return true;
 }

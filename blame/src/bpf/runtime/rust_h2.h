@@ -171,8 +171,9 @@ int up_rs_request(struct pt_regs *ctx)
 	struct h2_fields_event *e;
 	struct proc_cfg *cfg;
 	struct carrier *cr;
+	struct conn_ref *ref;
+	struct conn *c;
 	bool first, next;
-	u64 *sk;
 	u32 tgid, sid;
 	int at;
 
@@ -183,8 +184,9 @@ int up_rs_request(struct pt_regs *ctx)
 	cr = carrier_of_current(false);
 	if (!cr || cr->unit.kind != UNIT_TOKIO_TASK)
 		return 0;
-	sk = bpf_map_lookup_elem(&UNIT_READS, &cr->unit);
-	if (!sk || !h2_undecoded(*sk))
+	ref = bpf_map_lookup_elem(&UNIT_READS, &cr->unit);
+	c = ref ? conn_of(ref) : NULL;
+	if (!h2_undecoded(c))
 		return 0;
 	/* The arguments from the first register, or from the second. */
 	first = rs_pseudo_plausible(c_arg(ctx, 0));
@@ -200,7 +202,7 @@ int up_rs_request(struct pt_regs *ctx)
 		bump(H2_PROCESS_UNREAD);
 		return 0;
 	}
-	e = h2_fields_begin(tgid, *sk, sid, H2F_REQUEST);
+	e = h2_fields_begin(tgid, c->ref.id, sid, H2F_REQUEST);
 	if (!e)
 		return 0;
 	rs_scan(c_arg(ctx, at + 1), cfg, e);
@@ -217,6 +219,7 @@ int up_rs_queue_frame(struct pt_regs *ctx)
 	struct h2_fields_event *e;
 	struct proc_cfg *cfg;
 	struct carrier *cr;
+	struct conn *c;
 	u64 frame, store, *req_id;
 	u32 tgid, sid;
 	u8 kind = 0;
@@ -230,11 +233,15 @@ int up_rs_queue_frame(struct pt_regs *ctx)
 	if (!cfg || cfg->runtime != RT_TOKIO || !cfg->rs_entries_ptr)
 		return 0;
 	cr = carrier_of_current(false);
-	if (!cr || cr->unit.kind != UNIT_TOKIO_TASK || !cr->req_id || !h2_undecoded(cr->req_sk))
+	if (!cr || cr->unit.kind != UNIT_TOKIO_TASK || !cr->req_id)
+		return 0;
+	/* What is at the request's address: the request's connection if the stream below is the request's. */
+	c = bpf_map_lookup_elem(&REQ_CONNS, &cr->req_sk);
+	if (!h2_undecoded(c))
 		return 0;
 	if (!rs_stream(c_arg(ctx, 3), &store, &sid))
 		return 0;
-	e = h2_fields_begin(tgid, cr->req_sk, sid, H2F_RESPONSE);
+	e = h2_fields_begin(tgid, c->ref.id, sid, H2F_RESPONSE);
 	if (!e)
 		return 0;
 	rs_scan(frame + RS_FRAME_MAP, cfg, e);

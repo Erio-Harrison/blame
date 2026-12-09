@@ -18,6 +18,8 @@
 #   [9] a process that ends while its TLS probes go on does not leave its
 #       libssl taken for probed
 #  [10] header tables of connections joined late are held to their size
+#  [11] grpc-go: a handler that starts or ends after its connection was
+#       closed is not taken for one of the next connection at that address
 #
 # Usage: lifetime_acceptance.sh [path-to-blame-binary]
 # Env: ONLY (space separated section numbers; default all),
@@ -136,6 +138,24 @@ h2_calls() { # NAME COUNT GAP
 }
 h2_calls "100 connections a second" 1000 0.01
 h2_calls "connections flat out" 10000 0
+
+# What is kept of a connection is let go when it is closed. Kept until it was
+# the least recently used of 8192, these 20000 connections (small headers)
+# cost 14 MiB, and 60000 with 3 KB of headers each 107 MiB.
+spawn python3 "$WORKLOADS/h2_short.py" server "$PORT"
+server=${_TRACKED[-1]}
+sleep 0.5
+ABOVE=60000 start_agent "$WORK/h2_kept.log" --raw --pid "$server" && {
+    start=$(awk '/^VmRSS/ {print $2}' "/proc/$(agent_pid)/status")
+    python3 "$WORKLOADS/h2_short.py" calls "$PORT" 20000 0 >/dev/null
+    sleep 0.5
+    end=$(awk '/^VmRSS/ {print $2}' "/proc/$(agent_pid)/status")
+    stop_agent
+    isnum "$start" && isnum "$end" && (( end - start < 5000 )) \
+        && ok "closed connections are let go (the agent's memory: $((start / 1024)) MiB, then $((end / 1024)) MiB after 20000 connections)" \
+        || bad "the agent's memory: ${start:-?} kB, then ${end:-?} kB after 20000 connections"
+}
+stop_servers
 
 # A query is not part of which method was called, and is not for showing;
 # an id in a path is one route, as over HTTP/1.
@@ -562,6 +582,52 @@ ABOVE=60000 start_agent "$WORK/headers.log" --raw --pid "$server" && {
         || bad "the agent's memory: ${start:-?} kB, then ${end:-?} kB after ${calls:-no} calls"
 }
 stop_servers
+}
+
+# --- [11] handlers that outlive their connection -----------------------------------
+want 11 && {
+echo
+echo "[11] grpc-go: connections closed while their handlers still run"
+# grpc-go hands a stream it has read to its handler after the connection was
+# closed, and the handler answers. By then the socket's address is a later
+# connection's, whose streams have the same ids: found by address alone, the
+# handler was bound to that connection's request (7 to 19 calls of 22000 a
+# run, shown with another goroutine and the wrong time before and after the
+# handler), and 2000 lookups a run were counted as stream ids read wrong.
+GRPC="$TOOLS/grpc_go_truth"
+if [[ -z "$GO_CMD" ]]; then
+    skip "no go command (set GO or put go on PATH)"
+elif ! (cd "$GRPC" && GOTOOLCHAIN=local "$GO_CMD" build -o "$WORK/grpc_go" ./server \
+        && GOTOOLCHAIN=local "$GO_CMD" build -o "$WORK/grpc_churn" ./churn) 2>"$WORK/grpc_build.err"; then
+    bad "the gRPC test programs do not build: $(tail -1 "$WORK/grpc_build.err")"
+else
+    spawn "$WORK/grpc_go" "$PORT" "$WORK/churn.srv" 2
+    server=${_TRACKED[-1]}
+    sleep 0.5
+    start_agent "$WORK/churn.log" --raw --pid "$server" && {
+        "$WORK/grpc_churn" "$PORT" 24 15 2 30 "1500,0,0,0;1000,2000,1500,0;500,500,500,0;300,0,0,0;1000,0,0,5" \
+            >"$WORK/churn.cli" 2>"$WORK/churn.err"
+        sleep 1
+        stop_agent
+        stop_servers
+        R=$(python3 "$WORKLOADS/grpc_check.py" "$WORK/churn.srv" "$WORK/churn.log" "$WORK/churn.cli" 2>&1 | tail -1)
+        cval() { tr ' ' '\n' <<<"$R" | sed -n "s/^$1=//p"; }
+        given_up=$(grep -c '^X ' "$WORK/churn.cli")
+        unmatched=$(grep -aoP '(?<=grpc_handoff_unmatched=)[0-9]+' "$WORK/churn.log" | tail -1)
+        isnum "$(cval followed)" && (( $(cval followed) > 5000 && given_up > 1000 )) \
+            && (( $(cval named) == $(cval reported) && $(cval path_ok) == $(cval paths) \
+                  && $(cval status_ok) == $(cval statuses) && $(cval trace_wrong) == 0 )) \
+            && ok "every call that was answered has its name and status ($(cval reported) calls, $given_up more given up with their connection)" \
+            || bad "calls: $R (given up: $given_up)"
+        isnum "$(cval followed)" && (( $(cval followed) > 5000 && $(cval unit_ok) == $(cval followed) )) \
+            && ok "each is attributed to the goroutine that ran it ($(cval unit_ok) of $(cval followed))" \
+            || bad "attributed to the goroutine that ran it: $(cval unit_ok) of $(cval followed)"
+        [[ "$unmatched" == 0 ]] \
+            && ok "no handler of a closed connection is looked up at its address (grpc_handoff_unmatched=0)" \
+            || bad "grpc_handoff_unmatched=${unmatched:-none} (handlers of closed connections looked up at an address that is another's)"
+    }
+    stop_servers
+fi
 }
 
 echo

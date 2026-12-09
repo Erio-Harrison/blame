@@ -9,6 +9,10 @@
  * - (*Server).addConn(addr, st) registers a new connection's transport. It
  *   runs in the goroutine that has just read the client's preface off the
  *   socket, so that goroutine's connection (UNIT_READS) is the transport's.
+ *   The library goes on using a transport after its connection is closed
+ *   (streams it had read are handed to their handlers, which answer):
+ *   what is kept for it names which connection it was (struct conn_ref),
+ *   and is not used once that one is gone.
  *   (The goroutine that reads the connection from then on is another one,
  *   and the first requests may already have been read by this one.)
  * - (*Server).handleStream(t, stream) runs in the goroutine that will serve
@@ -60,7 +64,7 @@ struct {
 	__uint(type, BPF_MAP_TYPE_LRU_HASH);
 	__uint(max_entries, 16384);
 	__type(key, struct transport_key);
-	__type(value, u64);
+	__type(value, struct conn_ref);
 } GO_TRANSPORTS SEC(".maps");
 
 /* The goroutine running the probed function. */
@@ -98,15 +102,13 @@ static __always_inline bool is_traceparent(const char *n)
 	       n[6] == 'a' && n[7] == 'r' && n[8] == 'e' && n[9] == 'n' && n[10] == 't';
 }
 
-/* The connection the process's own view of a stream is about, if it cannot be decoded here. */
-static __always_inline bool h2_undecoded(u64 sk)
+/* Whether the header blocks of a connection cannot be decoded by the agent: the process's own view of a stream is sent. */
+static __always_inline bool h2_undecoded(const struct conn *c)
 {
-	struct conn *c = bpf_map_lookup_elem(&REQ_CONNS, &sk);
-
 	return c && !c->fresh;
 }
 
-static __always_inline struct h2_fields_event *h2_fields_begin(u32 tgid, u64 sk, u32 sid, u8 what)
+static __always_inline struct h2_fields_event *h2_fields_begin(u32 tgid, u64 conn, u32 sid, u8 what)
 {
 	struct h2_fields_event *e = bpf_ringbuf_reserve(&EVENTS, sizeof(*e), 0);
 
@@ -120,7 +122,7 @@ static __always_inline struct h2_fields_event *h2_fields_begin(u32 tgid, u64 sk,
 	e->hdr.ts_boot_ns = bpf_ktime_get_boot_ns();
 	e->hdr.pid = tgid;
 	e->hdr.tid = (u32)cur_pid_tgid();
-	e->conn = sk;
+	e->conn = conn;
 	e->sid = sid;
 	e->what = what;
 	return e;
@@ -131,14 +133,15 @@ static __always_inline struct h2_fields_event *h2_fields_begin(u32 tgid, u64 sk,
  * frame header, the trace id in the "traceparent" field, the method in the
  * ":path" pseudo-header.
  */
-static __always_inline void go_request_fields(struct pt_regs *ctx, const struct proc_cfg *cfg, u32 tgid, u64 sk)
+static __always_inline void go_request_fields(struct pt_regs *ctx, const struct proc_cfg *cfg, u32 tgid,
+					      const struct conn *c)
 {
 	struct h2_fields_event *e;
 	u64 frame, fields, n, headers_frame;
 	u32 sid = 0;
 	int i;
 
-	if (!h2_undecoded(sk))
+	if (!h2_undecoded(c))
 		return;
 	frame = go_arg(ctx, cfg->grpc_frame_arg);
 	if (!frame)
@@ -149,7 +152,7 @@ static __always_inline void go_request_fields(struct pt_regs *ctx, const struct 
 	if (!fields || !n || !headers_frame ||
 	    bpf_probe_read_user(&sid, sizeof(sid), (void *)(headers_frame + GO_HEADERS_FRAME_STREAM_ID)) || !sid)
 		return;
-	e = h2_fields_begin(tgid, sk, sid, H2F_REQUEST);
+	e = h2_fields_begin(tgid, c->ref.id, sid, H2F_REQUEST);
 	if (!e)
 		return;
 #pragma unroll
@@ -334,8 +337,9 @@ int up_go_grpc_conn(struct pt_regs *ctx)
 {
 	struct transport_key key = {};
 	struct proc_cfg *cfg;
+	struct conn_ref *ref;
 	struct unit_key unit;
-	u64 goid, *sk;
+	u64 goid;
 
 	key.tgid = cur_pid_tgid() >> 32;
 	cfg = bpf_map_lookup_elem(&REQ_PROCS, &key.tgid);
@@ -347,9 +351,12 @@ int up_go_grpc_conn(struct pt_regs *ctx)
 	if (!key.addr || !goid)
 		return 0;
 	unit = goroutine(key.tgid, goid);
-	sk = bpf_map_lookup_elem(&UNIT_READS, &unit);
-	if (sk)
-		bpf_map_update_elem(&GO_TRANSPORTS, &key, sk, BPF_ANY);
+	ref = bpf_map_lookup_elem(&UNIT_READS, &unit);
+	if (ref && conn_of(ref))
+		bpf_map_update_elem(&GO_TRANSPORTS, &key, ref, BPF_ANY);
+	else
+		/* A new transport where an earlier one was: what was kept is not its. */
+		bpf_map_delete_elem(&GO_TRANSPORTS, &key);
 	return 0;
 }
 
@@ -358,8 +365,10 @@ int up_go_grpc_headers(struct pt_regs *ctx)
 {
 	struct transport_key key = {};
 	struct proc_cfg *cfg;
+	struct conn_ref *ref;
 	struct unit_key unit;
-	u64 goid, *sk;
+	struct conn *c;
+	u64 goid;
 
 	key.tgid = cur_pid_tgid() >> 32;
 	key.addr = go_arg(ctx, 0);
@@ -368,20 +377,22 @@ int up_go_grpc_headers(struct pt_regs *ctx)
 	cfg = bpf_map_lookup_elem(&REQ_PROCS, &key.tgid);
 	if (!cfg || cfg->runtime != RT_GO)
 		return 0;
-	sk = bpf_map_lookup_elem(&GO_TRANSPORTS, &key);
-	if (!sk) {
+	ref = bpf_map_lookup_elem(&GO_TRANSPORTS, &key);
+	c = ref ? conn_of(ref) : NULL;
+	if (!c) {
 		/* Not registered, nor seen in an earlier frame: the goroutine that reads the connection is its. */
 		goid = go_current_goid(ctx, cfg);
 		if (!goid)
 			return 0;
 		unit = goroutine(key.tgid, goid);
-		sk = bpf_map_lookup_elem(&UNIT_READS, &unit);
-		if (!sk)
+		ref = bpf_map_lookup_elem(&UNIT_READS, &unit);
+		c = ref ? conn_of(ref) : NULL;
+		if (!c)
 			return 0;
-		bpf_map_update_elem(&GO_TRANSPORTS, &key, sk, BPF_ANY);
+		bpf_map_update_elem(&GO_TRANSPORTS, &key, ref, BPF_ANY);
 	}
 	if (cfg->grpc_frame_arg)
-		go_request_fields(ctx, cfg, key.tgid, *sk);
+		go_request_fields(ctx, cfg, key.tgid, c);
 	return 0;
 }
 
@@ -390,10 +401,11 @@ int up_go_grpc_handle(struct pt_regs *ctx)
 {
 	struct transport_key tkey = {};
 	struct stream_key skey = {};
+	struct conn_ref *ref;
 	struct unit_key unit;
 	struct proc_cfg *cfg;
 	struct carrier *cr;
-	u64 stream, goid, *sk, *req_id;
+	u64 stream, goid, *req_id;
 	u32 sid = 0;
 
 	tkey.tgid = cur_pid_tgid() >> 32;
@@ -407,11 +419,15 @@ int up_go_grpc_handle(struct pt_regs *ctx)
 	if (stream)
 		bpf_probe_read_user(&sid, sizeof(sid), (void *)(stream + cfg->grpc_id_off));
 	goid = go_current_goid(ctx, cfg);
-	/* A connection the probes have seen nothing of yet. */
-	sk = bpf_map_lookup_elem(&GO_TRANSPORTS, &tkey);
-	if (!sk)
+	/*
+	 * A connection the probes have seen nothing of yet, or one that is
+	 * closed: its streams are over, and the same ids at its address are
+	 * another connection's requests.
+	 */
+	ref = bpf_map_lookup_elem(&GO_TRANSPORTS, &tkey);
+	if (!ref || !conn_of(ref))
 		return 0;
-	skey.sk = *sk;
+	skey.sk = ref->sk;
 	skey.sid = sid;
 	req_id = bpf_map_lookup_elem(&REQ_STREAMS, &skey);
 	if (!req_id || !goid) {
@@ -435,7 +451,9 @@ static __always_inline void go_status_field(struct pt_regs *ctx, const struct pr
 {
 	struct transport_key tkey = {};
 	struct h2_fields_event *e;
-	u64 stream, st, status, *sk;
+	struct conn_ref *ref;
+	struct conn *c;
+	u64 stream, st, status;
 	u32 sid = 0, code = 0;
 
 	tkey.tgid = tgid;
@@ -443,8 +461,9 @@ static __always_inline void go_status_field(struct pt_regs *ctx, const struct pr
 	stream = go_arg(ctx, 1);
 	if (!tkey.addr || !stream || cfg->grpc_id_how == GRPC_ID_NONE)
 		return;
-	sk = bpf_map_lookup_elem(&GO_TRANSPORTS, &tkey);
-	if (!sk || !h2_undecoded(*sk))
+	ref = bpf_map_lookup_elem(&GO_TRANSPORTS, &tkey);
+	c = ref ? conn_of(ref) : NULL;
+	if (!h2_undecoded(c))
 		return;
 	if (cfg->grpc_id_how == GRPC_ID_BEHIND_PTR)
 		stream = user_u64(stream);
@@ -454,7 +473,7 @@ static __always_inline void go_status_field(struct pt_regs *ctx, const struct pr
 	status = st ? user_u64(st) : 0;
 	if (status && bpf_probe_read_user(&code, sizeof(code), (void *)(status + GO_STATUS_CODE)))
 		return;
-	e = h2_fields_begin(tgid, *sk, sid, H2F_RESPONSE);
+	e = h2_fields_begin(tgid, c->ref.id, sid, H2F_RESPONSE);
 	if (!e)
 		return;
 	e->has_status = 1;

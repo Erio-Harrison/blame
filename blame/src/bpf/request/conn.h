@@ -108,6 +108,8 @@ static __always_inline struct conn *conn_new(struct sock *sk, u8 cls)
 		c->rx.st = HS_UNSYNC;
 		c->tx.st = HS_UNSYNC;
 	}
+	c->ref.sk = key;
+	c->ref.id = __sync_fetch_and_add(&conn_next_id, 1) + 1;
 	if (bpf_map_update_elem(&REQ_CONNS, &key, c, BPF_ANY)) {
 		bump(REQ_CONN_INSERT_FAILED);
 		return NULL;

@@ -484,6 +484,24 @@ int req_exit_connect(struct trace_event_raw_sys_exit *ctx)
 	return 0;
 }
 
+/*
+ * Tell the agent a connection it keeps header state of is over. Not woken
+ * for it: it is only to let go of what is kept. One that is not told (the
+ * buffer is full) keeps it until it is the least recently used.
+ */
+static __always_inline void conn_closed(const struct conn *c)
+{
+	struct conn_closed_event e = {};
+
+	fill_header(&e.hdr, EVENT_CONN_CLOSED);
+	e.hdr.pid = c->tgid;
+	e.conn = c->ref.id;
+	if (bpf_ringbuf_output(&EVENTS, &e, sizeof(e), BPF_RB_NO_WAKEUP))
+		bump(RINGBUF_FULL);
+	else
+		bump(EVENTS_PRODUCED);
+}
+
 /* Every way a TCP socket with a file goes away ends here. */
 SEC("fentry/tcp_close")
 int BPF_PROG(req_tcp_close, struct sock *sk)
@@ -503,6 +521,8 @@ int BPF_PROG(req_tcp_close, struct sock *sk)
 		if (c->tls == 2 && c->tls_hello == 3 && !c->ktls)
 			bump(TLS_UNREAD);
 		h2_abort_streams(key, c);
+		if (c->h2_told)
+			conn_closed(c);
 		/* A response without a length ends with the connection. */
 		if (c->tx.st == HS_BODY_EOF && c->popped != c->pushed) {
 			req_finish(c->queue[c->popped & (REQ_QUEUE - 1)], c->last_tx_ns, c->tx.status,

@@ -8,7 +8,7 @@
 #ifndef BLAME_H
 #define BLAME_H
 
-#define EVENT_VERSION 6
+#define EVENT_VERSION 7
 #define COMM_LEN 16
 #define FILENAME_LEN 128
 #define CGROUP_PATH_LEN 512
@@ -32,6 +32,7 @@ enum event_kind {
 	EVENT_H2_HEADERS = 4,
 	EVENT_TASK_SAMPLE = 5,
 	EVENT_H2_FIELDS = 6,
+	EVENT_CONN_CLOSED = 7,
 };
 
 struct event_header {
@@ -416,6 +417,11 @@ struct request_event {
  */
 struct h2_headers_event {
 	struct event_header hdr;
+	/*
+	 * Which connection: a number given to each when it is first seen, never
+	 * to another (not its socket's address, which the next connection has).
+	 * The same in every event that names a connection.
+	 */
 	u64 conn;
 	u32 seq;
 	u32 sid;
@@ -473,6 +479,16 @@ struct h2_fields_event {
 	/* The 32 hex digits of the trace id. */
 	char trace[32];
 	char path[H2F_PATH_LEN];
+};
+
+/*
+ * A client-facing HTTP/2 connection the agent was sent header blocks of
+ * (h2_headers_event) is closed: nothing more comes of it. Sent after every
+ * other event of the connection.
+ */
+struct conn_closed_event {
+	struct event_header hdr;
+	u64 conn;
 };
 
 /* Index into COUNTERS. Every discard path lands in one of these. */
@@ -672,6 +688,8 @@ ASSERT_OFFSET(struct request_event, parked_waker_client_ns, 536);
 ASSERT_OFFSET(struct request_event, irq_ns, 544);
 ASSERT_LAYOUT(struct h2_headers_event, 320);
 ASSERT_OFFSET(struct h2_headers_event, data, 64);
+ASSERT_LAYOUT(struct conn_closed_event, 48);
+ASSERT_OFFSET(struct conn_closed_event, conn, 40);
 ASSERT_LAYOUT(struct h2_fields_event, 208);
 ASSERT_OFFSET(struct h2_fields_event, trace, 64);
 ASSERT_OFFSET(struct h2_fields_event, path, 96);

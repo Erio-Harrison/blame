@@ -111,9 +111,11 @@ struct h2_run {
 	u8 fresh;
 	/* The call opened a stream. */
 	u8 opened;
-	u8 _pad[4];
-	/* The connection, for the header events. */
-	u64 sk;
+	/* Part of a header block was sent to the agent. */
+	u8 exported;
+	u8 _pad[3];
+	/* The connection (conn.ref.id), for the header events. */
+	u64 conn;
 	u64 cgroup_id;
 	u32 tgid;
 	u32 tid;
@@ -135,6 +137,7 @@ static __always_inline void h2_export(struct h2_run *x, u64 n)
 	u64 unread;
 
 	e->seq = h->hseq++;
+	x->exported = 1;
 	if (len > H2_HDR_CHUNK)
 		len = H2_HDR_CHUNK;
 	if (!x->seg_base || bpf_probe_read_user(e->data, len, (void *)(x->seg_base + x->so))) {
@@ -151,7 +154,7 @@ static __always_inline void h2_export(struct h2_run *x, u64 n)
 	e->hdr.ifindex = 0;
 	e->hdr.pid = x->tgid;
 	e->hdr.tid = x->tid;
-	e->conn = x->sk;
+	e->conn = x->conn;
 	e->sid = ((u32)h->hdr[5] << 24 | (u32)h->hdr[6] << 16 | (u32)h->hdr[7] << 8 | h->hdr[8]) &
 		 0x7fffffff;
 	e->tx = x->is_tx;

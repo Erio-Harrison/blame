@@ -149,6 +149,17 @@ _Static_assert(TL_KINDS == 4, "indexes are masked with 3");
 /* What woke a sleeping thread. */
 enum { WAKE_OTHER = 0, WAKE_CLIENT, WAKE_LISTEN, WAKE_DOWN };
 
+/*
+ * A connection as something that may outlive it remembers it (the goroutine
+ * or task that read it, a library's object for it): where it is, and which
+ * one it was. Without `id`, what is remembered of a closed connection names
+ * the next one at its socket's address, whose stream ids start at 1 again.
+ */
+struct conn_ref {
+	u64 sk;
+	u64 id;
+};
+
 struct conn {
 	u8 cls;
 	/* Downstream socket: the call in progress mixes two requests. */
@@ -206,8 +217,16 @@ struct conn {
 	 * socket calls carry plaintext from then on.
 	 */
 	u8 ktls;
-	u8 _pad_tls[5];
+	/* HTTP/2: the agent was sent header blocks of it, and keeps what they said until told it is closed. */
+	u8 h2_told;
+	u8 _pad_tls[4];
 	char rx_line[REQ_LINE_LEN];
+	/*
+	 * Which connection this is: where its socket is, by which it is found
+	 * here, and a number no other one is given. The address is a later
+	 * connection's as soon as this one is closed.
+	 */
+	struct conn_ref ref;
 };
 
 struct req_state {
@@ -248,7 +267,7 @@ struct req_state {
 	u64 down_transfer_ns;
 	u64 down_calls;
 	char line[REQ_LINE_LEN];
-	/* HTTP/2: the connection, as header events name it. */
+	/* HTTP/2: the connection (conn.ref.id), as header events name it. */
 	u64 conn;
 	/*
 	 * When the handler a runtime bound it to (SRC_RUNTIME) first ran for it;
@@ -550,6 +569,24 @@ struct {
 	__type(value, struct conn);
 } REQ_CONNS SEC(".maps");
 
+u64 conn_next_id;
+
+/* The connection `ref` was made of, if it is still there. */
+static __always_inline struct conn *conn_of(const struct conn_ref *ref)
+{
+	struct conn *c = bpf_map_lookup_elem(&REQ_CONNS, &ref->sk);
+
+	return c && c->ref.id == ref->id ? c : NULL;
+}
+
+/* The number of the connection at `sk`; 0 if it is not followed. */
+static __always_inline u64 conn_id_at(u64 sk)
+{
+	struct conn *c = bpf_map_lookup_elem(&REQ_CONNS, &sk);
+
+	return c ? c->ref.id : 0;
+}
+
 /*
  * OpenMP (runtime/omp.h). A thread that enters a parallel region hands out
  * work by a pointer to what the region shares, on its own stack: every thread
@@ -631,7 +668,7 @@ struct {
 	__uint(type, BPF_MAP_TYPE_LRU_HASH);
 	__uint(max_entries, 16384);
 	__type(key, struct unit_key);
-	__type(value, u64);
+	__type(value, struct conn_ref);
 } UNIT_READS SEC(".maps");
 
 /*
@@ -651,6 +688,8 @@ struct {
 #define H2C_FRAMES 4096
 
 struct h2c {
+	/* Which connection (conn.ref.id; 0 if it is not followed): the next one at the address is not this. */
+	u64 conn;
 	u64 arr_t[H2C_ARR];
 	u32 arr_seq[H2C_ARR];
 	u32 arr_i;

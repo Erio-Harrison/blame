@@ -12,7 +12,7 @@
 ///
 /// The agent rejects records carrying a version it does not know rather than
 /// reinterpreting their bytes. Bump this on any layout change.
-pub const EVENT_VERSION: u16 = 6;
+pub const EVENT_VERSION: u16 = 7;
 
 /// Length of a `comm` string, matching the kernel's `TASK_COMM_LEN`.
 pub const COMM_LEN: usize = 16;
@@ -39,6 +39,7 @@ pub enum EventKind {
     H2Headers = 4,
     TaskSample = 5,
     H2Fields = 6,
+    ConnClosed = 7,
 }
 
 impl EventKind {
@@ -50,6 +51,7 @@ impl EventKind {
             4 => Some(Self::H2Headers),
             5 => Some(Self::TaskSample),
             6 => Some(Self::H2Fields),
+            7 => Some(Self::ConnClosed),
             _ => None,
         }
     }
@@ -462,6 +464,9 @@ pub const H2H_FROM_START: u8 = 2;
 #[derive(Clone, Copy)]
 pub struct H2Headers {
     pub hdr: EventHeader,
+    /// Which connection: a number the kernel side gives each one when it is
+    /// first seen, and never to another (not its socket's address, which the
+    /// next connection has). The same in every event that names a connection.
     pub conn: u64,
     pub seq: u32,
     pub sid: u32,
@@ -503,6 +508,16 @@ pub struct H2Fields {
     pub _pad: u32,
     pub trace: [u8; 32],
     pub path: [u8; H2F_PATH_LEN],
+}
+
+/// A client-facing HTTP/2 connection the agent was sent [`H2Headers`] of is
+/// closed: nothing more comes of it. After every other event of the
+/// connection.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ConnClosedEvent {
+    pub hdr: EventHeader,
+    pub conn: u64,
 }
 
 /// The start of a task that a connection's task has just spawned, for the
@@ -884,6 +899,8 @@ const _: () = {
     assert!(offset_of!(RequestEvent, conn) == 280);
     assert!(size_of::<H2Headers>() == 64);
     assert!(size_of::<TaskSampleEvent>() == 584);
+    assert!(size_of::<ConnClosedEvent>() == 48);
+    assert!(offset_of!(ConnClosedEvent, conn) == 40);
     assert!(size_of::<H2Fields>() == 208);
     assert!(offset_of!(H2Fields, trace) == 64);
     assert!(offset_of!(H2Fields, path) == 96);
@@ -1022,6 +1039,12 @@ impl H2Fields {
 
     pub fn path_bytes(&self) -> &[u8] {
         &self.path[..(self.path_len as usize).min(H2F_PATH_LEN)]
+    }
+}
+
+impl ConnClosedEvent {
+    pub fn parse(buf: &[u8]) -> Option<&Self> {
+        parse_prefix(buf)
     }
 }
 

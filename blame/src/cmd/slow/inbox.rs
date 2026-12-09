@@ -2,8 +2,8 @@
 //! where tokio tasks keep their HTTP/2 stream id, from samples of them.
 
 use blame_common::{
-    CgroupMkdirEvent, Counter, EVENT_VERSION, EventHeader, EventKind, H2Fields, H2Headers,
-    REQ_F_HTTP2, RequestEvent, TaskSampleEvent,
+    CgroupMkdirEvent, ConnClosedEvent, Counter, EVENT_VERSION, EventHeader, EventKind, H2Fields,
+    H2Headers, RequestEvent, TaskSampleEvent,
 };
 use libbpf_rs::{MapCore, MapFlags};
 
@@ -44,9 +44,7 @@ impl Ord for Slowest {
 /// What the ring buffer callback hands to the main loop.
 #[derive(Default)]
 pub(super) struct Inbox {
-    /// Requests, each with what its HTTP/2 stream's header blocks said if
-    /// they were all in when its record came (`H2Meta::take_finished`).
-    pub(super) requests: Vec<(RequestEvent, Option<Meta>)>,
+    pub(super) requests: Vec<RequestEvent>,
     pub(super) cgroups: Vec<CgroupMkdirEvent>,
     /// What HTTP/2 streams are, from their header blocks.
     pub(super) meta: H2Meta,
@@ -75,12 +73,7 @@ pub(super) fn receive(inbox: &mut Inbox, record: &[u8]) {
         .and_then(|header| EventKind::from_raw(header.kind));
     match kind {
         Some(EventKind::Request) => match RequestEvent::parse(record) {
-            Some(event) => {
-                let early = (event.flags & REQ_F_HTTP2 != 0)
-                    .then(|| inbox.meta.take_finished(event.conn, event.stream_id))
-                    .flatten();
-                inbox.requests.push((*event, early));
-            }
+            Some(event) => inbox.requests.push(*event),
             None => inbox.rejected += 1,
         },
         Some(EventKind::CgroupMkdir) => match CgroupMkdirEvent::parse(record) {
@@ -89,6 +82,10 @@ pub(super) fn receive(inbox: &mut Inbox, record: &[u8]) {
         },
         Some(EventKind::H2Headers) => match H2Headers::parse(record) {
             Some((head, data)) => inbox.meta.on_headers(head, data),
+            None => inbox.rejected += 1,
+        },
+        Some(EventKind::ConnClosed) => match ConnClosedEvent::parse(record) {
+            Some(event) => inbox.meta.on_closed(event.conn),
             None => inbox.rejected += 1,
         },
         Some(EventKind::H2Fields) => match H2Fields::parse(record) {

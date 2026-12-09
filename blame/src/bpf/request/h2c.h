@@ -55,10 +55,25 @@ struct {
 	__type(value, struct h2c_place);
 } H2C_STREAMS SEC(".maps");
 
+/*
+ * What is kept of the connection at `sk`. Not what was kept of an earlier
+ * one at the same address, which is dropped here.
+ */
+static __always_inline struct h2c *h2c_of(u64 sk)
+{
+	struct h2c *h = bpf_map_lookup_elem(&H2C_CONNS, &sk);
+
+	if (h && h->conn != conn_id_at(sk)) {
+		bpf_map_delete_elem(&H2C_CONNS, &sk);
+		return NULL;
+	}
+	return h;
+}
+
 /* Data arrived on `sk`, reaching `seq` in its byte stream. */
 static __always_inline void h2c_arrived(u64 sk, u64 now)
 {
-	struct h2c *h = bpf_map_lookup_elem(&H2C_CONNS, &sk);
+	struct h2c *h = h2c_of(sk);
 	struct tcp_sock *tp = (struct tcp_sock *)sk;
 	u32 i;
 
@@ -268,7 +283,7 @@ static __always_inline bool h2c_header_rest(struct h2c_walk *w, const struct h2c
  */
 static __always_inline void h2c_read(u64 sk, u64 base, u32 len)
 {
-	struct h2c *h = bpf_map_lookup_elem(&H2C_CONNS, &sk);
+	struct h2c *h = h2c_of(sk);
 	struct tcp_sock *tp = (struct tcp_sock *)sk;
 	struct h2c_walk w = {};
 
@@ -340,7 +355,7 @@ unplaced:
 /* A read of `sk` whose bytes are not walked (not one piece that is seen): as one out of step. */
 static __always_inline void h2c_unread(u64 sk)
 {
-	struct h2c *h = bpf_map_lookup_elem(&H2C_CONNS, &sk);
+	struct h2c *h = h2c_of(sk);
 
 	if (!h)
 		return;
@@ -375,6 +390,7 @@ static __always_inline void h2c_new(u64 sk, bool synced, u64 how)
 	h->known_from = BPF_CORE_READ((struct tcp_sock *)sk, rcv_nxt);
 	h->synced = synced;
 	h->gen = bpf_get_prandom_u32();
+	h->conn = conn_id_at(sk);
 	if (!bpf_map_update_elem(&H2C_CONNS, &sk, h, how))
 		bump(H2C_FOLLOWED);
 }
@@ -402,7 +418,7 @@ static __always_inline void h2c_wrote(u64 sk, u64 base, u32 len)
  */
 static __always_inline void h2c_handle(const struct unit_key *reader, u64 sk, u32 sid)
 {
-	struct h2c *h = bpf_map_lookup_elem(&H2C_CONNS, &sk);
+	struct h2c *h = h2c_of(sk);
 	struct unit_path *p = path_of(reader, false);
 	struct h2c_key key = { .sk = sk, .sid = sid };
 	struct h2c_place *place;

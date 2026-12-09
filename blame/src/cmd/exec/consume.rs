@@ -80,9 +80,12 @@ fn handle(record: &[u8], debug: bool, stats: &ConsumerStats, wall_offset: i128) 
             }
         }
         // Only `blame slow` asks for these.
-        Some(EventKind::H2Headers | EventKind::TaskSample | EventKind::H2Fields) => {
-            bump(&stats.malformed)
-        }
+        Some(
+            EventKind::H2Headers
+            | EventKind::TaskSample
+            | EventKind::H2Fields
+            | EventKind::ConnClosed,
+        ) => bump(&stats.malformed),
         Some(EventKind::CgroupMkdir) => {
             let Some(event) = CgroupMkdirEvent::parse(record) else {
                 bump(&stats.malformed);

@@ -525,18 +525,10 @@ fn print_requests(
     }
     let slow_ns = (opt.above.max(0.0) * 1e6) as u64;
     let mut out = batch_out();
-    for (event, early) in requests.drain(..) {
+    for event in requests.drain(..) {
         let http2 = event.flags & REQ_F_HTTP2 != 0;
         let what = http2
-            .then(|| {
-                meta.take_at(
-                    early,
-                    event.conn,
-                    event.stream_id,
-                    event.hdr.ts_boot_ns,
-                    event.end_boot_ns,
-                )
-            })
+            .then(|| meta.take_at(event.conn, event.stream_id, event.end_boot_ns))
             .flatten();
         // The kernel side reports every request, to be summed up here;
         // only the slow ones are listed.
@@ -561,6 +553,7 @@ fn print_requests(
         print_request(&mut out, &event, what.as_ref(), resolver, opt, wall_offset);
     }
     let _ = out.flush();
+    meta.forget_closed();
 }
 
 #[cfg(test)]

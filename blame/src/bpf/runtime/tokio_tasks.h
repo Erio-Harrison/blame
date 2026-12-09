@@ -172,14 +172,15 @@ int up_tokio_spawn(struct pt_regs *ctx)
 	struct stream_key skey = {};
 	struct task_stream_off *off;
 	struct unit_key unit;
-	u64 header, child, *sk, *req_id;
+	struct conn_ref *ref;
+	u64 header, child, *req_id;
 	u32 a = 0, b = 0, zero = 0;
 
 	if (!cr || cr->unit.kind != UNIT_TOKIO_TASK)
 		return 0;
 	header = c_arg(ctx, 1);
-	sk = bpf_map_lookup_elem(&UNIT_READS, &cr->unit);
-	if (!sk) {
+	ref = bpf_map_lookup_elem(&UNIT_READS, &cr->unit);
+	if (!ref) {
 		/*
 		 * Not the task that reads an HTTP/2 connection: a task working
 		 * for a request spawned another one for it (tokio::spawn, also
@@ -195,6 +196,9 @@ int up_tokio_spawn(struct pt_regs *ctx)
 		}
 		return 0;
 	}
+	/* The connection it read is closed: what it spawns now serves none of its streams. */
+	if (!conn_of(ref))
+		return 0;
 	child = tokio_header_id(header, &kind.vtable);
 	if (!child)
 		return 0;
@@ -219,7 +223,7 @@ int up_tokio_spawn(struct pt_regs *ctx)
 		e->hdr.ifindex = 0;
 		e->hdr.pid = kind.tgid;
 		e->hdr.tid = (u32)cur_pid_tgid();
-		e->conn = *sk;
+		e->conn = ref->id;
 		e->parent = cr->unit.id;
 		e->child = child;
 		e->vtable = kind.vtable;
@@ -238,7 +242,7 @@ int up_tokio_spawn(struct pt_regs *ctx)
 		return 0;
 	bpf_probe_read_user(&a, sizeof(a), (void *)(header + off->a));
 	bpf_probe_read_user(&b, sizeof(b), (void *)(header + off->b));
-	skey.sk = *sk;
+	skey.sk = ref->sk;
 	skey.sid = a;
 	req_id = a == b && (a & 1) ? bpf_map_lookup_elem(&REQ_STREAMS, &skey) : NULL;
 	if (!req_id) {
