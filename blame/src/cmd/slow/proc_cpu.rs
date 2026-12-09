@@ -196,10 +196,14 @@ impl Tracker {
         }
         // Every traced process, from the first read on: one with nothing in
         // the table yet is counted from then, not from when it first waited.
+        let mut groups = HashMap::new();
         for pid in &traced {
-            if let Some(ns) =
-                self.throttled_since(Path::new("/proc"), Path::new("/sys/fs/cgroup"), *pid)
-            {
+            if let Some(ns) = self.throttled_since(
+                Path::new("/proc"),
+                Path::new("/sys/fs/cgroup"),
+                *pid,
+                &mut groups,
+            ) {
                 *self.throttled.entry(*pid).or_default() += ns;
             }
         }
@@ -217,7 +221,19 @@ impl Tracker {
     /// control groups (cgroup v2: its own and those above it) has been
     /// throttled. `None`: none of them has the figure, or the process is
     /// gone. A group first seen now counts from now.
-    fn throttled_since(&mut self, proc: &Path, cgroupfs: &Path, pid: u32) -> Option<u64> {
+    ///
+    /// `groups`: what each group read in this round of processes added
+    /// since the last round. A group is read once a round: read again for
+    /// the next process in it, nothing had been added since the first
+    /// one's read, and of two servers in one limited group one was shown
+    /// 27 s throttled and the other none.
+    fn throttled_since(
+        &mut self,
+        proc: &Path,
+        cgroupfs: &Path,
+        pid: u32,
+        groups: &mut HashMap<PathBuf, Option<u64>>,
+    ) -> Option<u64> {
         let membership = std::fs::read_to_string(proc.join(pid.to_string()).join("cgroup")).ok()?;
         let path = membership
             .lines()
@@ -225,9 +241,19 @@ impl Tracker {
         let mut dir = cgroupfs.join(path.trim_start_matches('/'));
         let mut most: Option<u64> = None;
         loop {
-            if let Some(now) = throttled_ns(&dir.join("cpu.stat")) {
-                let then = self.last_throttled.insert(dir.clone(), now).unwrap_or(now);
-                most = Some(most.unwrap_or(0).max(now.saturating_sub(then)));
+            let added = match groups.get(&dir) {
+                Some(added) => *added,
+                None => {
+                    let added = throttled_ns(&dir.join("cpu.stat")).map(|now| {
+                        let then = self.last_throttled.insert(dir.clone(), now).unwrap_or(now);
+                        now.saturating_sub(then)
+                    });
+                    groups.insert(dir.clone(), added);
+                    added
+                }
+            };
+            if let Some(added) = added {
+                most = Some(most.unwrap_or(0).max(added));
             }
             if dir == cgroupfs || !dir.pop() || !dir.starts_with(cgroupfs) {
                 break;
@@ -444,6 +470,8 @@ mod tests {
         std::fs::create_dir_all(proc.join("42")).unwrap();
         std::fs::create_dir_all(fs.join("a/b")).unwrap();
         std::fs::write(proc.join("42/cgroup"), "0::/a/b\n").unwrap();
+        std::fs::create_dir_all(proc.join("44")).unwrap();
+        std::fs::write(proc.join("44/cgroup"), "0::/a/b\n").unwrap();
         let stat = |file: &str, us: u64| {
             std::fs::write(
                 fs.join(file),
@@ -454,13 +482,24 @@ mod tests {
         stat("a/cpu.stat", 100);
         stat("a/b/cpu.stat", 5);
         let mut tracker = Tracker::default();
-        assert_eq!(tracker.throttled_since(&proc, &fs, 42), Some(0));
+        let mut round = HashMap::new();
+        assert_eq!(tracker.throttled_since(&proc, &fs, 42, &mut round), Some(0));
+        assert_eq!(tracker.throttled_since(&proc, &fs, 44, &mut round), Some(0));
         // The group above was throttled 30 us more, its own 2 us more.
         stat("a/cpu.stat", 130);
         stat("a/b/cpu.stat", 7);
-        assert_eq!(tracker.throttled_since(&proc, &fs, 42), Some(30_000));
+        let mut round = HashMap::new();
+        assert_eq!(
+            tracker.throttled_since(&proc, &fs, 42, &mut round),
+            Some(30_000)
+        );
+        // Another process of the same group, in the same round: the same.
+        assert_eq!(
+            tracker.throttled_since(&proc, &fs, 44, &mut round),
+            Some(30_000)
+        );
         // No cpu.stat with the figure anywhere: none.
-        assert_eq!(tracker.throttled_since(&proc, &fs, 43), None);
+        assert_eq!(tracker.throttled_since(&proc, &fs, 43, &mut round), None);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
