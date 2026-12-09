@@ -3,7 +3,7 @@
 
 use blame_common::{
     CgroupMkdirEvent, Counter, EVENT_VERSION, EventHeader, EventKind, H2Fields, H2Headers,
-    RequestEvent, TaskSampleEvent,
+    REQ_F_HTTP2, RequestEvent, TaskSampleEvent,
 };
 use libbpf_rs::{MapCore, MapFlags};
 
@@ -44,7 +44,9 @@ impl Ord for Slowest {
 /// What the ring buffer callback hands to the main loop.
 #[derive(Default)]
 pub(super) struct Inbox {
-    pub(super) requests: Vec<RequestEvent>,
+    /// Requests, each with what its HTTP/2 stream's header blocks said if
+    /// they were all in when its record came (`H2Meta::take_finished`).
+    pub(super) requests: Vec<(RequestEvent, Option<Meta>)>,
     pub(super) cgroups: Vec<CgroupMkdirEvent>,
     /// What HTTP/2 streams are, from their header blocks.
     pub(super) meta: H2Meta,
@@ -73,7 +75,12 @@ pub(super) fn receive(inbox: &mut Inbox, record: &[u8]) {
         .and_then(|header| EventKind::from_raw(header.kind));
     match kind {
         Some(EventKind::Request) => match RequestEvent::parse(record) {
-            Some(event) => inbox.requests.push(*event),
+            Some(event) => {
+                let early = (event.flags & REQ_F_HTTP2 != 0)
+                    .then(|| inbox.meta.take_finished(event.conn, event.stream_id))
+                    .flatten();
+                inbox.requests.push((*event, early));
+            }
             None => inbox.rejected += 1,
         },
         Some(EventKind::CgroupMkdir) => match CgroupMkdirEvent::parse(record) {

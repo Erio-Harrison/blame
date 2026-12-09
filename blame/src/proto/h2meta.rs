@@ -135,8 +135,11 @@ struct Conn {
 #[derive(Default)]
 pub struct H2Meta {
     conns: HashMap<u64, Conn>,
-    finished: HashMap<(u64, u32), Meta>,
-    order: VecDeque<(u64, u32)>,
+    /// Finished streams, each with which `finish` made it: the queue of
+    /// what to forget first names it, as `fields_order` does.
+    finished: HashMap<(u64, u32), (u64, Meta)>,
+    order: VecDeque<((u64, u32), u64)>,
+    finished_generation: u64,
     paths: HashMap<Box<[u8]>, Rc<str>>,
     fields: HashMap<(u64, u32), Fields>,
     fields_order: VecDeque<((u64, u32), u64)>,
@@ -263,7 +266,13 @@ impl H2Meta {
         let decoded = dir
             .decoder
             .decode(&dir.block, |name, value| match (tx, name) {
-                (false, b":path") => meta.path = Some(shared_path(paths, value)),
+                // Without its query, as the kernel side leaves an HTTP/1
+                // path: a query is not which method was called (each one
+                // was a row of its own) and is not for showing (tokens).
+                (false, b":path") => {
+                    let end = value.iter().position(|&b| b == b'?');
+                    meta.path = Some(shared_path(paths, &value[..end.unwrap_or(value.len())]));
+                }
                 (false, b"traceparent") => meta.trace = trace_id(value),
                 (true, b"grpc-status") => {
                     meta.grpc_status = std::str::from_utf8(value).ok().and_then(|v| v.parse().ok());
@@ -348,11 +357,36 @@ impl H2Meta {
     }
 
     fn finish(&mut self, conn: u64, sid: u32, meta: Meta) {
-        if self.finished.insert((conn, sid), meta).is_none() {
-            self.order.push_back((conn, sid));
+        // A socket address is used again by a later connection, and stream
+        // ids start over on it: the queue holds a key once for every time
+        // it was finished, and only the entry of that time is its to drop.
+        // (Dropping by key alone, the entry just made went with the oldest
+        // mention of its key: from the 16385th connection at one address
+        // on, no call had its name.)
+        let generation = self.finished_generation;
+        self.finished_generation += 1;
+        self.finished.insert((conn, sid), (generation, meta));
+        self.order.push_back(((conn, sid), generation));
+        let live = |finished: &HashMap<(u64, u32), (u64, Meta)>, key: &(u64, u32), made: u64| {
+            finished
+                .get(key)
+                .is_some_and(|(generation, _)| *generation == made)
+        };
+        // Those shown already are only in the queue: they go without
+        // counting, so that the queue is no longer than what is kept.
+        while let Some(&(key, made)) = self.order.front()
+            && (self.finished.len() > FINISHED_MAX || !live(&self.finished, &key, made))
+        {
+            if live(&self.finished, &key, made) {
+                self.finished.remove(&key);
+            }
+            self.order.pop_front();
         }
-        while self.order.len() > FINISHED_MAX {
-            if let Some(key) = self.order.pop_front() {
+        // One never shown at the front holds back those behind it.
+        while self.order.len() > 2 * FINISHED_MAX {
+            if let Some((key, made)) = self.order.pop_front()
+                && live(&self.finished, &key, made)
+            {
                 self.finished.remove(&key);
             }
         }
@@ -368,7 +402,7 @@ impl H2Meta {
     /// What is known about a stream whose request is being shown. `None`
     /// if none of its header blocks was seen.
     pub fn take(&mut self, conn: u64, sid: u32) -> Option<Meta> {
-        if let Some(meta) = self.finished.remove(&(conn, sid)) {
+        if let Some((_, meta)) = self.finished.remove(&(conn, sid)) {
             return Some(meta);
         }
         // Its last header block has not come by yet (it was cut across two
@@ -376,11 +410,32 @@ impl H2Meta {
         self.conns.get_mut(&conn)?.streams.remove(&sid)
     }
 
+    /// What the header blocks of a stream that has ended said, asked when
+    /// the request's record comes in, in the order the kernel side wrote
+    /// the records: the stream's last header block is before it, and the
+    /// first one of the next connection at the same socket address is after
+    /// it. Asked only once all the records at hand were taken in, the next
+    /// connection's stream of the same id had taken this one's place: of
+    /// connections of one call each, opened 20 a second, 22% of the calls
+    /// had no name, and one could be given the next one's trace.
+    pub fn take_finished(&mut self, conn: u64, sid: u32) -> Option<Meta> {
+        self.finished.remove(&(conn, sid)).map(|(_, meta)| meta)
+    }
+
     /// As `take`, with what the server process read of the stream added
     /// where the header blocks gave nothing, if it was read while the request
     /// was in progress (`start_ns` to `end_ns`, boot time): the same stream
     /// id on a later connection that has the same address is not this one.
-    pub fn take_at(&mut self, conn: u64, sid: u32, start_ns: u64, end_ns: u64) -> Option<Meta> {
+    ///
+    /// `early`: what `take_finished` gave when the request's record came in.
+    pub fn take_at(
+        &mut self,
+        early: Option<Meta>,
+        conn: u64,
+        sid: u32,
+        start_ns: u64,
+        end_ns: u64,
+    ) -> Option<Meta> {
         let within = |at: Option<u64>| {
             at.is_some_and(|at| at + FIELDS_SLACK_NS >= start_ns && at <= end_ns + FIELDS_SLACK_NS)
         };
@@ -394,7 +449,7 @@ impl H2Meta {
                 Some(_) => within(f.request_ns),
                 None => within(f.status_ns),
             });
-        let mut meta = self.take(conn, sid);
+        let mut meta = early.or_else(|| self.take(conn, sid));
         if let Some(read) = read {
             let meta = meta.get_or_insert_with(Meta::default);
             meta.path = meta.path.take().or(read.path);
@@ -534,12 +589,12 @@ mod tests {
         let mut meta = H2Meta::default();
         meta.on_fields(&request_fields(7, 3, 1_000, TRACE, "/x.S/U"));
         meta.on_fields(&status_field(7, 3, 1_900, 14));
-        let got = meta.take_at(7, 3, 900, 2_000).unwrap();
+        let got = meta.take_at(None, 7, 3, 900, 2_000).unwrap();
         assert_eq!(got.path.as_deref(), Some("/x.S/U"));
         assert_eq!(got.trace(), Some("4bf92f3577b34da6a3ce929d0e0e4736"));
         assert_eq!(got.grpc_status, Some(14));
         // Used once.
-        assert_eq!(meta.take_at(7, 3, 900, 2_000), None);
+        assert_eq!(meta.take_at(None, 7, 3, 900, 2_000), None);
     }
 
     #[test]
@@ -550,7 +605,7 @@ mod tests {
         let mut meta = H2Meta::default();
         meta.on_fields(&request_fields(7, 3, 1_000_000, TRACE, "/x.S/U"));
         meta.on_fields(&status_field(7, 3, 150_000_000, 4));
-        let got = meta.take_at(7, 3, 900_000, 20_000_000).unwrap();
+        let got = meta.take_at(None, 7, 3, 900_000, 20_000_000).unwrap();
         assert_eq!(got.trace(), Some("4bf92f3577b34da6a3ce929d0e0e4736"));
         assert_eq!(got.path.as_deref(), Some("/x.S/U"));
         // Not the request's: written after it was over.
@@ -564,7 +619,7 @@ mod tests {
         let block = client.encode(vec![(&b":path"[..], &b"/from.Blocks/M"[..])]);
         meta.on_headers(&head(7, 0, 5, false, FLAG_END_HEADERS, WHOLE, 0), &block);
         meta.on_fields(&request_fields(7, 5, 1_000, TRACE, "/from.Process/M"));
-        let got = meta.take_at(7, 5, 900, 2_000).unwrap();
+        let got = meta.take_at(None, 7, 5, 900, 2_000).unwrap();
         assert_eq!(got.path.as_deref(), Some("/from.Blocks/M"));
         assert_eq!(got.trace(), Some("4bf92f3577b34da6a3ce929d0e0e4736"));
     }
@@ -574,14 +629,14 @@ mod tests {
         // The same stream id on an earlier connection at the same address.
         let mut meta = H2Meta::default();
         meta.on_fields(&request_fields(7, 3, 1_000_000_000, TRACE, "/old.S/M"));
-        assert_eq!(meta.take_at(7, 3, 5_000_000_000, 5_100_000_000), None);
+        assert_eq!(meta.take_at(None, 7, 3, 5_000_000_000, 5_100_000_000), None);
         // A later request's fields do not belong to an earlier one either.
         meta.on_fields(&request_fields(7, 3, 9_000_000_000, TRACE, "/new.S/M"));
-        assert_eq!(meta.take_at(7, 3, 5_000_000_000, 5_100_000_000), None);
+        assert_eq!(meta.take_at(None, 7, 3, 5_000_000_000, 5_100_000_000), None);
         // A status with no request fields of its own cannot be joined to old ones.
         meta.on_fields(&request_fields(8, 3, 1_000, TRACE, "/old.S/M"));
         meta.on_fields(&status_field(8, 3, 5_000_000_050, 0));
-        assert_eq!(meta.take_at(8, 3, 5_000_000_000, 5_100_000_000), None);
+        assert_eq!(meta.take_at(None, 8, 3, 5_000_000_000, 5_100_000_000), None);
     }
 
     #[test]
@@ -593,17 +648,17 @@ mod tests {
         e.trace = [b'0'; 32];
         meta.on_fields(&e);
         meta.on_fields(&status_field(7, 3, 1_100, 17));
-        let got = meta.take_at(7, 3, 900, 2_000).unwrap();
+        let got = meta.take_at(None, 7, 3, 900, 2_000).unwrap();
         assert_eq!(got.path.as_deref(), Some("/x.S/U"));
         assert_eq!((got.trace, got.grpc_status), (None, None));
-        assert_eq!(meta.take_at(7, 5, 900, 2_000).unwrap().trace, None);
+        assert_eq!(meta.take_at(None, 7, 5, 900, 2_000).unwrap().trace, None);
         // A path that fills the space may have been cut.
         let long = format!("/{}", "a".repeat(H2F_PATH_LEN - 1));
         let mut e = fields_event(7, 9, H2F_REQUEST, 1_000);
         e.path[..long.len()].copy_from_slice(long.as_bytes());
         e.path_len = long.len() as u8;
         meta.on_fields(&e);
-        assert_eq!(meta.take_at(7, 9, 900, 2_000).unwrap().path, None);
+        assert_eq!(meta.take_at(None, 7, 9, 900, 2_000).unwrap().path, None);
     }
 
     #[test]
@@ -613,9 +668,9 @@ mod tests {
             meta.on_fields(&request_fields(7, 2 * sid + 1, 1_000, TRACE, "/x.S/U"));
         }
         assert_eq!(meta.fields.len(), FIELDS_MAX);
-        assert_eq!(meta.take_at(7, 1, 900, 2_000), None);
+        assert_eq!(meta.take_at(None, 7, 1, 900, 2_000), None);
         assert!(
-            meta.take_at(7, 2 * (FIELDS_MAX as u32 + 9) + 1, 900, 2_000)
+            meta.take_at(None, 7, 2 * (FIELDS_MAX as u32 + 9) + 1, 900, 2_000)
                 .is_some()
         );
     }
@@ -690,5 +745,63 @@ mod tests {
             &payload,
         );
         assert_eq!(meta.take(1, 1).and_then(|m| m.path), Some("/p".into()));
+    }
+
+    #[test]
+    fn connections_at_one_socket_address_keep_their_calls_names() {
+        // Connections of one call each, one after the other at the same
+        // address: more of them than finished streams are kept.
+        let mut meta = H2Meta::default();
+        let call = |meta: &mut H2Meta, path: &[u8]| {
+            let (mut client, mut server) = (Encoder::new(), Encoder::new());
+            let block = client.encode(vec![(&b":method"[..], &b"POST"[..]), (&b":path"[..], path)]);
+            meta.on_headers(&head(7, 0, 1, false, FLAG_END_HEADERS, WHOLE, 0), &block);
+            let trailers = server.encode(vec![(&b"grpc-status"[..], &b"0"[..])]);
+            let flags = FLAG_END_HEADERS | FLAG_END_STREAM;
+            meta.on_headers(&head(7, 0, 1, true, flags, WHOLE, 0), &trailers);
+        };
+        for _ in 0..FINISHED_MAX + 100 {
+            call(&mut meta, b"/x.S/U");
+            assert_eq!(meta.take(7, 1).and_then(|m| m.path), Some("/x.S/U".into()));
+        }
+        assert!(meta.order.len() <= 1);
+
+        // Two of them in one batch of records: each request's record is
+        // behind its own stream's blocks and before the next connection's.
+        call(&mut meta, b"/x.S/First");
+        let first = meta.take_finished(7, 1);
+        call(&mut meta, b"/x.S/Second");
+        let second = meta.take_finished(7, 1);
+        let path = |m: Option<Meta>| m.and_then(|m| m.path);
+        assert_eq!(
+            path(meta.take_at(first, 7, 1, 0, 0)),
+            Some("/x.S/First".into())
+        );
+        assert_eq!(
+            path(meta.take_at(second, 7, 1, 0, 0)),
+            Some("/x.S/Second".into())
+        );
+
+        // Streams never shown are dropped oldest first, and no more are kept
+        // than the limit.
+        for conn in 0..2 * FINISHED_MAX as u64 {
+            meta.finish(100 + conn, 1, Meta::default());
+        }
+        assert_eq!(meta.finished.len(), FINISHED_MAX);
+        assert!(meta.take(100, 1).is_none());
+        assert!(meta.take(100 + 2 * FINISHED_MAX as u64 - 1, 1).is_some());
+    }
+
+    #[test]
+    fn a_path_is_kept_without_its_query() {
+        let mut meta = H2Meta::default();
+        let mut client = Encoder::new();
+        let block = client.encode(vec![(&b":path"[..], &b"/items/5?token=SECRET"[..])]);
+        let flags = FLAG_END_HEADERS | FLAG_END_STREAM;
+        meta.on_headers(&head(7, 0, 1, false, flags, WHOLE, 0), &block);
+        assert_eq!(
+            meta.take(7, 1).and_then(|m| m.path),
+            Some("/items/5".into())
+        );
     }
 }

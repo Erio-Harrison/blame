@@ -32,16 +32,21 @@ const PATHS_PER_SERVICE: usize = 256;
 pub fn route(event: &RequestEvent) -> String {
     let text = String::from_utf8_lossy(event.line_bytes());
     let (method, path) = text.split_once(' ').unwrap_or((&text, ""));
-    let path: Vec<&str> = path
-        .split('/')
-        .map(|segment| if is_id(segment) { "{id}" } else { segment })
-        .collect();
     let cut = if event.flags & REQ_F_LINE_TRUNCATED != 0 {
         "..."
     } else {
         ""
     };
-    format!("{method} {}{cut}", path.join("/"))
+    format!("{method} {}{cut}", route_of(path))
+}
+
+/// A path with its id segments as `{id}`.
+fn route_of(path: &str) -> String {
+    let path: Vec<&str> = path
+        .split('/')
+        .map(|segment| if is_id(segment) { "{id}" } else { segment })
+        .collect();
+    path.join("/")
 }
 
 fn is_id(segment: &str) -> bool {
@@ -318,11 +323,21 @@ impl Methods {
     /// Count one finished request.
     pub fn add(&mut self, event: &RequestEvent, what: Option<&Meta>) {
         let cgroup = event.hdr.cgroup_id;
-        let http1: Option<Rc<str>> = (event.flags & REQ_F_HTTP2 == 0).then(|| route(event).into());
-        let path = if event.flags & REQ_F_HTTP2 != 0 {
+        // An HTTP/2 path with ids in it is a route as an HTTP/1 one is; the
+        // others (every gRPC method) are used as they are, shared.
+        let own: Option<Rc<str>> = if event.flags & REQ_F_HTTP2 == 0 {
+            Some(route(event).into())
+        } else {
+            what.and_then(|meta| meta.path.as_deref())
+                .filter(|path| path.split('/').any(is_id))
+                .map(|path| route_of(path).into())
+        };
+        let path = if own.is_some() {
+            own.as_ref()
+        } else if event.flags & REQ_F_HTTP2 != 0 {
             what.and_then(|meta| meta.path.as_ref())
         } else {
-            http1.as_ref()
+            None
         };
         let method = match path {
             None => Method::Unknown,
@@ -758,19 +773,38 @@ mod tests {
     fn paths_beyond_the_limit_share_a_row() {
         let mut methods = Methods::default();
         for i in 0..PATHS_PER_SERVICE + 40 {
-            methods.add(&call(7, 1, 0, 0), Some(&meta(&format!("/users/{i}"), None)));
+            methods.add(
+                &call(7, 1, 0, 0),
+                Some(&meta(&format!("/users/u{i}"), None)),
+            );
         }
         // One that was kept apart is still counted on its own row.
-        methods.add(&call(7, 1, 0, 0), Some(&meta("/users/3", None)));
+        methods.add(&call(7, 1, 0, 0), Some(&meta("/users/u3", None)));
         let rows = rows(methods.total(), |_| "web".to_string());
         assert_eq!(rows.len(), PATHS_PER_SERVICE + 1);
         let other = rows.iter().find(|row| row.method == Method::Other).unwrap();
         assert_eq!(other.stats.calls, 40);
         let third = rows
             .iter()
-            .find(|row| row.method == Method::Path("/users/3".into()))
+            .find(|row| row.method == Method::Path("/users/u3".into()))
             .unwrap();
         assert_eq!(third.stats.calls, 2);
         assert!(render_raw(&rows).contains(" path=*\n"));
+    }
+
+    #[test]
+    fn http2_paths_with_ids_are_one_route() {
+        let mut methods = Methods::default();
+        for i in 0..5 {
+            methods.add(&call(7, 1, 0, 0), Some(&meta(&format!("/items/{i}"), None)));
+        }
+        methods.add(&call(7, 1, 0, 0), Some(&meta("/s.S/A", Some(0))));
+        let rows = rows(methods.total(), |_| "web".to_string());
+        assert_eq!(rows.len(), 2);
+        let items = rows
+            .iter()
+            .find(|row| row.method == Method::Path("/items/{id}".into()))
+            .unwrap();
+        assert_eq!(items.stats.calls, 5);
     }
 }
