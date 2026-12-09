@@ -41,6 +41,7 @@
 #include "../runtime/runtime.h"
 
 #include "maps.h"
+#include "scratch.h"
 #include "units.h"
 #include "path.h"
 #include "h2c.h"

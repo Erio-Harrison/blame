@@ -31,6 +31,31 @@
 #ifndef BLAME_RUNTIME_GO_SPAWN_H
 #define BLAME_RUNTIME_GO_SPAWN_H
 
+/*
+ * Following spawned goroutines: the link-time address of the probe on
+ * runtime.newproc1 (where the binary is loaded follows from where the probe
+ * fires) ...
+ */
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 4096);
+	__type(key, u32);
+	__type(value, u64);
+} SPAWN_BASE SEC(".maps");
+
+/*
+ * ... and the runtime's own functions a goroutine can start at. Some 1400 a
+ * binary: room for 180 binaries. Entries are allocated as they are written,
+ * so the room costs its buckets only (4 MiB).
+ */
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 262144);
+	__uint(map_flags, BPF_F_NO_PREALLOC);
+	__type(key, struct go_addr_key);
+	__type(value, u8);
+} SPAWN_SKIP SEC(".maps");
+
 /* Whether the goroutine about to be created starts in the runtime itself. */
 static __always_inline bool runtime_goroutine(struct pt_regs *ctx, u32 bin)
 {

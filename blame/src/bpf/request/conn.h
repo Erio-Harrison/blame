@@ -3,6 +3,24 @@
 #ifndef BLAME_REQUEST_CONN_H
 #define BLAME_REQUEST_CONN_H
 
+struct listen_key {
+	u32 netns;
+	u16 port;
+	u16 _pad;
+};
+
+/*
+ * Ports that were listening when the agent started. A socket first seen with
+ * data on it (it was open before the agent attached) is client-facing if its
+ * local port is one of them.
+ */
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 4096);
+	__type(key, struct listen_key);
+	__type(value, u8);
+} REQ_LISTEN SEC(".maps");
+
 static __always_inline bool traced(u32 tgid)
 {
 	return bpf_map_lookup_elem(&REQ_PROCS, &tgid) != NULL;

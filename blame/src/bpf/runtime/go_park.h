@@ -21,6 +21,49 @@
 #ifndef BLAME_RUNTIME_GO_PARK_H
 #define BLAME_RUNTIME_GO_PARK_H
 
+/* Go: what each wait reason of a binary's Go version is (enum park). */
+struct go_wait_key {
+	u32 bin;
+	u32 reason;
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 65536);
+	__type(key, struct go_wait_key);
+	__type(value, u8);
+} GO_WAIT_KIND SEC(".maps");
+
+/*
+ * In GO_WAIT_KIND: the wait reason `semacquire`, which the runtime's own
+ * semaphores (the garbage collector's, stopping the world, tracing) share
+ * with a few of package sync's and internal/poll's. What it is, is told by
+ * where runtime.semacquire1 was called from (GO_SEMA_CALLER).
+ */
+#define GO_WAIT_SEMACQUIRE 0xff
+
+/*
+ * Go: the calls of runtime.semacquire1 that are the runtime's own, by the
+ * link-time address they return to: PARK_GC (the garbage collector,
+ * stopping the world) or PARK_OTHER (tracing, profiles, metrics). Any
+ * other call is a sync primitive's (PARK_SYNC).
+ */
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 16384);
+	__type(key, struct go_addr_key);
+	__type(value, u8);
+} GO_SEMA_CALLER SEC(".maps");
+
+/* Go: the link-time address of the runtime.gopark probe, by binary, from
+ * which where the binary is loaded is worked out. */
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 4096);
+	__type(key, u32);
+	__type(value, u64);
+} GO_PARK_BASE SEC(".maps");
+
 /*
  * Frames looked at above gopark for a `semacquire` park: semacquire1 calls
  * gopark itself and is called by the runtime's code with its wrapper

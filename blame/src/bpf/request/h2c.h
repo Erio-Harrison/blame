@@ -24,6 +24,37 @@
 #ifndef BLAME_REQUEST_H2C_H
 #define BLAME_REQUEST_H2C_H
 
+/* Where a new struct h2c is made: too big for the stack of the calls that make one. */
+struct {
+	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, u32);
+	__type(value, struct h2c);
+} H2C_NEW SEC(".maps");
+
+/*
+ * A stream of such a connection: where in the byte stream its latest DATA,
+ * HEADERS or CONTINUATION frame ends, placed while the connection's gen was
+ * `gen`.
+ */
+struct h2c_key {
+	u64 sk;
+	u32 sid;
+	u32 _pad;
+};
+
+struct h2c_place {
+	u32 end;
+	u32 gen;
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, 65536);
+	__type(key, struct h2c_key);
+	__type(value, struct h2c_place);
+} H2C_STREAMS SEC(".maps");
+
 /* Data arrived on `sk`, reaching `seq` in its byte stream. */
 static __always_inline void h2c_arrived(u64 sk, u64 now)
 {

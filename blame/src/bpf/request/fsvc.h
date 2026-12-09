@@ -34,6 +34,14 @@
 #ifndef BLAME_REQUEST_FSVC_H
 #define BLAME_REQUEST_FSVC_H
 
+/* Filesystems, by the address of their super_block: FSVC_* once looked at. */
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, 4096);
+	__type(key, u64);
+	__type(value, u8);
+} SB_KIND SEC(".maps");
+
 enum { FSVC_UNKNOWN = 0, FSVC_YES = 1, FSVC_NO = 2 };
 
 #define FS_NAME_LEN 16

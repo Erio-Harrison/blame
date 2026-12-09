@@ -3,6 +3,21 @@
 #ifndef BLAME_REQUEST_WAKE_H
 #define BLAME_REQUEST_WAKE_H
 
+struct wake_ctx {
+	u64 sk;
+	u8 state;
+	/* Timers expiring on the CPU, one inside another (request/wake.h). */
+	u8 timers;
+};
+
+/* The socket whose data is being delivered on this CPU right now. */
+struct {
+	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, u32);
+	__type(value, struct wake_ctx);
+} REQ_WAKE SEC(".maps");
+
 /*
  * Data arriving on a socket. The socket is remembered for the duration of
  * the call, so that a wakeup issued from inside it can be traced back to it.

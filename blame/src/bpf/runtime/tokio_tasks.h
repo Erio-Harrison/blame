@@ -34,6 +34,41 @@
 #ifndef BLAME_RUNTIME_TOKIO_TASKS_H
 #define BLAME_RUNTIME_TOKIO_TASKS_H
 
+/* A kind of tokio task in one process, by the address of its vtable. */
+struct task_kind {
+	u64 vtable;
+	u32 tgid;
+	u32 _pad;
+};
+
+/* Where tasks of one kind keep the id of the HTTP/2 stream they serve. */
+struct task_stream_off {
+	/* Two places that hold it; TASK_OFF_NONE in `a`: looked for and not found. */
+	u16 a;
+	u16 b;
+};
+#define TASK_OFF_NONE 0xffff
+
+/*
+ * tokio, with PROC_F_TOKIO_BLOCKING: tasks seen spawned on the blocking
+ * pool. Never removed; task ids are not reused, so an entry is only pushed
+ * out by newer ones.
+ */
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, 16384);
+	__type(key, struct unit_key);
+	__type(value, u8);
+} TOKIO_BLOCKING SEC(".maps");
+
+/* tokio: filled in by user space once it has found the place (or given up). */
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 1024);
+	__type(key, struct task_kind);
+	__type(value, struct task_stream_off);
+} TASK_STREAM_OFF SEC(".maps");
+
 static __always_inline u64 tokio_header_id(u64 header, u64 *vtable)
 {
 	u64 vt = header ? user_u64(header + 16) : 0;

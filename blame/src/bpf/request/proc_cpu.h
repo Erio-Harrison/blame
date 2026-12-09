@@ -33,6 +33,72 @@
 #ifndef BLAME_REQUEST_PROC_CPU_H
 #define BLAME_REQUEST_PROC_CPU_H
 
+/*
+ * A traced process on one CPU (request/proc_cpu.h): what its threads ran
+ * there, and what they waited to run there: while a thread of the same
+ * process had the CPU, while a CPU limit kept them off it, while the CPU was
+ * idle, and while anything else had it. Written on that CPU.
+ */
+struct proc_cpu_key {
+	u32 tgid;
+	u32 cpu;
+};
+
+/*
+ * A sum of time that another CPU may read while this one adds to it: what
+ * has run so far, or, while it runs (PROC_OPEN set), that less the time it
+ * started, so that the reader adds the time it is. One word: a read is of
+ * one moment, with no lock.
+ */
+#define PROC_OPEN (1ULL << 63)
+
+struct proc_cpu {
+	/* What the process's threads ran here (as above: open while one runs). */
+	u64 ran_ns;
+	u64 wait_own_ns;
+	u64 wait_others_ns;
+	u64 wait_limit_ns;
+	u64 wait_idle_ns;
+};
+
+/*
+ * Sized by user space for the machine's CPUs (cmd/slow/attach.rs), which also
+ * removes the entries of processes that are gone once it has read them.
+ */
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 16384);
+	__type(key, struct proc_cpu_key);
+	__type(value, struct proc_cpu);
+} PROC_CPU SEC(".maps");
+
+/*
+ * A CPU now. Only that CPU reads the first three: the traced process whose
+ * thread it is running (0: none) or that it is idle, and since when. Others
+ * read the last two: how long it has been idle in all (a sum as PROC_OPEN
+ * says, open while it is idle), and how far the clock of its run queue is
+ * behind ours, as of its last switch.
+ */
+struct cpu_now {
+	u64 since;
+	u32 tgid;
+	u32 idle;
+	u64 idle_ns;
+	u64 clock_off;
+};
+
+/* Whether this kernel says how long a group's queue was throttled (kernel.h). */
+volatile u8 proc_limit_known;
+
+#define PROC_CPUS_MAX 4096
+
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, PROC_CPUS_MAX);
+	__type(key, u32);
+	__type(value, struct cpu_now);
+} CPU_NOW SEC(".maps");
+
 static __always_inline bool proc_bit(u32 tgid)
 {
 	return proc_bits[(tgid % PROC_BITS) / 64] & (1ULL << (tgid % 64));

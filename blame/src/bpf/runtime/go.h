@@ -9,6 +9,21 @@
 #ifndef BLAME_RUNTIME_GO_H
 #define BLAME_RUNTIME_GO_H
 
+/*
+ * Go: what is read from a binary for its probes to look up. All of it is the
+ * binary's (link-time addresses, and what its version's wait reasons are),
+ * so it is kept once for each binary, under the number the agent gave it
+ * (proc_cfg.go_bin), not for each process: of one binary's 50 processes
+ * each had its own 1400 goroutine starts, and the 47th did not fit. The
+ * agent deletes a binary's when the last process that runs it is gone.
+ */
+/* A link-time address in a Go binary. */
+struct go_addr_key {
+	u64 addr;
+	u32 bin;
+	u32 _pad;
+};
+
 /* Not read: no m of the thread is known. */
 #define GO_GOID_UNKNOWN (~0ULL)
 

@@ -1,0 +1,47 @@
+/* SPDX-License-Identifier: (MIT OR GPL-2.0-only) */
+/* Where the programs put values that are too large for their stack. */
+#ifndef BLAME_REQUEST_SCRATCH_H
+#define BLAME_REQUEST_SCRATCH_H
+
+/*
+ * Per-CPU scratch: values too large for the stack. Only the socket-call
+ * programs use them; those are tracepoint programs, which run with preemption
+ * off, so a slot is never shared by two of them.
+ */
+struct {
+	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, u32);
+	__type(value, struct conn);
+} REQ_SCRATCH_CONN SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, u32);
+	__type(value, struct req_state);
+} REQ_SCRATCH_REQ SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, u32);
+	__type(value, struct http_run);
+} REQ_SCRATCH_HTTP SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, u32);
+	__type(value, struct h2_run);
+} REQ_SCRATCH_H2 SEC(".maps");
+
+/* Per-CPU scratch for a task sample (too large for the stack). */
+struct {
+	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, u32);
+	__type(value, struct task_sample_event);
+} REQ_SCRATCH_TASK SEC(".maps");
+
+#endif

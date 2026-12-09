@@ -3,6 +3,14 @@
 #ifndef BLAME_REQUEST_CORE_H
 #define BLAME_REQUEST_CORE_H
 
+/* cgroup id -> request latency histogram, with the run-queue bucket layout. */
+struct {
+	__uint(type, BPF_MAP_TYPE_PERCPU_HASH);
+	__uint(max_entries, 4096);
+	__type(key, u64);
+	__type(value, struct runq_hist);
+} REQ_GROUP_HIST SEC(".maps");
+
 static __always_inline u64 req_start(struct conn *c, struct carrier *cr, u64 now, u64 ready)
 {
 	u64 pid_tgid = cur_pid_tgid();

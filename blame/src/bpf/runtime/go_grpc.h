@@ -48,6 +48,21 @@
 #ifndef BLAME_RUNTIME_GO_GRPC_H
 #define BLAME_RUNTIME_GO_GRPC_H
 
+/* A grpc-go server transport: one per connection. */
+struct transport_key {
+	u64 addr;
+	u32 tgid;
+	u32 _pad;
+};
+
+/* grpc-go: server transport -> its connection. */
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, 16384);
+	__type(key, struct transport_key);
+	__type(value, u64);
+} GO_TRANSPORTS SEC(".maps");
+
 /* The goroutine running the probed function. */
 static __always_inline u64 go_current_goid(struct pt_regs *regs, const struct proc_cfg *cfg)
 {

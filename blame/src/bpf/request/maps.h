@@ -1,5 +1,9 @@
 /* SPDX-License-Identifier: (MIT OR GPL-2.0-only) */
-/* The types and tables requests are followed with. */
+/*
+ * The types and tables requests are followed with that more than one part
+ * uses. A table that one part alone uses is defined where it is used, with
+ * its types; the scratch space of the programs is in scratch.h.
+ */
 #ifndef BLAME_REQUEST_MAPS_H
 #define BLAME_REQUEST_MAPS_H
 
@@ -531,113 +535,11 @@ struct binding {
 	u64 hcov0;
 };
 
-/*
- * The path that led to a unit running (request/path.h): when, on the way from
- * what it waited for to it being run, the units and threads that had to wake
- * it waited to be run or for a CPU. The latest PATH_IVLS stretches; older
- * ones are dropped, so what is added up from them can only be short.
- */
-#define PATH_IVLS 6
-/* The waits for the garbage collector a path keeps (the latest). */
-#define PATH_GCS 3
-
-struct unit_path {
-	u64 from[PATH_IVLS];
-	u64 to[PATH_IVLS];
-	/* It left its thread to wait since (0: not waiting, or not seen to leave). */
-	u64 park_ns;
-	/* Made runnable since, after that (0: not yet). */
-	u64 woken_ns;
-	/* The socket its last call found nothing on, before it left (0: none). */
-	u64 parked_sk;
-	/*
-	 * What it read last, or was woken for, had all arrived by then: what
-	 * it hands on from before is not a wait for that.
-	 */
-	u64 data_clip;
-	/*
-	 * The stretches of the path, after the data arrived, where the runtime's
-	 * thread that woke it from the socket had not looked for it yet (not
-	 * waiting for a CPU): at most two, before and after that thread's wait.
-	 */
-	u64 bfrom[2];
-	u64 bto[2];
-	u8 n;
-	/*
-	 * parked_sk is only the socket it used last, not one it found nothing
-	 * on (tokio does not ask a socket again that it saw drained): taken
-	 * only if data arrived on it after the unit began to wait.
-	 */
-	u8 sk_guess;
-	/*
-	 * Parked for the garbage collector, in the middle of what it was
-	 * doing: its path so far stands for what it does next too.
-	 */
-	u8 gc_park;
-	/* Go: why it parked (enum park), as its probe said; 0 where not said. */
-	u8 park_why;
-	u8 _pad[4];
-	/* The stretches it was stopped so, the latest PATH_GCS (to 0: none). */
-	u64 gfrom[PATH_GCS];
-	u64 gto[PATH_GCS];
-	/*
-	 * Of the wait that just ended, what the thread and the unit that woke
-	 * it waited for meanwhile, by kind (their timelines, WAIT_TL), and the
-	 * wait it lies in (all 0: none). Written at the wake (request/path.h:
-	 * path_takeover).
-	 */
-	u64 tl_ns[TL_KINDS];
-	u64 dfrom;
-	u64 dto;
-	/* As carrier.tl_last, for the unit's own timelines. */
-	u64 tl_last[TL_KINDS];
-	/*
-	 * The socket it read last (0: none seen). Its own, not its thread's:
-	 * it may go on on another thread before it acts on what it read.
-	 */
-	u64 rd_sk;
-};
-
 /* An HTTP/2 stream in flight: which request it is. */
 struct stream_key {
 	u64 sk;
 	u32 sid;
 	u32 _pad;
-};
-
-/* A grpc-go server transport: one per connection. */
-struct transport_key {
-	u64 addr;
-	u32 tgid;
-	u32 _pad;
-};
-
-/* A kind of tokio task in one process, by the address of its vtable. */
-struct task_kind {
-	u64 vtable;
-	u32 tgid;
-	u32 _pad;
-};
-
-/* Where tasks of one kind keep the id of the HTTP/2 stream they serve. */
-struct task_stream_off {
-	/* Two places that hold it; TASK_OFF_NONE in `a`: looked for and not found. */
-	u16 a;
-	u16 b;
-};
-#define TASK_OFF_NONE 0xffff
-
-struct listen_key {
-	u32 netns;
-	u16 port;
-	u16 _pad;
-};
-
-struct wake_ctx {
-	u64 sk;
-	u8 state;
-	/* Timers expiring on the CPU, one inside another (request/wake.h). */
-	u8 timers;
 };
 
 /* Connections, keyed by the address of their struct sock. */
@@ -671,14 +573,6 @@ struct omp_region {
 	u32 _pad;
 };
 
-/* Open regions, by the pointer their work is handed out with. */
-struct {
-	__uint(type, BPF_MAP_TYPE_HASH);
-	__uint(max_entries, 4096);
-	__type(key, struct omp_key);
-	__type(value, struct omp_region);
-} OMP_REGIONS SEC(".maps");
-
 /* The same, by the thread that opened them: one region per thread at a time. */
 struct {
 	__uint(type, BPF_MAP_TYPE_HASH);
@@ -686,18 +580,6 @@ struct {
 	__type(key, struct omp_key);
 	__type(value, struct omp_region);
 } OMP_OPEN SEC(".maps");
-
-/*
- * Functions regions have been seen to run: OMP_FN_NEW until user space has
- * put probes on one, then OMP_FN_PROBED, or OMP_FN_FAILED.
- */
-enum { OMP_FN_NEW = 0, OMP_FN_PROBED = 1, OMP_FN_FAILED = 2 };
-struct {
-	__uint(type, BPF_MAP_TYPE_HASH);
-	__uint(max_entries, 1024);
-	__type(key, struct omp_key);
-	__type(value, u8);
-} OMP_FNS SEC(".maps");
 
 /* Requests in flight, keyed by request id. */
 struct {
@@ -727,72 +609,6 @@ struct {
 } REQ_PROCS SEC(".maps");
 
 /*
- * A traced process on one CPU (request/proc_cpu.h): what its threads ran
- * there, and what they waited to run there: while a thread of the same
- * process had the CPU, while a CPU limit kept them off it, while the CPU was
- * idle, and while anything else had it. Written on that CPU.
- */
-struct proc_cpu_key {
-	u32 tgid;
-	u32 cpu;
-};
-
-/*
- * A sum of time that another CPU may read while this one adds to it: what
- * has run so far, or, while it runs (PROC_OPEN set), that less the time it
- * started, so that the reader adds the time it is. One word: a read is of
- * one moment, with no lock.
- */
-#define PROC_OPEN (1ULL << 63)
-
-struct proc_cpu {
-	/* What the process's threads ran here (as above: open while one runs). */
-	u64 ran_ns;
-	u64 wait_own_ns;
-	u64 wait_others_ns;
-	u64 wait_limit_ns;
-	u64 wait_idle_ns;
-};
-
-/*
- * Sized by user space for the machine's CPUs (cmd/slow/attach.rs), which also
- * removes the entries of processes that are gone once it has read them.
- */
-struct {
-	__uint(type, BPF_MAP_TYPE_HASH);
-	__uint(max_entries, 16384);
-	__type(key, struct proc_cpu_key);
-	__type(value, struct proc_cpu);
-} PROC_CPU SEC(".maps");
-
-/*
- * A CPU now. Only that CPU reads the first three: the traced process whose
- * thread it is running (0: none) or that it is idle, and since when. Others
- * read the last two: how long it has been idle in all (a sum as PROC_OPEN
- * says, open while it is idle), and how far the clock of its run queue is
- * behind ours, as of its last switch.
- */
-struct cpu_now {
-	u64 since;
-	u32 tgid;
-	u32 idle;
-	u64 idle_ns;
-	u64 clock_off;
-};
-
-/* Whether this kernel says how long a group's queue was throttled (kernel.h). */
-volatile u8 proc_limit_known;
-
-#define PROC_CPUS_MAX 4096
-
-struct {
-	__uint(type, BPF_MAP_TYPE_ARRAY);
-	__uint(max_entries, PROC_CPUS_MAX);
-	__type(key, u32);
-	__type(value, struct cpu_now);
-} CPU_NOW SEC(".maps");
-
-/*
  * Bindings of goroutines and tasks, which move between threads. A unit that
  * dies bound (its connection was cut, or it was spawned for a request and
  * ended) leaves its entry behind; ids are not reused, so it is only ever
@@ -817,88 +633,6 @@ struct {
 	__type(key, struct unit_key);
 	__type(value, u64);
 } UNIT_READS SEC(".maps");
-
-/*
- * Go: what is read from a binary for its probes to look up. All of it is the
- * binary's (link-time addresses, and what its version's wait reasons are),
- * so it is kept once for each binary, under the number the agent gave it
- * (proc_cfg.go_bin), not for each process: of one binary's 50 processes
- * each had its own 1400 goroutine starts, and the 47th did not fit. The
- * agent deletes a binary's when the last process that runs it is gone.
- *
- * Following spawned goroutines: the link-time address of the probe on
- * runtime.newproc1 (where the binary is loaded follows from where the probe
- * fires) ...
- */
-struct {
-	__uint(type, BPF_MAP_TYPE_HASH);
-	__uint(max_entries, 4096);
-	__type(key, u32);
-	__type(value, u64);
-} SPAWN_BASE SEC(".maps");
-
-/* A link-time address in a Go binary. */
-struct go_addr_key {
-	u64 addr;
-	u32 bin;
-	u32 _pad;
-};
-
-/*
- * ... and the runtime's own functions a goroutine can start at. Some 1400 a
- * binary: room for 180 binaries. Entries are allocated as they are written,
- * so the room costs its buckets only (4 MiB).
- */
-struct {
-	__uint(type, BPF_MAP_TYPE_HASH);
-	__uint(max_entries, 262144);
-	__uint(map_flags, BPF_F_NO_PREALLOC);
-	__type(key, struct go_addr_key);
-	__type(value, u8);
-} SPAWN_SKIP SEC(".maps");
-
-/* Go: what each wait reason of a binary's Go version is (enum park). */
-struct go_wait_key {
-	u32 bin;
-	u32 reason;
-};
-
-struct {
-	__uint(type, BPF_MAP_TYPE_HASH);
-	__uint(max_entries, 65536);
-	__type(key, struct go_wait_key);
-	__type(value, u8);
-} GO_WAIT_KIND SEC(".maps");
-
-/*
- * In GO_WAIT_KIND: the wait reason `semacquire`, which the runtime's own
- * semaphores (the garbage collector's, stopping the world, tracing) share
- * with a few of package sync's and internal/poll's. What it is, is told by
- * where runtime.semacquire1 was called from (GO_SEMA_CALLER).
- */
-#define GO_WAIT_SEMACQUIRE 0xff
-
-/*
- * Go: the calls of runtime.semacquire1 that are the runtime's own, by the
- * link-time address they return to: PARK_GC (the garbage collector,
- * stopping the world) or PARK_OTHER (tracing, profiles, metrics). Any
- * other call is a sync primitive's (PARK_SYNC).
- */
-struct {
-	__uint(type, BPF_MAP_TYPE_HASH);
-	__uint(max_entries, 16384);
-	__type(key, struct go_addr_key);
-	__type(value, u8);
-} GO_SEMA_CALLER SEC(".maps");
-
-/* Go: the link-time address of the runtime.gopark probe, by binary, from
- * which where the binary is loaded is worked out. */
-struct {
-	__uint(type, BPF_MAP_TYPE_HASH);
-	__uint(max_entries, 4096);
-	__type(key, u32);
-	__type(value, u64);
-} GO_PARK_BASE SEC(".maps");
 
 /*
  * A connection an HTTP/2 client of a probed library (grpc-go, net/http) reads
@@ -955,237 +689,12 @@ struct {
 	__type(value, struct h2c);
 } H2C_CONNS SEC(".maps");
 
-/*
- * A thread's or a unit's waits of one kind over time (enum tl_kind;
- * request/path.h): its own (a thread's sleeps the kernel marked as waits for
- * the disk; a unit's wait for a socket it called out on, or for a timer), and
- * the waits in which what had to wake it waited so (taken over at the wake,
- * so that the cause shows through a lock, a channel, a helper). Asked at a
- * wake: how much of it lies in the wait that just ended. Nothing is used up
- * by asking: several requests queued behind one worker each waited for what
- * it waited for.
- *
- * Two rings of time slices, the last half second finely and the last 8.6 s
- * coarsely. A slot keeps, for its slice, the total before the first wait that
- * ended in it, and that wait's start and length: the total now, less that, is
- * what ended from that slice on; of the first wait, what began before the
- * asked-for time is taken out. Waits that ended in the slice the asked-for
- * time falls in are left out, and what is older than a ring: the answer can
- * only be short.
- *
- * And the latest DTL_RAW waits as they were (start, end, how much counted,
- * the total before): a wait that began no earlier than the oldest of them
- * ended is answered from those, exactly. A server whose waits are a fraction
- * of a millisecond has all of a wait and what it waited on inside one slice.
- */
-#define DTL_SLOTS 32
-#define DTL_FINE 24
-#define DTL_COARSE 28
-#define DTL_RAW 8
-
-struct dtl_ring {
-	/* The slice the slot holds, plus one (0: none). */
-	u64 tag[DTL_SLOTS];
-	u64 cstart[DTL_SLOTS];
-	u64 fs[DTL_SLOTS];
-	u64 fd[DTL_SLOTS];
-};
-
-struct wait_tl {
-	/* All of it so far. */
-	u64 cum;
-	/* When the latest wait ended. */
-	u64 last_end;
-	struct dtl_ring fine;
-	struct dtl_ring coarse;
-	/* The latest waits, the next one going to rn % DTL_RAW (re 0: none). */
-	u64 rn;
-	u64 rs[DTL_RAW];
-	u64 re[DTL_RAW];
-	u64 rd[DTL_RAW];
-	u64 rc[DTL_RAW];
-};
-
-/* Whose timeline, and of what (enum tl_kind). */
-struct tl_key {
-	struct unit_key unit;
-	u64 kind;
-};
-
-/* By thread (thread_unit) and by unit, a timeline for each kind it has. */
-struct {
-	__uint(type, BPF_MAP_TYPE_LRU_HASH);
-	__uint(max_entries, 4096);
-	__type(key, struct tl_key);
-	__type(value, struct wait_tl);
-} WAIT_TL SEC(".maps");
-
-/* All zeroes, never written: what a new timeline starts as. */
-struct {
-	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
-	__uint(max_entries, 1);
-	__type(key, u32);
-	__type(value, struct wait_tl);
-} WAIT_TL_ZERO SEC(".maps");
-
-/* Where a new struct unit_path is made: too big for the stack of the calls that make one. */
-struct {
-	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
-	__uint(max_entries, 1);
-	__type(key, u32);
-	__type(value, struct unit_path);
-} UNIT_PATH_NEW SEC(".maps");
-
-/* Where a new struct h2c is made: too big for the stack of the calls that make one. */
-struct {
-	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
-	__uint(max_entries, 1);
-	__type(key, u32);
-	__type(value, struct h2c);
-} H2C_NEW SEC(".maps");
-
-/*
- * A stream of such a connection: where in the byte stream its latest DATA,
- * HEADERS or CONTINUATION frame ends, placed while the connection's gen was
- * `gen`.
- */
-struct h2c_key {
-	u64 sk;
-	u32 sid;
-	u32 _pad;
-};
-
-struct h2c_place {
-	u32 end;
-	u32 gen;
-};
-
-struct {
-	__uint(type, BPF_MAP_TYPE_LRU_HASH);
-	__uint(max_entries, 65536);
-	__type(key, struct h2c_key);
-	__type(value, struct h2c_place);
-} H2C_STREAMS SEC(".maps");
-
-/* Every unit of a runtime whose processes have PROC_F_PARK: its path (request/path.h). */
-struct {
-	__uint(type, BPF_MAP_TYPE_LRU_HASH);
-	__uint(max_entries, 65536);
-	__type(key, struct unit_key);
-	__type(value, struct unit_path);
-} UNIT_PATH SEC(".maps");
-
-/* Filesystems, by the address of their super_block: FSVC_* once looked at. */
-struct {
-	__uint(type, BPF_MAP_TYPE_LRU_HASH);
-	__uint(max_entries, 4096);
-	__type(key, u64);
-	__type(value, u8);
-} SB_KIND SEC(".maps");
-
-/* grpc-go: server transport -> its connection. */
-struct {
-	__uint(type, BPF_MAP_TYPE_LRU_HASH);
-	__uint(max_entries, 16384);
-	__type(key, struct transport_key);
-	__type(value, u64);
-} GO_TRANSPORTS SEC(".maps");
-
-/*
- * tokio, with PROC_F_TOKIO_BLOCKING: tasks seen spawned on the blocking
- * pool. Never removed; task ids are not reused, so an entry is only pushed
- * out by newer ones.
- */
-struct {
-	__uint(type, BPF_MAP_TYPE_LRU_HASH);
-	__uint(max_entries, 16384);
-	__type(key, struct unit_key);
-	__type(value, u8);
-} TOKIO_BLOCKING SEC(".maps");
-
-/* tokio: filled in by user space once it has found the place (or given up). */
-struct {
-	__uint(type, BPF_MAP_TYPE_HASH);
-	__uint(max_entries, 1024);
-	__type(key, struct task_kind);
-	__type(value, struct task_stream_off);
-} TASK_STREAM_OFF SEC(".maps");
-
-/* Per-CPU scratch for a task sample (too large for the stack). */
-struct {
-	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
-	__uint(max_entries, 1);
-	__type(key, u32);
-	__type(value, struct task_sample_event);
-} REQ_SCRATCH_TASK SEC(".maps");
-
-/*
- * Ports that were listening when the agent started. A socket first seen with
- * data on it (it was open before the agent attached) is client-facing if its
- * local port is one of them.
- */
-struct {
-	__uint(type, BPF_MAP_TYPE_HASH);
-	__uint(max_entries, 4096);
-	__type(key, struct listen_key);
-	__type(value, u8);
-} REQ_LISTEN SEC(".maps");
-
 struct {
 	__uint(type, BPF_MAP_TYPE_TASK_STORAGE);
 	__uint(map_flags, BPF_F_NO_PREALLOC);
 	__type(key, int);
 	__type(value, struct carrier);
 } REQ_CARRIER SEC(".maps");
-
-/* cgroup id -> request latency histogram, with the run-queue bucket layout. */
-struct {
-	__uint(type, BPF_MAP_TYPE_PERCPU_HASH);
-	__uint(max_entries, 4096);
-	__type(key, u64);
-	__type(value, struct runq_hist);
-} REQ_GROUP_HIST SEC(".maps");
-
-/*
- * Per-CPU scratch: values too large for the stack. Only the socket-call
- * programs use them; those are tracepoint programs, which run with preemption
- * off, so a slot is never shared by two of them.
- */
-struct {
-	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
-	__uint(max_entries, 1);
-	__type(key, u32);
-	__type(value, struct conn);
-} REQ_SCRATCH_CONN SEC(".maps");
-
-struct {
-	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
-	__uint(max_entries, 1);
-	__type(key, u32);
-	__type(value, struct req_state);
-} REQ_SCRATCH_REQ SEC(".maps");
-
-struct {
-	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
-	__uint(max_entries, 1);
-	__type(key, u32);
-	__type(value, struct http_run);
-} REQ_SCRATCH_HTTP SEC(".maps");
-
-struct {
-	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
-	__uint(max_entries, 1);
-	__type(key, u32);
-	__type(value, struct h2_run);
-} REQ_SCRATCH_H2 SEC(".maps");
-
-/* The socket whose data is being delivered on this CPU right now. */
-struct {
-	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
-	__uint(max_entries, 1);
-	__type(key, u32);
-	__type(value, struct wake_ctx);
-} REQ_WAKE SEC(".maps");
 
 u64 req_next_id;
 

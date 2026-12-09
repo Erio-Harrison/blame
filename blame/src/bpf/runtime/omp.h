@@ -35,6 +35,26 @@
 #ifndef BLAME_RUNTIME_OMP_H
 #define BLAME_RUNTIME_OMP_H
 
+/* Open regions, by the pointer their work is handed out with. */
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 4096);
+	__type(key, struct omp_key);
+	__type(value, struct omp_region);
+} OMP_REGIONS SEC(".maps");
+
+/*
+ * Functions regions have been seen to run: OMP_FN_NEW until user space has
+ * put probes on one, then OMP_FN_PROBED, or OMP_FN_FAILED.
+ */
+enum { OMP_FN_NEW = 0, OMP_FN_PROBED = 1, OMP_FN_FAILED = 2 };
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 1024);
+	__type(key, struct omp_key);
+	__type(value, u8);
+} OMP_FNS SEC(".maps");
+
 static __always_inline void omp_close(u32 tgid, u32 tid)
 {
 	struct omp_key by_thread = { .at = tid, .tgid = tgid };
