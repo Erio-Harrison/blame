@@ -100,6 +100,13 @@ pub fn attach(skel: &Skel, pid: u32, found: &Found) -> Result<Option<(String, Ve
         return Ok(None);
     }
     let mut links = Vec::new();
+    // Files given their probes here: remembered as having them only once
+    // everything is on. A failure further down takes these probes off again
+    // with the rest; remembered before it, the file was passed over in
+    // every process looked at later, and their connections never read (a
+    // process with libssl and rustls that ended while its probes went on:
+    // of the next server on that libssl, 0 of 94 requests).
+    let mut on_files = Vec::new();
     let progs = &skel.progs;
     for lib in &found.openssl {
         use openssl::SslFn;
@@ -161,7 +168,7 @@ pub fn attach(skel: &Skel, pid: u32, found: &Found) -> Result<Option<(String, Ve
             }
         }
         if everywhere {
-            shared::got_probes(Path::new(file));
+            on_files.push(file);
         }
     }
     let mut at = |program: &ProgramMut<'_>, ret: bool, file: &Path, offset: u64, what: &str| {
@@ -206,6 +213,9 @@ pub fn attach(skel: &Skel, pid: u32, found: &Found) -> Result<Option<(String, Ve
         for offset in &rustls.sent {
             at(&progs.up_rs_tls_tx, false, &exe, *offset, "rustls")?;
         }
+    }
+    for file in on_files {
+        shared::got_probes(Path::new(file));
     }
     Ok(Some((found.note(), links)))
 }
