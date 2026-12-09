@@ -57,6 +57,13 @@ enum Command {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // Rust has SIGPIPE ignored, and `println!` panics when what reads the
+    // output has gone (`blame slow --json | head -1`): end as other tools
+    // do. The agent writes to nothing else that can close on it.
+    // SAFETY: sets a signal's disposition back to the default.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
     let opt = Opt::parse();
     env_logger::init();
     bpf::init_logging();
