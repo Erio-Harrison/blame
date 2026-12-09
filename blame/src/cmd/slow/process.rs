@@ -179,30 +179,32 @@ fn follow_openmp(skel: &Skel, opt: &SlowOpt, pid: u32, found: &mut Inspected) ->
         return Vec::new();
     }
     let proc = Path::new("/proc");
-    let Some(lib) = runtime::omp::libgomp(proc, pid) else {
+    let libs = runtime::omp::libgomps(proc, pid);
+    if libs.is_empty() {
         return Vec::new();
-    };
-    let file = runtime::omp::file_of(proc, pid, &lib.path);
+    }
     let mut links = Vec::new();
-    for offset in &lib.entries {
-        let Ok(offset) = usize::try_from(*offset) else {
-            return Vec::new();
-        };
-        let progs = &skel.progs;
-        for (program, ret) in [
-            (&progs.up_omp_parallel, false),
-            (&progs.up_omp_parallel_ret, true),
-        ] {
-            match program.attach_uprobe(ret, pid as i32, &file, offset) {
-                Ok(link) => links.push(link),
-                Err(err) => {
-                    let text = format!("{err:#}");
-                    eprintln!(
-                        "blame: pid {pid}: OpenMP teams not followed: probe in {} at {offset:#x}: {text}{}",
-                        lib.path,
-                        attach_hint(&text)
-                    );
-                    return Vec::new();
+    for lib in &libs {
+        for offset in &lib.entries {
+            let Ok(offset) = usize::try_from(*offset) else {
+                return Vec::new();
+            };
+            let progs = &skel.progs;
+            for (program, ret) in [
+                (&progs.up_omp_parallel, false),
+                (&progs.up_omp_parallel_ret, true),
+            ] {
+                match program.attach_uprobe(ret, pid as i32, &lib.file, offset) {
+                    Ok(link) => links.push(link),
+                    Err(err) => {
+                        let text = format!("{err:#}");
+                        eprintln!(
+                            "blame: pid {pid}: OpenMP teams not followed: probe in {} at {offset:#x}: {text}{}",
+                            lib.path,
+                            attach_hint(&text)
+                        );
+                        return Vec::new();
+                    }
                 }
             }
         }
@@ -238,9 +240,9 @@ pub(super) fn follow_openmp_functions(attached: &Attached) {
         };
         let progs = &attached.skel.progs;
         let attach = || -> Result<Vec<Link>> {
-            let (path, offset) = runtime::omp::locate(proc, pid, addr)
-                .with_context(|| format!("{addr:#x} is in no file the process maps"))?;
-            let file = runtime::omp::file_of(proc, pid, &path);
+            let runtime::omp::Located { path, file, offset } =
+                runtime::omp::locate(proc, pid, addr)
+                    .with_context(|| format!("{addr:#x} is in no file the process maps"))?;
             let offset = usize::try_from(offset).context("probe offset")?;
             Ok(vec![
                 progs

@@ -76,53 +76,116 @@ fn opens_a_region(name: &[u8]) -> bool {
     name.starts_with(b"GOMP_parallel") && !name.ends_with(b"_start") && name != b"GOMP_parallel_end"
 }
 
-/// A process's libgomp: the path it is mapped from, and where in that file
-/// the functions that open regions are.
+/// A libgomp of a process: the path it is mapped from, the file to read
+/// and probe it by, and where in that file the functions that open regions
+/// are.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Libgomp {
     pub path: String,
+    pub file: String,
     pub entries: Vec<u64>,
 }
 
-fn libgomp_in(maps: &str, read: impl Fn(&str) -> Option<Vec<u8>>) -> Option<Libgomp> {
-    let path = mappings(maps)
-        .map(|m| m.path)
-        .find(|path| is_libgomp(path))?;
-    let image = read(path)?;
-    let elf = Elf::parse(&image)?;
-    let entries: Vec<u64> = elf
-        .exported_functions_where(opens_a_region)
-        .into_iter()
-        .filter_map(|addr| elf.file_offset(addr))
-        .collect();
-    (!entries.is_empty()).then(|| Libgomp {
-        path: path.to_owned(),
-        entries,
-    })
+/// The file a mapping is of, to read and to probe: by its path through the
+/// process's root, unless the path no longer names it (the library was
+/// replaced under a running server: a package upgrade). Then the path is
+/// another file or none, and probes on it are not in the process: the
+/// mapping itself is followed.
+pub(crate) fn mapped_file(proc: &Path, pid: u32, mapping: &Mapping<'_>) -> String {
+    if mapping.deleted {
+        mapping.map_file(proc, pid)
+    } else {
+        file_of(proc, pid, mapping.path)
+    }
 }
 
-/// The libgomp `pid` has loaded, if any.
-pub fn libgomp(proc: &Path, pid: u32) -> Option<Libgomp> {
-    let maps = std::fs::read_to_string(proc.join(pid.to_string()).join("maps")).ok()?;
-    libgomp_in(&maps, |path| std::fs::read(file_of(proc, pid, path)).ok())
+/// Every libgomp in `maps` that can be read, once each, in the order they
+/// are mapped. A process can have more than one (PyTorch's wheel brings its
+/// own, next to the system's that another extension uses), and each opens
+/// the regions of the code linked to it: with probes on the first alone,
+/// the regions of another had no helpers, and nothing said so.
+fn libgomps_in(
+    maps: &str,
+    file_of: impl Fn(&Mapping<'_>) -> String,
+    read: impl Fn(&str) -> Option<Vec<u8>>,
+) -> Vec<Libgomp> {
+    let mut seen = Vec::new();
+    let mut found = Vec::new();
+    for mapping in mappings(maps).filter(|m| is_libgomp(m.path)) {
+        if seen.contains(&(mapping.path, mapping.deleted)) {
+            continue;
+        }
+        seen.push((mapping.path, mapping.deleted));
+        let file = file_of(&mapping);
+        let Some(image) = read(&file) else { continue };
+        let Some(elf) = Elf::parse(&image) else {
+            continue;
+        };
+        let entries: Vec<u64> = elf
+            .exported_functions_where(opens_a_region)
+            .into_iter()
+            .filter_map(|addr| elf.file_offset(addr))
+            .collect();
+        if !entries.is_empty() {
+            found.push(Libgomp {
+                path: mapping.path.to_owned(),
+                file,
+                entries,
+            });
+        }
+    }
+    found
 }
 
-fn locate_in(maps: &str, addr: u64) -> Option<(String, u64)> {
+/// The libgomps `pid` has loaded.
+pub fn libgomps(proc: &Path, pid: u32) -> Vec<Libgomp> {
+    let Ok(maps) = std::fs::read_to_string(proc.join(pid.to_string()).join("maps")) else {
+        return Vec::new();
+    };
+    libgomps_in(
+        &maps,
+        |mapping| mapped_file(proc, pid, mapping),
+        |file| std::fs::read(file).ok(),
+    )
+}
+
+/// Where the code at an address of a process is.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Located {
+    /// The path it is mapped from.
+    pub path: String,
+    /// The file to probe it by.
+    pub file: String,
+    pub offset: u64,
+}
+
+fn locate_in(maps: &str, addr: u64, file_of: impl Fn(&Mapping<'_>) -> String) -> Option<Located> {
     mappings(maps)
         .find(|m| addr >= m.start && addr < m.end)
-        .map(|m| (m.path.to_owned(), addr - m.start + m.offset))
+        .map(|m| Located {
+            path: m.path.to_owned(),
+            file: file_of(&m),
+            offset: addr - m.start + m.offset,
+        })
 }
 
 /// The file and the offset in it of the code at `addr` in `pid`: what a
 /// probe on a function known only by its address is attached by.
-pub fn locate(proc: &Path, pid: u32, addr: u64) -> Option<(String, u64)> {
+pub fn locate(proc: &Path, pid: u32, addr: u64) -> Option<Located> {
     let maps = std::fs::read_to_string(proc.join(pid.to_string()).join("maps")).ok()?;
-    locate_in(&maps, addr)
+    locate_in(&maps, addr, |mapping| mapped_file(proc, pid, mapping))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Where the distributions put it.
+    const SYSTEM_LIBGOMP: [&str; 3] = [
+        "/usr/lib/aarch64-linux-gnu/libgomp.so.1",
+        "/usr/lib/x86_64-linux-gnu/libgomp.so.1",
+        "/usr/lib64/libgomp.so.1",
+    ];
 
     const MAPS: &str = "\
 aaaac0a40000-aaaac0d1f000 r-xp 00000000 fd:01 1234                       /usr/bin/python3.12
@@ -134,18 +197,28 @@ ffffd5a00000-ffffd5a21000 rw-p 00000000 00:00 0                          [stack]
 
     #[test]
     fn an_address_is_found_in_the_file_it_is_mapped_from() {
+        let file = |m: &Mapping<'_>| mapped_file(Path::new("/proc"), 9, m);
+        // A file that is no longer under its name: by its mapping.
         assert_eq!(
-            locate_in(MAPS, 0xffff_9a40_1234),
-            Some(("/opt/venv/lib/libtorch_cpu.so".to_owned(), 0x20_1234))
+            locate_in(MAPS, 0xffff_9a40_1234, file),
+            Some(Located {
+                path: "/opt/venv/lib/libtorch_cpu.so".to_owned(),
+                file: "/proc/9/map_files/ffff9a400000-ffff9a500000".to_owned(),
+                offset: 0x20_1234,
+            })
         );
         assert_eq!(
-            locate_in(MAPS, 0xaaaa_c0a4_0010),
-            Some(("/usr/bin/python3.12".to_owned(), 0x10))
+            locate_in(MAPS, 0xaaaa_c0a4_0010, file),
+            Some(Located {
+                path: "/usr/bin/python3.12".to_owned(),
+                file: "/proc/9/root/usr/bin/python3.12".to_owned(),
+                offset: 0x10,
+            })
         );
         // Memory that maps no file: the heap, the stack.
-        assert_eq!(locate_in(MAPS, 0xffff_8c00_0100), None);
-        assert_eq!(locate_in(MAPS, 0xffff_d5a0_0100), None);
-        assert_eq!(locate_in(MAPS, 0x1000), None);
+        assert_eq!(locate_in(MAPS, 0xffff_8c00_0100, file), None);
+        assert_eq!(locate_in(MAPS, 0xffff_d5a0_0100, file), None);
+        assert_eq!(locate_in(MAPS, 0x1000, file), None);
     }
 
     #[test]
@@ -183,28 +256,69 @@ ffffd5a00000-ffffd5a21000 rw-p 00000000 00:00 0                          [stack]
     #[test]
     fn a_process_without_libgomp_has_none() {
         let maps = "aaaac0a40000-aaaac0d1f000 r-xp 00000000 fd:01 1234 /usr/bin/python3.12\n";
-        assert_eq!(libgomp_in(maps, |_| panic!("nothing to read")), None);
+        let by_path = |m: &Mapping<'_>| m.path.to_owned();
+        assert_eq!(
+            libgomps_in(maps, by_path, |_| panic!("nothing to read")),
+            Vec::new()
+        );
         // The library is there but cannot be read, or is not what it is named.
-        assert_eq!(libgomp_in(MAPS, |_| None), None);
-        assert_eq!(libgomp_in(MAPS, |_| Some(b"not ELF".to_vec())), None);
+        assert_eq!(libgomps_in(MAPS, by_path, |_| None), Vec::new());
+        assert_eq!(
+            libgomps_in(MAPS, by_path, |_| Some(b"not ELF".to_vec())),
+            Vec::new()
+        );
+    }
+
+    #[test]
+    fn every_libgomp_of_a_process_is_found_and_a_replaced_one_by_its_mapping() {
+        let Some(real) = SYSTEM_LIBGOMP
+            .into_iter()
+            .find(|path| Path::new(path).exists())
+        else {
+            return;
+        };
+        // The system's, mapped twice (text and data), a wheel's own copy, and
+        // one whose file was replaced since it was loaded.
+        let maps = "\
+ffff9a2e0000-ffff9a330000 r-xp 00000000 fd:01 5678    /usr/lib/libgomp.so.1
+ffff9a330000-ffff9a340000 rw-p 00050000 fd:01 5678    /usr/lib/libgomp.so.1
+ffff9b000000-ffff9b050000 r-xp 00000000 fd:01 5679    /venv/torch.libs/libgomp-a34b3233.so.1.0.0
+ffff9c000000-ffff9c050000 r-xp 00000000 fd:01 5680    /old/libgomp.so.1 (deleted)
+";
+        let found = libgomps_in(
+            maps,
+            |m| mapped_file(Path::new("/proc"), 9, m),
+            |_| std::fs::read(real).ok(),
+        );
+        let files: Vec<&str> = found.iter().map(|lib| lib.file.as_str()).collect();
+        assert_eq!(
+            files,
+            [
+                "/proc/9/root/usr/lib/libgomp.so.1",
+                "/proc/9/root/venv/torch.libs/libgomp-a34b3233.so.1.0.0",
+                "/proc/9/map_files/ffff9c000000-ffff9c050000",
+            ]
+        );
     }
 
     #[test]
     fn this_machines_libgomp_has_the_entries() {
-        // Where the distributions put it; skipped where there is none.
-        let Some(path) = [
-            "/usr/lib/aarch64-linux-gnu/libgomp.so.1",
-            "/usr/lib/x86_64-linux-gnu/libgomp.so.1",
-            "/usr/lib64/libgomp.so.1",
-        ]
-        .into_iter()
-        .find(|path| Path::new(path).exists()) else {
+        // Skipped where there is none.
+        let Some(path) = SYSTEM_LIBGOMP
+            .into_iter()
+            .find(|path| Path::new(path).exists())
+        else {
             return;
         };
         let maps = format!("ffff9a2e0000-ffff9a330000 r-xp 00000000 fd:01 5678    {path}\n");
-        let found = libgomp_in(&maps, |path| std::fs::read(path).ok()).expect("libgomp");
-        assert_eq!(found.path, path);
+        let found = libgomps_in(
+            &maps,
+            |m| m.path.to_owned(),
+            |path| std::fs::read(path).ok(),
+        );
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].path, path);
         // GOMP_parallel and a handful of loop forms at least.
-        assert!(found.entries.len() >= 5, "{:?}", found.entries);
+        assert!(found[0].entries.len() >= 5, "{:?}", found[0].entries);
     }
 }

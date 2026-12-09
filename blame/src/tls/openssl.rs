@@ -148,13 +148,7 @@ pub fn libssls(proc: &Path, pid: u32) -> Vec<Result<Libssl, String>> {
     };
     libssls_in(
         &maps,
-        |mapping| {
-            if mapping.deleted {
-                mapping.map_file(proc, pid)
-            } else {
-                crate::runtime::omp::file_of(proc, pid, mapping.path)
-            }
-        },
+        |mapping| crate::runtime::omp::mapped_file(proc, pid, mapping),
         |file| std::fs::read(file).ok(),
     )
 }
