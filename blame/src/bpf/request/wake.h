@@ -730,15 +730,19 @@ int BPF_PROG(req_switch, bool preempt, struct task_struct *prev, struct task_str
 }
 
 /*
- * A process is gone when its main thread is. The tracepoint fires in the
- * exiting thread, so its number in the agent's namespace is current's.
+ * A process is gone when the last of its threads is: the kernel has counted
+ * the exiting one out of `live` by the time the tracepoint fires. (Its main
+ * thread may exit before the others, with pthread_exit: taken for the end of
+ * the process, a server named by --pid was no longer traced from then on.)
+ * The tracepoint fires in the exiting thread, so its number in the agent's
+ * namespace is current's.
  */
 SEC("tp_btf/sched_process_exit")
 int BPF_PROG(req_process_exit, struct task_struct *p)
 {
 	u32 tgid = cur_pid_tgid() >> 32;
 
-	if (tgid && p->pid == p->tgid)
+	if (tgid && !BPF_CORE_READ(p, signal, live.counter))
 		bpf_map_delete_elem(&REQ_PROCS, &tgid);
 	return 0;
 }

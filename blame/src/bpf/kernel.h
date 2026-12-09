@@ -265,6 +265,13 @@ struct pid {
 	struct upid numbers[];
 };
 
+/* What the threads of a process share. `live`: how many have not exited. */
+struct signal_struct {
+	struct {
+		int counter;
+	} live;
+};
+
 struct task_struct {
 	struct thread_info thread_info;
 	struct thread_struct thread;
@@ -280,6 +287,7 @@ struct task_struct {
 	struct task_struct *group_leader;
 	struct pid *thread_pid;
 	struct files_struct *files;
+	struct signal_struct *signal;
 	/* Asleep in io_schedule(), or with an io_uring request in flight. */
 	unsigned int in_iowait : 1;
 	/* Stalled on memory: reclaim, throttling, refault. Only with CONFIG_PSI. */
