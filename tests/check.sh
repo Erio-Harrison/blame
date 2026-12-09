@@ -35,7 +35,8 @@ if [[ "${1:-}" == "--full" ]]; then
     failed=()
     for s in tests/scenarios/m0_acceptance.sh tests/scenarios/m1_acceptance.sh \
              tests/scenarios/m2_acceptance.sh tests/scenarios/accuracy_acceptance.sh \
-             tests/scenarios/m4_acceptance.sh tests/scenarios/cpu_wait.sh; do
+             tests/scenarios/m4_acceptance.sh tests/scenarios/cpu_wait.sh \
+             tests/scenarios/lifetime_acceptance.sh; do
         step "$s"
         bash "$s" || failed+=("$s")
     done
