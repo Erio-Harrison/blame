@@ -29,7 +29,7 @@ taskset -c 4-5 "$2/server" -role load -addr 9401 -conns 16 -secs 24 > "$out/load
 sleep 3
 # Attached while the servers are busy, as it would be.
 args=(); for p in "${pids[@]}"; do args+=(--pid "$p"); done
-sudo -n "$blame" slow --json --above 0 --list 0 --interval 0 "${args[@]}" > "$out/blame.json" 2> "$out/blame.err" & agent=$!
+sudo -n "$blame" --json --above 0 --list 0 --interval 0 "${args[@]}" > "$out/blame.json" 2> "$out/blame.err" & agent=$!
 for _ in $(seq 300); do (( $(grep -c '"type":"process"' "$out/blame.json" 2>/dev/null) >= 2 )) && break; sleep 0.1; done
 if [[ $scenario == cpu ]]; then
     for _ in 1 2; do taskset -c 0-1 python3 -c 'while 1: pass' & hogs+=($!); done

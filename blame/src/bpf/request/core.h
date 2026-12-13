@@ -185,7 +185,7 @@ __noinline int req_end_of(u64 id)
 	/*
 	 * Slow requests are reported; HTTP/2 requests all are. What an HTTP/2
 	 * request was is only known in user space, which sums them up by that.
-	 * `blame slow` sets req_slow_ns to 0: it sums up HTTP/1 requests by
+	 * `blame` sets req_slow_ns to 0: it sums up HTTP/1 requests by
 	 * route too, and lists the slow ones itself.
 	 */
 	if (latency >= req_slow_ns || (req->flags & REQ_F_HTTP2)) {

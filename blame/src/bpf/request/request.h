@@ -28,7 +28,7 @@
  *   one request count as one call; calls of different requests overlapping
  *   on one connection are not timed.
  * - A finished request goes into its cgroup's latency histogram; one slower
- *   than req_slow_ns (0 under `blame slow`: every one) is also sent to user
+ *   than req_slow_ns (0 under `blame`: every one) is also sent to user
  *   space.
  * - A connection that speaks HTTP/2 (proto/http2.h) has one request per stream.
  *   Nothing above about threads applies to it yet: see h2_call() in request/http2.h.

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare `blame slow --raw --above 0` with the log of a gRPC ground-truth server.
+"""Compare `blame --raw --above 0` with the log of a gRPC ground-truth server.
 
     grpc_check.py SERVER_LOG SLOW_LOG
 

@@ -1,4 +1,4 @@
-// A gRPC server that says what it did, to check `blame slow` against.
+// A gRPC server that says what it did, to check `blame` against.
 //
 //	server PORT LOGFILE [GOMAXPROCS]
 //

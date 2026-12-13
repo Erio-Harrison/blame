@@ -1,6 +1,6 @@
 # Thread server
 
-What `blame slow` tells about a service in a language it has no adapter for:
+What `blame` tells about a service in a language it has no adapter for:
 a plain C HTTP/1.1 server that serves each connection on a thread of its own.
 blame needs nothing from such a service. The thread is the unit of work, so
 what the kernel sees of the thread is what the request did.

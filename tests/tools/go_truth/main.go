@@ -1,7 +1,7 @@
 // An HTTP/1.1 server on net/http that knows the answer, for the Go runtime
 // adapter: it writes the same log as http_truth.c (one record per request:
 // first byte read, last byte written, time spent computing, time parked), so
-// `blame slow` can be checked against it with http_check.py.
+// `blame` can be checked against it with http_check.py.
 //
 //	go_truth PORT LOGFILE [-b BACKEND_PORT] [-p GOMAXPROCS]
 //

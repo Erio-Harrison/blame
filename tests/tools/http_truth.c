@@ -1,7 +1,7 @@
 // HTTP/1.1 servers that know the answer: each logs, for every request, when
 // its first byte was read and its last response byte written, how much CPU
 // the thread serving it used, and what every blocking call was waiting for.
-// `blame slow` is checked against that log (tests/scenarios/m4_acceptance.sh).
+// `blame` is checked against that log (tests/scenarios/m4_acceptance.sh).
 // Times are CLOCK_BOOTTIME, the clock the kernel side stamps events with.
 //
 //   http_truth MODE PORT LOGFILE [opts]

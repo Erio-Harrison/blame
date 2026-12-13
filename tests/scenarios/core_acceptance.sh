@@ -59,10 +59,10 @@ switch_loads() {
 # loads once it has attached.
 loads_under() {
     local log="$1"; shift
-    sudo -n "$BIN" slow --duration 8 --interval 0 "$@" >"$log" 2>&1 &
+    sudo -n "$BIN" --duration 8 --interval 0 "$@" >"$log" 2>&1 &
     local pid=$!
     for _ in $(seq 60); do
-        grep -q 'slow attached' "$log" 2>/dev/null && break
+        grep -q 'blame: attached' "$log" 2>/dev/null && break
         sleep 0.1
     done
     switch_loads
@@ -75,7 +75,7 @@ expect_refused() {
     local what="$1" field="$2" log="$3"; shift 3
     local before after
     before=$(bpf_prog_ids)
-    if sudo -n env RUST_LOG=warn "$BIN" slow --duration 1 --interval 0 "$@" >"$log" 2>&1; then
+    if sudo -n env RUST_LOG=warn "$BIN" --duration 1 --interval 0 "$@" >"$log" 2>&1; then
         bad "$what: blame started"
     else
         ok "$what: blame refused to start"

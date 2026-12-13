@@ -112,10 +112,10 @@ want() { [[ -z "${ONLY:-}" || " $ONLY " == *" $1 "* ]]; }
 start_agent() {
     local log=$1
     shift
-    sudo -n "$BIN" slow --raw --above 0 --interval 0 "$@" >"$log" 2>&1 &
+    sudo -n "$BIN" --raw --above 0 --interval 0 "$@" >"$log" 2>&1 &
     AGENT_JOB=$!
     for _ in $(seq 100); do
-        grep -q 'slow attached' "$log" 2>/dev/null && return 0
+        grep -q 'blame: attached' "$log" 2>/dev/null && return 0
         sleep 0.1
     done
     bad "agent never reported being attached: $(cat "$log")"

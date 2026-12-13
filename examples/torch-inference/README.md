@@ -1,6 +1,6 @@
 # PyTorch inference
 
-What `blame slow --deep` tells about a request that is computed in parallel:
+What `blame --deep` tells about a request that is computed in parallel:
 a PyTorch server on the CPU, one thread per connection. The thread that
 handles a request does a fifth of the computing; a team of OpenMP threads
 does the rest, and they are not the request's thread.

@@ -34,7 +34,7 @@ pub(super) const PROGRAM_PREFIX: &str = "req_";
 /// one: loaded with the rest, attached per process (`process.rs`).
 const PROBE_PREFIX: &str = "up_";
 
-/// The ring buffer for `blame slow`. Every header block of every HTTP/2
+/// The ring buffer for `blame`. Every header block of every HTTP/2
 /// request goes through it, and one that is lost takes the names of every
 /// later request on its connection with it. A call takes about half a
 /// kilobyte; this holds what tens of thousands of calls a second produce
@@ -196,7 +196,7 @@ fn is_probe_program(name: &std::ffi::OsStr) -> bool {
 const PROC_CPU_PER_CPU: u32 = 256;
 const PROC_CPU_MIN: u32 = 16384;
 
-/// Open, size and load the programs of `slow`, with the file-service hooks
+/// Open, size and load the programs, with the file-service hooks
 /// or without them.
 fn load_programs(opt: &SlowOpt, fsvc: bool) -> Result<Skel> {
     let mut open = bpf::open()?;
@@ -252,7 +252,7 @@ pub(super) fn attach(opt: &SlowOpt) -> Result<Attached> {
         .context("reading the kernel release")?;
     if !kernel_at_least(&release, KERNEL_MIN) {
         bail!(
-            "`blame slow` needs Linux {}.{} or newer; this is {}",
+            "`blame` needs Linux {}.{} or newer; this is {}",
             KERNEL_MIN.0,
             KERNEL_MIN.1,
             release.trim()

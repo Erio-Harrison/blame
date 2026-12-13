@@ -1,4 +1,4 @@
-//! `blame slow --json`: what the agent found, one JSON object per line, for
+//! `blame --json`: what the agent found, one JSON object per line, for
 //! a program (or a model) to read.
 //!
 //! Every record has a `type`. What is not known is `null`, never a stand-in

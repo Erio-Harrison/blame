@@ -72,16 +72,16 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# start_agent LOG ARGS...: `blame slow` in the background, its output in LOG;
+# start_agent LOG ARGS...: `blame` in the background, its output in LOG;
 # returns once it says it is attached. Every request is shown, or those
 # slower than ABOVE ms.
 start_agent() {
     local log=$1
     shift
-    sudo -n "$BIN" slow --above "${ABOVE:-0}" --interval 0 "$@" >"$log" 2>&1 &
+    sudo -n "$BIN" --above "${ABOVE:-0}" --interval 0 "$@" >"$log" 2>&1 &
     AGENT_JOB=$!
     for _ in $(seq 300); do
-        grep -q 'slow attached' "$log" 2>/dev/null && return 0
+        grep -q 'blame: attached' "$log" 2>/dev/null && return 0
         sleep 0.1
     done
     bad "agent never reported being attached: $(head -c 300 "$log")"
@@ -200,7 +200,7 @@ else
     if [[ -z "${pids[0]}" || -z "${pids[1]}" ]]; then
         bad "the two servers did not start in the control group"
     else
-        sudo -n "$BIN" slow --raw --above 100000 --interval 0 --duration 8 \
+        sudo -n "$BIN" --raw --above 100000 --interval 0 --duration 8 \
             --pid "${pids[0]}" --pid "${pids[1]}" >"$WORK/throttled.log" 2>&1 &
         AGENT_JOB=$!
         sleep 2.5
@@ -398,7 +398,7 @@ spawn "$WORK/http_truth" tpc "$PORT" /dev/null
 server=${_TRACKED[-1]}
 sleep 0.3
 (
-    sudo -n "$BIN" slow --json --above 0 --interval 1 --duration 8 --pid "$server" 2>"$WORK/pipe.err" | head -1 >/dev/null
+    sudo -n "$BIN" --json --above 0 --interval 1 --duration 8 --pid "$server" 2>"$WORK/pipe.err" | head -1 >/dev/null
     echo "${PIPESTATUS[0]}" >"$WORK/pipe.status"
 ) &
 piped=$!

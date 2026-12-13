@@ -182,7 +182,7 @@ fn parked_line(event: &RequestEvent, off_thread_ns: u64) -> String {
     format!("      off_thread: {}\n", parts.join(" "))
 }
 
-/// The goroutines and tasks a request spawned (`--spawned`), if any: their
+/// The goroutines and tasks a request spawned (`--deep`), if any: their
 /// time, which is not part of the breakdown above it. They run side by side
 /// with the handler and with each other, so it can add up to more than the
 /// latency; it is not a share of it.

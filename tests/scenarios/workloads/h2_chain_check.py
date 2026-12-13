@@ -3,7 +3,7 @@
 A front whose requests call a backend over one shared HTTP/2 connection
 (tests/tools/grpc_go_truth/front), short of CPU. Per request, joined by trace
 id: what the front waited past the backend's handler (its call's end less the
-handler's end) against what `blame slow --raw` put under waker_cpu, late and
+handler's end) against what `blame --raw` put under waker_cpu, late and
 waker_gc.
 
 Prints key=value:

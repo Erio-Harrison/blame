@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""What `blame slow --json --tls` said of tls_http.py's requests.
+"""What `blame --json --tls` said of tls_http.py's requests.
 
     tls_check.py BLAME_JSON
 

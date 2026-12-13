@@ -7,7 +7,7 @@
     h2_quirks.py steady PORT SECONDS
 
 Neither side uses an HTTP/2 library or compresses headers: both only care
-about frames. The server is the process `blame slow` watches. It reads CHUNK
+about frames. The server is the process `blame` watches. It reads CHUNK
 bytes at a time (default 4096; 7 makes every frame header straddle two reads)
 and logs, for every stream, when the read that completed its opening frame
 header returned and when the write that carried its closing frame header

@@ -1,4 +1,4 @@
-//! A tonic gRPC server that says what it did, to check `blame slow` against.
+//! A tonic gRPC server that says what it did, to check `blame` against.
 //!
 //!     tonic_truth PORT LOGFILE [WORKERS]
 //!

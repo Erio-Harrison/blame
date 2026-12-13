@@ -1,4 +1,4 @@
-//! `blame slow`: requests that took longer than a threshold, and where the
+//! `blame`: requests that took longer than a threshold, and where the
 //! time of the threads serving them went.
 
 mod attach;
@@ -108,7 +108,7 @@ pub struct SlowOpt {
     /// In a process attributed by thread that computes in parallel with
     /// GNU's OpenMP runtime (libgomp, as PyTorch's wheels do): the threads
     /// of a team that take up a request's work, shown the same way.
-    #[clap(long, alias = "spawned", conflicts_with = "threads_only")]
+    #[clap(long, conflicts_with = "threads_only")]
     deep: bool,
     /// Read the requests of TLS connections (HTTPS, gRPC over TLS) from the
     /// TLS library where it hands the plaintext over, in each traced process:
@@ -117,7 +117,7 @@ pub struct SlowOpt {
     /// `Write`, on arm64), rustls 0.23. Each of those calls then costs a trap
     /// into the kernel, two for Go's: on light requests over TLS that is a
     /// large share of throughput (measured with one CPU saturated, on top of
-    /// what the agent costs without it: some 10-17% for gRPC calls, 25-30%
+    /// what blame costs without it: some 10-17% for gRPC calls, 25-30%
     /// for HTTP/1.1 requests of 100 bytes, 40-50% with OpenSSL at 60k
     /// requests/s), so it is off unless asked for. Without `--pid`, libssl's
     /// probes are on the file: other programs that use the same libssl pay
@@ -169,7 +169,7 @@ pub async fn run(opt: SlowOpt) -> Result<()> {
         );
     } else {
         println!(
-            "blame: slow attached (requests >= {}, {} traced at start, tables {})",
+            "blame: attached (requests >= {}, {} traced at start, tables {})",
             fmt_ns(slow_ns),
             if opt.pids.is_empty() {
                 format!("{} listening processes", attached.traced_at_start)

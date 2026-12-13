@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check the output of `blame slow --json` against a gRPC ground-truth run.
+"""Check the output of `blame --json` against a gRPC ground-truth run.
 
     grpc_json_check.py SERVER_LOG JSON_LOG CLIENT_LOG FIELDS_JSON
 

@@ -522,7 +522,7 @@ fn go_offsets(minor: u32) -> Option<ProcCfg> {
     })
 }
 
-/// Follow goroutines started for a request (`blame slow --spawned`): a
+/// Follow goroutines started for a request (`blame --deep`): a
 /// probe where goroutines are created, on entry and on return.
 fn follow_spawned(elf: &Elf, minor: u32, found: &mut Inspected, plain_cfg: ProcCfg, plain: &str) {
     let [newproc] = go_functions(elf, [FN_NEWPROC1]);

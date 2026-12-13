@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# Request boundary acceptance: `blame slow` against servers that log, for every
+# Request boundary acceptance: `blame` against servers that log, for every
 # request, when it started and ended, how much CPU its thread used and what
 # each blocking call was waiting for (tests/tools/http_truth.c).
 #
@@ -144,15 +144,15 @@ start_server() {
     sleep 0.3
 }
 
-# Start `blame slow` on every request; the rest of the arguments are passed on.
+# Start `blame` on every request; the rest of the arguments are passed on.
 start_agent() {
     local log=$1
     shift
     # shellcheck disable=SC2086 # AGENT_EXTRA: options for every agent of a case, split.
-    sudo -n "$BIN" slow --raw --above 0 --interval 0 "$@" ${AGENT_EXTRA:-} >"$log" 2>&1 &
+    sudo -n "$BIN" --raw --above 0 --interval 0 "$@" ${AGENT_EXTRA:-} >"$log" 2>&1 &
     AGENT_JOB=$!
     for _ in $(seq 100); do
-        grep -q 'slow attached' "$log" 2>/dev/null && return 0
+        grep -q 'blame: attached' "$log" 2>/dev/null && return 0
         sleep 0.1
     done
     bad "agent never reported being attached: $(cat "$log")"
@@ -694,7 +694,7 @@ start_agent "$WORK/tr.log" --pid "$SERVER_PID" && {
 spawn python3 "$WORKLOADS/http_trace.py" serve "$PORT"
 SERVER_PID="${_TRACKED[-1]}"
 sleep 0.5
-sudo -n "$BIN" slow --json --above 1000 --interval 0 --pid "$SERVER_PID" >"$WORK/rt.json" 2>"$WORK/rt.err" &
+sudo -n "$BIN" --json --above 1000 --interval 0 --pid "$SERVER_PID" >"$WORK/rt.json" 2>"$WORK/rt.err" &
 AGENT_JOB=$!
 for _ in $(seq 100); do grep -qs '"type":"process"' "$WORK/rt.json" && break; sleep 0.1; done
 python3 "$WORKLOADS/http_trace.py" routes "$PORT" 8 > "$WORK/rt.expected"
@@ -836,7 +836,7 @@ start_agent "$WORK/late_down.log" --pid "$SERVER_PID" && {
 spawn python3 "$WORKLOADS/sleepers.py" 64 4
 sleepers=${_TRACKED[-1]}
 sleep 1
-sudo -n "$BIN" slow --json --above 0 --list 0 --interval 0 --pid "$sleepers" \
+sudo -n "$BIN" --json --above 0 --list 0 --interval 0 --pid "$sleepers" \
     >"$WORK/sleepers.json" 2>"$WORK/sleepers.err" &
 AGENT_JOB=$!
 sleep 5
@@ -853,7 +853,7 @@ lost=$(grep -o '"lost":{[^}]*}' "$WORK/sleepers.json" | tail -1)
 spawn python3 "$WORKLOADS/sleepers.py" 2000 12 20
 sleepers=${_TRACKED[-1]}
 sleep 1
-sudo -n "$BIN" slow --json --above 0 --list 0 --interval 0 --pid "$sleepers" \
+sudo -n "$BIN" --json --above 0 --list 0 --interval 0 --pid "$sleepers" \
     >"$WORK/born.json" 2>"$WORK/born.err" &
 AGENT_JOB=$!
 sleep 14
@@ -894,10 +894,10 @@ echo
 echo "[7] no residue after SIGKILL"
 before=$(bpf_prog_ids)
 maps_before=$(bpf_map_ids)
-sudo -n "$BIN" slow >"$WORK/kill.log" 2>&1 &
+sudo -n "$BIN" >"$WORK/kill.log" 2>&1 &
 AGENT_JOB=$!
 for _ in $(seq 100); do
-    grep -q 'slow attached' "$WORK/kill.log" 2>/dev/null && break
+    grep -q 'blame: attached' "$WORK/kill.log" 2>/dev/null && break
     sleep 0.1
 done
 [[ "$(bpf_prog_ids)" != "$before" ]] \
@@ -1187,9 +1187,9 @@ wait "$steady" 2>/dev/null
 spawn python3 "$WORKLOADS/h2_quirks.py" serve "$PORT" "$WORK/h2_text.srv"
 SERVER_PID="${_TRACKED[-1]}"
 sleep 0.5
-sudo -n "$BIN" slow --above 15 --interval 0 --pid "$SERVER_PID" >"$WORK/h2_text.log" 2>&1 &
+sudo -n "$BIN" --above 15 --interval 0 --pid "$SERVER_PID" >"$WORK/h2_text.log" 2>&1 &
 AGENT_JOB=$!
-for _ in $(seq 100); do grep -q 'slow attached' "$WORK/h2_text.log" 2>/dev/null && break; sleep 0.1; done
+for _ in $(seq 100); do grep -q 'blame: attached' "$WORK/h2_text.log" 2>/dev/null && break; sleep 0.1; done
 python3 "$WORKLOADS/h2_quirks.py" client "$PORT" >/dev/null
 stop_agent
 stop_servers
@@ -1370,9 +1370,9 @@ if [[ -n "${GO_CMD:=${GO:-$(command -v go || true)}}" ]] \
         SERVER_PID="${_TRACKED[-1]}"
         sleep 0.5
         # shellcheck disable=SC2086
-        sudo -n "$BIN" slow $mode --above 60000 --interval 0 --pid "$SERVER_PID" >"$q.log" 2>&1 &
+        sudo -n "$BIN" $mode --above 60000 --interval 0 --pid "$SERVER_PID" >"$q.log" 2>&1 &
         AGENT_JOB=$!
-        for _ in $(seq 100); do grep -q 'slow attached' "$q.log" 2>/dev/null && break; sleep 0.1; done
+        for _ in $(seq 100); do grep -q 'blame: attached' "$q.log" 2>/dev/null && break; sleep 0.1; done
         "$WORK/grpc_client" "$PORT" 4 8 "$DUR" "U,SS,CS,BI,T" "$GRPC_PARAMS" >"$q.cli"
         stop_agent
         stop_servers
@@ -1396,13 +1396,13 @@ if [[ -n "${GO_CMD:=${GO:-$(command -v go || true)}}" ]] \
     spawn "$WORK/grpc_go" "$PORT" "$WORK/g_json.srv" 2
     SERVER_PID="${_TRACKED[-1]}"
     sleep 0.5
-    sudo -n "$BIN" slow --json --above 0 --interval 1 --pid "$SERVER_PID" >"$WORK/g_json.log" 2>"$WORK/g_json.err" &
+    sudo -n "$BIN" --json --above 0 --interval 1 --pid "$SERVER_PID" >"$WORK/g_json.log" 2>"$WORK/g_json.err" &
     AGENT_JOB=$!
     for _ in $(seq 100); do grep -q '"type":"process"' "$WORK/g_json.log" 2>/dev/null && break; sleep 0.1; done
     "$WORK/grpc_client" "$PORT" 4 8 "$DUR" "U,SS,CS,BI,T" "$GRPC_PARAMS" >"$WORK/g_json.cli"
     stop_agent
     stop_servers
-    "$BIN" slow --json-fields >"$WORK/g_json.fields"
+    "$BIN" --json-fields >"$WORK/g_json.fields"
     run_checker GRPC "$WORKLOADS/grpc_json_check.py" "$WORK/g_json.srv" "$WORK/g_json.log" "$WORK/g_json.cli" "$WORK/g_json.fields"
     note "$GRPC"
     (( $(gval lines) > 20 && $(gval bad) == 0 && $(gval framed) == 1 )) && [[ ! -s "$WORK/g_json.err" ]] \
@@ -2238,7 +2238,7 @@ else
     sleep 0.5
     spawn python3 "$WORKLOADS/tls_http.py" load "$PORT" "$LATE_SECS" 8
     sleep 2
-    sudo -n "$BIN" slow --json --tls --above 0 --list 0 --interval 0 --pid "$tls_server" \
+    sudo -n "$BIN" --json --tls --above 0 --list 0 --interval 0 --pid "$tls_server" \
         >"$WORK/tls.json" 2>"$WORK/tls.err" &
     AGENT_JOB=$!
     for _ in $(seq 100); do
@@ -2273,7 +2273,7 @@ else
     sleep 0.5
     spawn python3 "$WORKLOADS/tls_http.py" load "$PORT" "$LATE_SECS" 8 1
     sleep 2
-    sudo -n "$BIN" slow --json --tls --above 0 --list 0 --interval 0 --pid "$tls_server" \
+    sudo -n "$BIN" --json --tls --above 0 --list 0 --interval 0 --pid "$tls_server" \
         >"$WORK/tls_churn.json" 2>"$WORK/tls_churn.err" &
     AGENT_JOB=$!
     for _ in $(seq 100); do
@@ -2296,7 +2296,7 @@ else
     spawn python3 "$WORKLOADS/tls_http.py" server "$PORT" "$WORK/tls.crt" "$WORK/tls.key"
     tls_server=${_TRACKED[-1]}
     sleep 0.5
-    sudo -n "$BIN" slow --json --above 0 --list 0 --interval 0 --pid "$tls_server" \
+    sudo -n "$BIN" --json --above 0 --list 0 --interval 0 --pid "$tls_server" \
         >"$WORK/tls-off.json" 2>"$WORK/tls-off.err" &
     AGENT_JOB=$!
     for _ in $(seq 100); do
@@ -2337,7 +2337,7 @@ else
         _TRACKED+=("$!")
         tls_server=${_TRACKED[-1]}
         sleep 0.5
-        sudo -n "$BIN" slow --json --above 0 --list 0 --interval 0 --pid "$tls_server" \
+        sudo -n "$BIN" --json --above 0 --list 0 --interval 0 --pid "$tls_server" \
             >"$WORK/ktls.json" 2>"$WORK/ktls.err" &
         AGENT_JOB=$!
         for _ in $(seq 100); do

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """An HTTPS server and its load, over Python's ssl module (OpenSSL's libssl,
-sessions placed by SSL_set_fd), for `blame slow --tls`.
+sessions placed by SSL_set_fd), for `blame --tls`.
 
     tls_http.py server PORT CERT KEY       GET /sleep: sleeps 20 ms, answers "ok";
                                            with KTLS=1, kernel TLS (TLS 1.2,

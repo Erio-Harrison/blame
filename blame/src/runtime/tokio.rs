@@ -380,7 +380,7 @@ fn tokio_version(image: &[u8]) -> Option<(u32, String)> {
 }
 
 /// `None`: no sign of tokio in the binary. `spawned`: also follow the tasks
-/// a request spawns (`blame slow --spawned`); the probe where tasks are
+/// a request spawns (`blame --deep`); the probe where tasks are
 /// registered is there anyway.
 pub(super) fn inspect(elf: &Elf, spawned: bool) -> Option<Inspected> {
     // Both manglings spell the path as length-prefixed names.

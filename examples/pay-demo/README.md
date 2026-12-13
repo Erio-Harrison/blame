@@ -1,6 +1,6 @@
 # Pay demo
 
-One payment through five processes and three runtimes, and what `blame slow
+One payment through five processes and three runtimes, and what `blame
 --deep` says of it at each of them: which service is slow, and what it waits
 for there.
 

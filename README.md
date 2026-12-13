@@ -8,7 +8,7 @@ their figures are in `examples/` (`thread-server`, `torch-inference`,
 `pay-demo`).
 
 The kernel side is C (`blame/src/bpf/`), compiled with clang and loaded by
-libbpf through [libbpf-rs](https://github.com/libbpf/libbpf-rs); the agent is Rust.
+libbpf through [libbpf-rs](https://github.com/libbpf/libbpf-rs); the user-space side is Rust.
 
 ## Prerequisites
 
@@ -21,7 +21,7 @@ Build on Linux:
 
 To run: root, and a kernel with BTF (`/sys/kernel/btf/vmlinux`). On a kernel
 built without BTF, pass a BTF file for it (e.g. from BTFHub) with `--btf PATH`.
-`slow` also needs tracefs (`/sys/kernel/tracing`), where its tracepoints are
+blame also needs tracefs (`/sys/kernel/tracing`), where its tracepoints are
 found. In a container, run it privileged and give it the host's tracefs
 (`-v /sys/kernel/tracing:/sys/kernel/tracing`); the host's PID namespace is
 not needed, but then it sees only the processes of its own and of the
@@ -35,20 +35,20 @@ Use `cargo build`, `cargo check`, etc. as normal. Loading eBPF programs needs ro
 
 ```shell
 cargo build --release
-sudo ./target/release/blame slow --above 100   # HTTP/1.1 requests and gRPC calls slower than 100 ms,
-                                               # and where the time went
-sudo ./target/release/blame slow --json --duration 30   # the same as JSON, one record a line:
-                                               # the slowest calls, summaries by method, what was lost
-./target/release/blame slow --json-fields      # what the JSON fields mean
+sudo ./target/release/blame --above 100             # HTTP/1.1 requests and gRPC calls slower than 100 ms,
+                                                    # and where the time went
+sudo ./target/release/blame --json --duration 30    # the same as JSON, one record a line:
+                                                    # the slowest calls, summaries by method, what was lost
+./target/release/blame --json-fields                # what the JSON fields mean
 ```
 
-`slow` needs Linux 5.17 or newer (6.0 on arm64).
+blame needs Linux 5.17 or newer (6.0 on arm64).
 Processes built with Go 1.18–1.27, or with tokio 1.48–1.54 and a symbol table,
 are attributed by goroutine or task instead of by thread; `--threads-only`
 turns that off. gRPC calls (plaintext HTTP/2) are shown by method, status and
 trace id; their time is broken down for servers on grpc-go 1.40–1.85 and on
-tokio (tonic), which get probes in the process; on connections older than the
-agent those probes also read the method, trace id and status the process has
+tokio (tonic), which get probes in the process; on connections older than
+blame those probes also read the method, trace id and status the process has
 already decoded. HTTP/1.1 requests carry the trace id of their `traceparent`
 header too, read as the headers arrive. `--deep` also follows the goroutines and tasks a request
 spawns (tokio's `spawn_blocking` too) and shows their time apart, and why the
@@ -159,11 +159,11 @@ socket was seen, are counted as `tls_no_socket`), and a C++ server with a
 thread per connection over OpenSSL is within 3% of its own figures for each
 part. Each of those calls costs a trap into the kernel, two for Go's: on
 light requests, with one CPU saturated, another 10-17% of throughput for
-gRPC calls and 25-30% for HTTP/1.1 on top of what the agent costs without
+gRPC calls and 25-30% for HTTP/1.1 on top of what blame costs without
 it, and 40-50% with OpenSSL at 60k requests/s, so it is off unless asked
 for. Without it, client connections that begin with a TLS handshake are
 counted as `tls_unread`, so that requests not seen for that are not silent
-(in a server started while the agent runs, when they close);
+(in a server started while blame runs, when they close);
 those that kernel TLS takes up during the handshake are read from their
 socket calls instead. What it does not
 read: other TLS libraries (Java's own, rustls before 0.23), a
@@ -177,7 +177,7 @@ HTTP/2 servers other than grpc-go and tonic (they get latency, method, status
 and trace id), and runtimes other than Go and tokio (they are seen thread by
 thread).
 
-(`CARGO_TARGET_DIR` may point elsewhere.) `cargo run` runs the agent as your
+(`CARGO_TARGET_DIR` may point elsewhere.) `cargo run` runs blame as your
 user, which cannot load eBPF programs; either run the built binary with sudo as
 above, or set a local cargo runner that prefixes `sudo` (`.cargo/config.toml`
 is not tracked).
