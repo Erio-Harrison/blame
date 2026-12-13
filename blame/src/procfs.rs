@@ -1,12 +1,12 @@
-//! What procfs knows that the kernel side needs at startup: which cgroup each
-//! thread is in, which processes listen on which TCP ports, and whether the
-//! pids procfs shows are the ones the kernel side reads.
+//! What procfs knows that the kernel side needs at startup: which processes
+//! listen on which TCP ports, and whether the pids procfs shows are the ones
+//! the kernel side reads.
 
 use std::{
     collections::{HashMap, HashSet},
     fs,
     os::unix::fs::MetadataExt as _,
-    path::{Path, PathBuf},
+    path::Path,
 };
 
 /// The inode of the kernel's initial PID namespace, the same in every kernel
@@ -44,51 +44,6 @@ pub fn pid_ns(proc: &Path) -> Option<PidNs> {
 /// `major << 20 | minor`.
 fn kernel_dev(dev: u64) -> u64 {
     (u64::from(libc::major(dev)) << 20) | u64::from(libc::minor(dev))
-}
-
-/// The cgroup v2 path in the text of a `/proc/<pid>/cgroup` file.
-fn v2_path(text: &str) -> Option<&str> {
-    text.lines().find_map(|line| line.strip_prefix("0::"))
-}
-
-/// (tid, cgroup id) for every thread that exists right now. Threads that exit
-/// while this runs are skipped.
-pub fn thread_cgroups(root: &Path, proc: &Path) -> Vec<(u32, u64)> {
-    let mut ids: HashMap<String, Option<u64>> = HashMap::new();
-    let mut out = Vec::new();
-    let Ok(pids) = fs::read_dir(proc) else {
-        return out;
-    };
-    for pid in pids.flatten() {
-        let task_dir: PathBuf = pid.path().join("task");
-        let Ok(tids) = fs::read_dir(&task_dir) else {
-            continue;
-        };
-        for tid in tids.flatten() {
-            let Some(tid_num) = tid
-                .file_name()
-                .to_str()
-                .and_then(|name| name.parse::<u32>().ok())
-            else {
-                continue;
-            };
-            let Ok(text) = fs::read_to_string(tid.path().join("cgroup")) else {
-                continue;
-            };
-            let Some(path) = v2_path(&text) else {
-                continue;
-            };
-            let id = *ids.entry(path.to_string()).or_insert_with(|| {
-                fs::metadata(root.join(path.trim_start_matches('/')))
-                    .ok()
-                    .map(|meta| meta.ino())
-            });
-            if let Some(id) = id {
-                out.push((tid_num, id));
-            }
-        }
-    }
-    out
 }
 
 /// TCP sockets that are listening right now.
@@ -200,6 +155,7 @@ fn tcp_listeners(text: &str) -> Vec<(u64, u16)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     fn tempdir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("blame-{tag}-{}", std::process::id()));
@@ -223,41 +179,6 @@ mod tests {
         assert_eq!(kernel_dev(libc::makedev(0, 4)), 4);
         assert_eq!(kernel_dev(libc::makedev(8, 1)), (8 << 20) | 1);
         assert_eq!(kernel_dev(libc::makedev(0, 0x1234)), 0x1234);
-    }
-
-    #[test]
-    fn v2_line_is_found_among_v1_lines() {
-        assert_eq!(
-            v2_path("0::/system.slice/ssh.service\n"),
-            Some("/system.slice/ssh.service")
-        );
-        assert_eq!(v2_path("12:cpu:/a\n0::/b\n"), Some("/b"));
-        assert_eq!(v2_path("12:cpu:/a\n"), None);
-    }
-
-    #[test]
-    fn threads_resolve_through_their_cgroup_file() {
-        let root = tempdir("thr-root");
-        let proc = tempdir("thr-proc");
-        fs::create_dir_all(root.join("x.slice")).unwrap();
-        for (pid, tids) in [(10, vec![10, 11]), (20, vec![20])] {
-            for tid in tids {
-                let dir = proc
-                    .join(pid.to_string())
-                    .join("task")
-                    .join(tid.to_string());
-                fs::create_dir_all(&dir).unwrap();
-                let path = if pid == 10 { "/x.slice" } else { "/gone.slice" };
-                fs::write(dir.join("cgroup"), format!("0::{path}\n")).unwrap();
-            }
-        }
-        let ino = fs::metadata(root.join("x.slice")).unwrap().ino();
-        let mut got = thread_cgroups(&root, &proc);
-        got.sort();
-        // pid 20's cgroup no longer exists, so its thread is skipped.
-        assert_eq!(got, vec![(10, ino), (11, ino)]);
-        fs::remove_dir_all(&root).unwrap();
-        fs::remove_dir_all(&proc).unwrap();
     }
 
     const TCP: &str = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode

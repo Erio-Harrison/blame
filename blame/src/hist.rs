@@ -1,6 +1,6 @@
-//! Histograms of waits, as the run-queue programs keep them (a quarter of a
-//! power of two per bucket), and how they are summed up and shown: for
-//! `blame top` and `blame slow`.
+//! Histograms of request latency, as the kernel side keeps them per control
+//! group (a quarter of a power of two per bucket), and how they are summed up
+//! and shown.
 
 use blame_common::{RUNQ_BUCKETS, runq_bucket_range_us};
 
@@ -39,30 +39,6 @@ pub struct Summary {
 /// A percentile for display: `-` when there are too few samples for it.
 pub fn fmt_opt(value: Option<u64>, fmt: impl Fn(u64) -> String) -> String {
     value.map_or_else(|| "-".to_string(), fmt)
-}
-
-impl Summary {
-    pub fn render(&self) -> String {
-        let mut notes = String::new();
-        if self.p999_us.is_none() && self.samples > 0 {
-            notes += &format!(
-                "  (p99.9 needs {} samples, p99 {})",
-                min_samples(1000),
-                min_samples(100)
-            );
-        }
-        if self.in_overflow {
-            notes += "  (overflow bucket: values are lower bounds)";
-        }
-        format!(
-            "runq    samples={} p50_us={} p99_us={} p999_us={} max_us={}{notes}",
-            self.samples,
-            self.p50_us,
-            fmt_opt(self.p99_us, |v| v.to_string()),
-            fmt_opt(self.p999_us, |v| v.to_string()),
-            self.max_us
-        )
-    }
 }
 
 /// Samples needed before the percentile that leaves 1/`per` of them above it
@@ -164,7 +140,6 @@ mod tests {
         assert_eq!(s.samples, 10_000);
         assert_eq!(s.p99_us, Some(10)); // the top of bucket 8, [8, 10) us
         assert_eq!(s.p999_us, None);
-        assert!(s.render().contains("p999_us=-"));
         // Rank 99,900 is the last sample of bucket 20, [64, 80) us.
         let s = summary(&hist(&[(8, 99_000), (20, 900), (36, 100)]));
         assert_eq!(s.p999_us, Some(80));
@@ -176,7 +151,6 @@ mod tests {
         let s = summary(&hist(&[(3, 1), (last, 1)]));
         assert_eq!(s.max_us, 1 << 25);
         assert!(s.in_overflow);
-        assert!(s.render().contains("lower bounds"));
     }
 
     #[test]

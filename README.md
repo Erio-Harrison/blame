@@ -36,9 +36,6 @@ Use `cargo build`, `cargo check`, etc. as normal. Loading eBPF programs needs ro
 ```shell
 cargo build --release
 sudo ./target/release/blame                    # trace exec events
-sudo ./target/release/blame top --duration 10  # how long runnable threads wait for a CPU, per service /
-                                               # container / pod, any process (not only HTTP or gRPC)
-sudo ./target/release/blame top --histogram    # also the whole machine's waits, bucket by bucket
 sudo ./target/release/blame slow --above 100   # HTTP/1.1 requests and gRPC calls slower than 100 ms,
                                                # and where the time went
 sudo ./target/release/blame slow --json --duration 30   # the same as JSON, one record a line:
@@ -194,16 +191,14 @@ and embeds the object in the binary.
 ```shell
 cargo test                                # unit tests
 ./tests/scenarios/m0_acceptance.sh        # needs root and a built binary
-./tests/scenarios/m1_acceptance.sh
-./tests/scenarios/m2_acceptance.sh        # systemd; ENVS="systemd docker k8s" adds Docker and k3s
 ./tests/scenarios/m4_acceptance.sh        # requests against servers that log the answer; ONLY="1 3" runs sections;
                                           # the Go server needs a Go toolchain (GO=/path/to/go, or go on PATH);
                                           # with bpftrace, interrupt time is compared too; the logs of a run
                                           # in which a check failed are kept (KEEP_WORK=1: always)
-./tests/scenarios/core_acceptance.sh      # CO-RE relocation against fake target layouts
-./tests/scenarios/accuracy_acceptance.sh  # run-queue p99 / p99.9 against a known answer (systemd)
+./tests/scenarios/core_acceptance.sh      # CO-RE relocation against edited copies of the kernel's BTF
 ./tests/scenarios/cpu_wait.sh             # a process's four waits for a CPU against an oracle (bpftrace)
-./tests/check.sh                          # fmt, clippy, unit tests; --full adds all scenarios above but core_acceptance
+./tests/scenarios/lifetime_acceptance.sh  # processes and connections that come and go
+./tests/check.sh                          # fmt, clippy, unit tests; --full adds all scenarios above
 ```
 
 ## License

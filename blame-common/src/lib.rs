@@ -553,129 +553,123 @@ pub enum Counter {
     /// emitted, with the unreadable field zeroed, so this counter is the only
     /// way to tell that part of it was fabricated rather than observed.
     FieldReadFailed = 3,
-    /// A runnable thread's tid is outside the table; its next wait is missing.
-    RunqStartInsertFailed = 4,
-    /// Switch-in earlier than the recorded start; the sample is discarded.
-    RunqNegativeDelta = 5,
-    /// The per-group table is full; the sample is counted globally only.
-    RunqGroupInsertFailed = 6,
     /// cgroup paths that did not fit in [`CGROUP_PATH_LEN`].
-    CgroupPathTruncated = 7,
+    CgroupPathTruncated = 4,
     /// Requests whose first byte was read. Started = finished + aborted +
     /// those still in flight.
-    ReqStarted = 8,
-    ReqFinished = 9,
+    ReqStarted = 5,
+    ReqFinished = 6,
     /// The connection closed, or its parser lost track, before the response
     /// ended.
-    ReqAborted = 10,
+    ReqAborted = 7,
     /// The connection table is full; the connection is not tracked.
-    ReqConnInsertFailed = 11,
+    ReqConnInsertFailed = 8,
     /// The request table is full; the request is not tracked.
-    ReqInsertFailed = 12,
+    ReqInsertFailed = 9,
     /// The table of traced processes is full; the process is not traced.
-    ReqProcInsertFailed = 13,
+    ReqProcInsertFailed = 10,
     /// More requests outstanding on one connection than its queue holds.
-    ReqQueueFull = 14,
+    ReqQueueFull = 11,
     /// A parser met bytes it cannot follow (not HTTP/1.x, headers longer
     /// than it scans per call, or data it cannot read) and waits for the next
     /// message start.
-    ReqParseDesync = 15,
+    ReqParseDesync = 12,
     /// A parser found a message start again.
-    ReqParseResync = 16,
+    ReqParseResync = 13,
     /// A response ended with no request outstanding.
-    ReqResponseUnmatched = 17,
+    ReqResponseUnmatched = 14,
     /// Time reported for a request that had already finished.
-    ReqLateTime = 18,
+    ReqLateTime = 15,
     /// A vectored call had more segments than are read; the rest count as
     /// body bytes.
-    ReqIovTruncated = 19,
+    ReqIovTruncated = 16,
     /// Per-thread state could not be allocated; the thread is not followed.
-    ReqCarrierFailed = 20,
+    ReqCarrierFailed = 17,
     /// The per-cgroup latency table is full; the request is not counted there.
-    ReqGroupInsertFailed = 21,
+    ReqGroupInsertFailed = 18,
     /// A connection switched protocols (101, e.g. to WebSocket); it is no
     /// longer parsed.
-    ReqUpgraded = 22,
+    ReqUpgraded = 19,
     /// A request wrote on a downstream connection while another request's
     /// answer was still outstanding there (pipelined or multiplexed); the
     /// calls involved are not timed.
-    ReqDownMixed = 23,
+    ReqDownMixed = 20,
     /// Times a runtime was asked which unit is running on a thread ...
-    UnitRead = 24,
+    UnitRead = 21,
     /// ... and the answer did not hold together: the offsets are wrong for
     /// this build, or foreign code (cgo) was running.
-    UnitReadInconsistent = 25,
+    UnitReadInconsistent = 22,
     /// CPU time, in ns, during which a thread went from one unit to another
     /// with no kernel event in between; it is charged to no request.
-    UnitCpuUnseenNs = 26,
+    UnitCpuUnseenNs = 23,
     /// An HTTP/2 connection's frames could no longer be followed; its open
     /// streams are dropped (counted as aborted).
-    ReqH2Lost = 27,
+    ReqH2Lost = 24,
     /// The stream table is full; the stream is not tracked.
-    ReqStreamInsertFailed = 28,
+    ReqStreamInsertFailed = 25,
     /// A gRPC server handed a stream to a handler and the stream id read
     /// there cannot be one of the connection's: it was not read from where
     /// the stream id is. The handler's time is not attributed.
-    GrpcHandoffUnmatched = 29,
+    GrpcHandoffUnmatched = 26,
     /// HTTP/2 streams that were reset instead of answered. They are reported
     /// like finished requests: started = finished + reset + aborted + those
     /// still in flight.
-    ReqReset = 30,
+    ReqReset = 27,
     /// Goroutines and tasks bound to the request of the unit that spawned
     /// them ([`PROC_F_SPAWN`]).
-    SpawnFollowed = 31,
+    SpawnFollowed = 28,
     /// Time, in ns, of spawned units after their request had finished (work
     /// left running in the background), up to the unit's next switch:
     /// charged to no request. From then on the unit is not followed, and
     /// what it does is not counted here either.
-    HelperLateNs = 32,
+    HelperLateNs = 29,
     /// OpenMP parallel regions opened for a request whose function had no
     /// probes yet (one seen for the first time, until the agent has put them
     /// there), or that shared nothing to tell their work by: the threads
     /// that took up their work were not followed.
-    OmpRegionUnfollowed = 33,
+    OmpRegionUnfollowed = 30,
     /// CPU time, in ns, of threads of OpenMP teams outside the pieces of
     /// work they took up: spinning for the rest of their team to finish a
     /// region, or for the next region, and the runtime's own doings. It is
     /// charged to no request.
-    OmpTeamIdleCpuNs = 34,
+    OmpTeamIdleCpuNs = 31,
     /// A traced process's figures on a CPU had no room in the table of
     /// what each process ran and waited on each CPU: its threads' waits
     /// there, and what they ran there, are not counted.
-    ProcCpuInsertFailed = 35,
+    ProcCpuInsertFailed = 32,
     /// A probe in a server process was given a request's headers or its
     /// status, on a connection whose header blocks cannot be decoded here,
     /// and what it read there did not hold together: the request's method
     /// and trace id, or its status, are not known from the process.
-    H2ProcessUnread = 36,
+    H2ProcessUnread = 33,
     /// Client connections whose bytes are taken from a TLS library's calls.
-    TlsFollowed = 37,
+    TlsFollowed = 34,
     /// Calls of a TLS library whose socket is not known (its session was set
     /// up before the probes were there, and no socket call has shown it
     /// since): their bytes are not looked at.
-    TlsNoSocket = 38,
+    TlsNoSocket = 35,
     /// Client connections that began with a TLS handshake, in a process
     /// whose TLS library is not read (no `--tls`, or a library blame does not
     /// know): their requests are not seen. Those kernel TLS took up after
     /// the handshake ([`Counter::TlsKernel`]) are taken off when read.
-    TlsUnread = 39,
+    TlsUnread = 36,
     /// Client connections that began with a TLS handshake and that kernel TLS
     /// then took up: their plaintext goes through the socket calls.
-    TlsKernel = 40,
+    TlsKernel = 37,
     /// Reads of an HTTP/2 client connection followed by stream whose frames
     /// were not all placed (out of step: a frame header cut between reads,
     /// more frames than are walked, attached in the middle). Until in step
     /// again, its streams' waits are cut at the read's latest arrival.
-    H2cUnsynced = 41,
+    H2cUnsynced = 38,
     /// Frames such a client handled whose arrival was not known: the wait
     /// they end is cut at the read's latest arrival, short of their own.
-    H2cUnplaced = 42,
+    H2cUnplaced = 39,
     /// HTTP/2 client connections followed by stream.
-    H2cFollowed = 43,
+    H2cFollowed = 40,
 }
 
 /// Number of slots in the counter array.
-pub const COUNTER_MAX: u32 = 44;
+pub const COUNTER_MAX: u32 = 41;
 
 impl Counter {
     pub const ALL: [Self; COUNTER_MAX as usize] = [
@@ -683,9 +677,6 @@ impl Counter {
         Self::RingbufFull,
         Self::FilenameTruncated,
         Self::FieldReadFailed,
-        Self::RunqStartInsertFailed,
-        Self::RunqNegativeDelta,
-        Self::RunqGroupInsertFailed,
         Self::CgroupPathTruncated,
         Self::ReqStarted,
         Self::ReqFinished,
@@ -731,9 +722,6 @@ impl Counter {
             Self::RingbufFull => "ringbuf_full",
             Self::FilenameTruncated => "filename_truncated",
             Self::FieldReadFailed => "field_read_failed",
-            Self::RunqStartInsertFailed => "runq_start_insert_failed",
-            Self::RunqNegativeDelta => "runq_negative_delta",
-            Self::RunqGroupInsertFailed => "runq_group_insert_failed",
             Self::CgroupPathTruncated => "cgroup_path_truncated",
             Self::ReqStarted => "req_started",
             Self::ReqFinished => "req_finished",
@@ -799,9 +787,6 @@ impl Counter {
             Self::RingbufFull
             | Self::FilenameTruncated
             | Self::FieldReadFailed
-            | Self::RunqStartInsertFailed
-            | Self::RunqNegativeDelta
-            | Self::RunqGroupInsertFailed
             | Self::CgroupPathTruncated
             | Self::ReqAborted
             | Self::ReqConnInsertFailed
@@ -827,7 +812,7 @@ impl Counter {
     }
 }
 
-/// Number of buckets in the run-queue latency histogram: 0-3 us one bucket
+/// Number of buckets in the latency histograms: 0-3 us one bucket
 /// each, then four equal buckets per power of two up to [`RUNQ_OVERFLOW_US`],
 /// then one overflow bucket.
 pub const RUNQ_BUCKETS: u32 = 97;

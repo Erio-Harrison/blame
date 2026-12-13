@@ -468,7 +468,11 @@ int BPF_PROG(req_waking, struct task_struct *p)
 		cr = carrier_of_other(p);
 	if (!cr)
 		return 0;
-	/* As in the run-queue programs: the wait starts when the wakeup is issued. */
+	/*
+	 * The wait starts when the wakeup is issued, in the waker's context:
+	 * sched_wakeup fires only once the target CPU has queued the thread,
+	 * which for a cross-CPU wakeup can be tens of microseconds later.
+	 */
 	if (!queued(p) && cr->runq_ns == 0) {
 		u64 now = bpf_ktime_get_boot_ns();
 

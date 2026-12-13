@@ -30,9 +30,7 @@ if [[ "${1:-}" == "--full" ]]; then
     # Every scenario runs, so one failure does not hide the others. They run
     # one after another: each stops the agents it started when it is done.
     failed=()
-    for s in tests/scenarios/m0_acceptance.sh tests/scenarios/m1_acceptance.sh \
-             tests/scenarios/m2_acceptance.sh tests/scenarios/accuracy_acceptance.sh \
-             tests/scenarios/m4_acceptance.sh tests/scenarios/cpu_wait.sh \
+    for s in tests/scenarios/m0_acceptance.sh tests/scenarios/m4_acceptance.sh tests/scenarios/cpu_wait.sh \
              tests/scenarios/lifetime_acceptance.sh tests/scenarios/core_acceptance.sh; do
         step "$s"
         bash "$s" || failed+=("$s")

@@ -4,8 +4,7 @@
 //! `slow` is the tool: each HTTP/1.1 request and HTTP/2 or gRPC call the
 //! traced processes serve, split into time on a CPU, waiting for one, and
 //! blocked on the disk, a downstream call, a file service and the like, by
-//! thread, goroutine or tokio task. `top` shows how long runnable threads wait
-//! for a CPU, per service and (`--histogram`) for the machine. Without a
+//! thread, goroutine or tokio task. Without a
 //! subcommand the agent streams process starts: a check that the path from
 //! the kernel to user space works and says what it drops.
 
@@ -30,7 +29,7 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use cmd::{exec, slow, top};
+use cmd::{exec, slow};
 
 #[derive(Debug, Parser)]
 #[clap(about = "eBPF tail-latency attribution agent")]
@@ -49,8 +48,6 @@ struct Opt {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Show run-queue latency per service, container or pod.
-    Top(top::TopOpt),
     /// Show slow requests (HTTP/1.1, HTTP/2, gRPC) and where their time went.
     Slow(slow::SlowOpt),
 }
@@ -72,7 +69,6 @@ async fn main() -> Result<()> {
     }
 
     match opt.command {
-        Some(Command::Top(top_opt)) => top::run(top_opt).await,
         Some(Command::Slow(slow_opt)) => slow::run(slow_opt).await,
         None => exec::run(opt.exec).await,
     }
