@@ -70,8 +70,10 @@ start_hogs() {
 # --- BPF object bookkeeping ---------------------------------------------------
 
 # One program id per line, sorted.
-bpf_prog_ids() {
-    sudo -n bpftool prog show -j 2>/dev/null \
+bpf_prog_ids() { bpf_ids prog; }
+bpf_map_ids() { bpf_ids map; }
+bpf_ids() {
+    sudo -n bpftool "$1" show -j 2>/dev/null \
         | python3 -c 'import json,sys; print("\n".join(str(p["id"]) for p in json.load(sys.stdin)))' \
         | sort
 }

@@ -621,6 +621,32 @@ start_agent "$WORK/l_tab.log" --pid "$SERVER_PID" --max-requests 2 && {
         && ok "every request still reported is paired correctly ($(val kernel) of $(val truth))" \
         || bad "kernel=$(val kernel) paired=$(val paired) spurious=$(val spurious)"
 }
+# The agent stopped while requests go on: the kernel side keeps running and
+# the ring buffer overflows. Each request is one record, so what was dropped
+# and what was reported make up what the server served.
+start_server tpc "$PORT" "$WORK/l_ring.bin"
+start_agent "$WORK/l_ring.log" --pid "$SERVER_PID" && {
+    agent_pid=$(live_agents | head -1)
+    sudo -n kill -STOP "$agent_pid"
+    load 4 2 0 "/n?size=200"
+    # sudo stops with its child: continue both, or nobody reaps the agent.
+    kill -CONT "$AGENT_JOB" 2>/dev/null
+    sudo -n kill -CONT "$agent_pid"
+    stop_agent
+    stop_servers
+    check "$WORK/l_ring.bin" "$WORK/l_ring.log"
+    full=$(kernel_counter "$WORK/l_ring.log" ringbuf_full)
+    note "served=$(val truth) reported=$(val kernel) ringbuf_full=$full"
+    (( full > 0 )) && grep -q 'ringbuf_full=[0-9]* (!)' "$WORK/l_ring.log" \
+        && ok "a stopped agent: the dropped records are counted and flagged ($full)" \
+        || bad "a stopped agent: ringbuf_full=$full"
+    isnum "$full" && (( $(val kernel) + full == $(val truth) )) \
+        && ok "reported and dropped make up every request served ($(val kernel) + $full = $(val truth))" \
+        || bad "reported $(val kernel) + dropped $full != served $(val truth)"
+    still_right \
+        && ok "every request still reported is paired correctly ($(val kernel) of $(val truth))" \
+        || bad "kernel=$(val kernel) paired=$(val paired) spurious=$(val spurious)"
+}
 }
 
 # A HEAD among the requests that could not be queued: where its response ends
@@ -867,6 +893,7 @@ want 7 && {
 echo
 echo "[7] no residue after SIGKILL"
 before=$(bpf_prog_ids)
+maps_before=$(bpf_map_ids)
 sudo -n "$BIN" slow >"$WORK/kill.log" 2>&1 &
 AGENT_JOB=$!
 for _ in $(seq 100); do
@@ -882,6 +909,8 @@ AGENT_JOB=""
 sleep 0.5   # let the kernel reclaim the fds the dead process held
 leaked=$(comm -13 <(echo "$before") <(bpf_prog_ids) | grep -c .)
 (( leaked == 0 )) && ok "no orphaned programs" || bad "$leaked program(s) survived SIGKILL"
+leaked=$(comm -13 <(echo "$maps_before") <(bpf_map_ids) | grep -c .)
+(( leaked == 0 )) && ok "no orphaned maps" || bad "$leaked map(s) survived SIGKILL"
 }
 
 # --- [8] runtimes -------------------------------------------------------------

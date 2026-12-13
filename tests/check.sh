@@ -5,9 +5,6 @@
 #   tests/check.sh          fast: fmt, clippy, unit tests (no root needed)
 #   tests/check.sh --full   also builds the release binary and runs the
 #                           acceptance scenarios (they use sudo themselves)
-#                           but core_acceptance.sh (CO-RE against fake kernel
-#                           layouts, built with clang and llvm-objcopy): that
-#                           one is run by hand
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -36,7 +33,7 @@ if [[ "${1:-}" == "--full" ]]; then
     for s in tests/scenarios/m0_acceptance.sh tests/scenarios/m1_acceptance.sh \
              tests/scenarios/m2_acceptance.sh tests/scenarios/accuracy_acceptance.sh \
              tests/scenarios/m4_acceptance.sh tests/scenarios/cpu_wait.sh \
-             tests/scenarios/lifetime_acceptance.sh; do
+             tests/scenarios/lifetime_acceptance.sh tests/scenarios/core_acceptance.sh; do
         step "$s"
         bash "$s" || failed+=("$s")
     done
