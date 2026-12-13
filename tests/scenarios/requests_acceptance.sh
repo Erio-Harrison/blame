@@ -149,8 +149,7 @@ start_agent() {
     local log=$1
     shift
     # shellcheck disable=SC2086 # AGENT_EXTRA: options for every agent of a case, split.
-    sudo -n "$BIN" --raw --above 0 --interval 0 "$@" ${AGENT_EXTRA:-} >"$log" 2>&1 &
-    AGENT_JOB=$!
+    blame_kv "$log" --above 0 --interval 0 "$@" ${AGENT_EXTRA:-}
     for _ in $(seq 100); do
         grep -q 'blame: attached' "$log" 2>/dev/null && return 0
         sleep 0.1
@@ -628,10 +627,11 @@ start_server tpc "$PORT" "$WORK/l_ring.bin"
 start_agent "$WORK/l_ring.log" --pid "$SERVER_PID" && {
     agent_pid=$(live_agents | head -1)
     sudo -n kill -STOP "$agent_pid"
-    load 4 2 0 "/n?size=200"
+    # Enough requests to fill the ring buffer several times over, not so
+    # many a second that the server's own clock readings fall behind.
+    load 4 4 200 "/n?size=200"
     # sudo stops with its child: continue both, or nobody reaps the agent.
-    kill -CONT "$AGENT_JOB" 2>/dev/null
-    sudo -n kill -CONT "$agent_pid"
+    resume_agents
     stop_agent
     stop_servers
     check "$WORK/l_ring.bin" "$WORK/l_ring.log"
@@ -1363,15 +1363,18 @@ if [[ -n "${GO_CMD:=${GO:-$(command -v go || true)}}" ]] \
     # The summary does not depend on what is listed: with a threshold no call
     # reaches, nothing is listed and every call is still counted. As a table,
     # it has a row per method.
-    for mode in --raw ""; do
+    for mode in kv ""; do
         # One set of files per mode, so a failure leaves its own behind.
-        q="$WORK/g_quiet${mode:+_raw}"
+        q="$WORK/g_quiet${mode:+_kv}"
         spawn "$WORK/grpc_go" "$PORT" "$q.srv" 2
         SERVER_PID="${_TRACKED[-1]}"
         sleep 0.5
-        # shellcheck disable=SC2086
-        sudo -n "$BIN" $mode --above 60000 --interval 0 --pid "$SERVER_PID" >"$q.log" 2>&1 &
-        AGENT_JOB=$!
+        if [[ -n "$mode" ]]; then
+            blame_kv "$q.log" --above 60000 --interval 0 --pid "$SERVER_PID"
+        else
+            sudo -n "$BIN" --above 60000 --interval 0 --pid "$SERVER_PID" >"$q.log" 2>&1 &
+            AGENT_JOB=$!
+        fi
         for _ in $(seq 100); do grep -q 'blame: attached' "$q.log" 2>/dev/null && break; sleep 0.1; done
         "$WORK/grpc_client" "$PORT" 4 8 "$DUR" "U,SS,CS,BI,T" "$GRPC_PARAMS" >"$q.cli"
         stop_agent

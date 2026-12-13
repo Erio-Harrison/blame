@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare `blame --raw` output with the log of h2_quirks.py's server.
+"""Compare `blame` as key=value lines (blame_kv.py) output with the log of h2_quirks.py's server.
 
     h2_check.py SERVER_LOG SLOW_LOG [--after-ns N] [--tol-us N]
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Trace ids in HTTP/1.1 requests: a server, a client that sends them in the
-ways they arrive, and a check of what `blame --raw` reported.
+ways they arrive, and a check of what `blame` as key=value lines (blame_kv.py) reported.
 
     http_trace.py serve PORT
     http_trace.py client PORT CONNECTIONS > EXPECTED

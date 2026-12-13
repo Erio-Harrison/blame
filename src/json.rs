@@ -169,6 +169,25 @@ pub fn call(
         })),
     });
     let fields = out.as_object_mut().expect("an object");
+    fields.insert(
+        "kernel".into(),
+        json!({
+            "req_id": event.req_id,
+            "start_boot_ns": event.hdr.ts_boot_ns,
+            "end_boot_ns": event.end_boot_ns,
+            "ready_boot_ns": event.ready_boot_ns,
+            "tid": event.hdr.tid,
+            "last_tid": event.last_tid,
+            "cgroup_id": event.hdr.cgroup_id,
+            "conn": event.conn,
+            "flags": event.flags,
+            "status": event.status,
+            "unit_kind": event.first_unit.kind,
+            "unit_id": event.first_unit.id,
+            "observed_ns": event.observed_ns,
+            "retro_ns": event.retro_ns,
+        }),
+    );
     if let Some(time) = fields.get_mut("time").and_then(|time| time.as_object_mut()) {
         if event.flags & REQ_F_HANDLER_TIMED != 0 {
             time.insert("before_handler_ns".into(), json!(event.before_handler_ns));
@@ -366,6 +385,10 @@ pub fn health(
         "calls_slow": slow,
         "calls_listed": listed,
         "lost": lost,
+        "counters": Counter::ALL
+            .into_iter()
+            .map(|counter| (counter.name().to_string(), json!(counters.get(counter))))
+            .collect::<serde_json::Map<String, Value>>(),
         "openmp_team_idle_cpu_ns": Some(counters.get(Counter::OmpTeamIdleCpuNs))
             .filter(|ns| *ns > 0),
         "agent": agent.map(|(cpu_percent, rss_bytes)| json!({
@@ -430,6 +453,7 @@ pub fn fields() -> Value {
                 "time.after_handler_ns": "Of `off_thread_ns`, likewise: from when the handler last left its thread to the end, if it did not run again. It was done; the runtime's own goroutines or tasks were writing the response. Absent when not known.",
                 "time.off_thread_by_why": "Only with `--deep`: of `off_thread_ns`, where the request's goroutine or task was, by why, in ns: {runnable_ns, channel_ns, sync_ns, sleep_ns, network_ns, gc_ns, other_ns, task_ns, blocking_ns, waker_cpu_ns, late_ns, waker_gc_ns, waker_disk_ns, waker_down_ns, waker_sleep_ns, waker_client_ns}. Go: from why the goroutine parked: channel, sync (Mutex, RWMutex, Cond, WaitGroup), sleep, network (waiting for a socket in Go's poller), gc, other; each includes, after the goroutine was woken, any wait for a thread to run it; runnable (taken off its thread and waiting to run again: more runnable goroutines than GOMAXPROCS lets run); task and blocking are 0. tokio (multi-thread and current-thread runtimes): from what woke the task, up to the wake: network (the I/O driver: a socket or another event source), sleep (a timer), task (another task: a channel, a lock, a join handle, not told apart), blocking (the blocking pool finished work for it), other (anything else); runnable is from the wake to its next poll, and the time of a task woken while it ran. Both: waker_cpu is taken out of the reason's part (but for gc): once what it waited for was there (the socket's data arrived, the waking unit had it), what the units and threads that had to pass the wake on (the goroutine or task reading the connection, Go's netpoll, tokio's I/O driver, a helper) waited to be run or for a CPU. Its process was short of CPU there, not slow to be answered. late, the same way: its data was there and the runtime had not looked for it yet (its threads ran other goroutines or tasks first), or it waited to be run once woken for it. waker_gc (Go), the same way: the goroutine that had to wake it was itself stopped for the garbage collector, in the middle of getting to it (it allocated while a cycle ended, which waits for every P to stop). waker_disk, the same way, taken out of the reason's part: while the unit waited, what had to wake it waited for the disk — the thread that passed the wake on (its sleeps the kernel marks as waits for the disk, an fsync's included), and what had woken that thread or its unit in turn, through a lock held while reading, a blocking pool, a helper task. A request parked on a channel whose other end is a worker reading or flushing the disk shows that disk here, not only `task_ns`; requests queued behind the same worker each show the part of it that fell in their own wait. Kept for the last 8.6 s of a wait. waker_down and waker_sleep, the same way: what had to wake it waited for an answer on a connection the process called out on (a downstream call made by a client's own goroutines or tasks, a peer), or slept until a timer fired — a handler waiting on a channel for a pooled HTTP client's answer shows waker_down, one waiting for a task that waits out a timeout shows waker_sleep. waker_client, the same way: what had to wake it waited for the client to send (the goroutine or task that reads the connection: a stream's handler waiting for its next message). A handler that waits for the goroutines it spawned until the request is over (a streaming handler) is given what they waited for the same way. A lower bound: only waits seen for sure are counted (on an HTTP/2 connection read together with later data, the wait before that data arrived is not). What is left of off_thread_ns, less `before_handler_ns` and `after_handler_ns`, was not seen: `not_seen_ns`. Absent if nothing was seen.",
                 "time.not_seen_ns": "Of `off_thread_ns`, what is left after `before_handler_ns`, `after_handler_ns` and `off_thread_by_why`: off any thread, and nothing seen says why (all of `off_thread_ns` when none of those is there). The four add up to `off_thread_ns`.",
+                "kernel": "What the kernel side recorded, to join a call with other data: {req_id, start_boot_ns, end_boot_ns, ready_boot_ns (CLOCK_BOOTTIME; ready: when the request's bytes arrived, 0 if not seen), tid (the thread that read the first byte), last_tid (the one that wrote the last), cgroup_id, conn (the connection's number for this run), flags (bits: http2 4, reset by client 8, by server 16), status (the response status as read, http2 too), unit_kind and unit_id (the first unit bound: 1 thread, 2 the runtime's own code, 3 goroutine, 5 tokio task), observed_ns and retro_ns (of the time, what was followed as it happened and what was put together afterwards; both 0: nothing was followed)}.",
                 "stream": "http2: the stream id on its connection.",
                 "method": "http2: the request's :path; for gRPC `/package.Service/Method`. null: not known. On a connection older than the agent the header blocks cannot be decoded; the method then comes from the process itself where it is read there (see `process.note`: grpc-go, and tonic with symbols), else once the client spells it out again.",
                 "trace_id": "The trace id of the request's W3C `traceparent` header: the 32 hex digits after the two of the version, where the value is laid out so (`vv-<32 hex>-...`), not all zero; otherwise not taken. null: the request had none, or it is not known. http1: read from the request's headers as they arrive. http2: on a connection older than the agent only a process whose headers are read (see `process.note`) gives it, and not for a request whose headers were read before the agent was attached.",
@@ -493,6 +517,7 @@ pub fn fields() -> Value {
                 "calls_slow": "Requests that took at least `threshold_ns`, so far.",
                 "calls_listed": "`call` records written so far. With `list_max` they are written only at the end of the run, the slowest first; a difference to `calls_slow` in the `total` record is requests left out by `list_max`. Those are still in the summaries.",
                 "lost": "Counters that mean data was lost or degraded, by name, only those that are not zero. Empty: nothing was lost. `ringbuf_full`: records were dropped, so summaries are short by up to that many and some calls lost their names.",
+                "counters": "Every counter of the kernel side, by name, zero or not: those of `lost` and the others (requests started and finished, connections upgraded, HTTP/2 streams followed and the like).",
                 "openmp_team_idle_cpu_ns": "Only with `--deep`, where a process's OpenMP teams are followed: CPU time so far of the teams' threads outside the pieces of work they took up for requests (spinning for the rest of their team to finish a region, or for the next region, and the runtime's own doings). It is in no request's `spawned`: what the requests' CPU and this add up to is what the process used. null if none.",
                 "agent": "`total` only: {cpu_percent of one core, rss_bytes} of the agent itself.",
             },

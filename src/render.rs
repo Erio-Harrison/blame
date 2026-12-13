@@ -1,4 +1,4 @@
-//! One request for a person (`render_request`) or a script (`render_raw`).
+//! One request for a person (`render_request`).
 
 use crate::wire::{
     PARKED, REQ_F_ENDED_BY_CLOSE, REQ_F_HANDLER_TIMED, REQ_F_HTTP2, REQ_F_LINE_TRUNCATED,
@@ -307,97 +307,6 @@ fn render_stream(
     format!("{first}\n{second}\n{parked}{}", helpers_line(event))
 }
 
-/// A request for a script: every field, times in nanoseconds since boot.
-/// Numbers come before `line`, text after it. For an HTTP/2 stream:
-/// `grpc_status` is -1 and `path` is `-` when not known; `trace` is `-`
-/// when not known, for HTTP/1 too.
-pub(super) fn render_raw(event: &RequestEvent, what: Option<&Meta>) -> String {
-    let path = what.and_then(|meta| meta.path.as_deref());
-    let http1_trace = event.http1_trace();
-    let trace = what.and_then(Meta::trace).or_else(|| {
-        http1_trace
-            .as_ref()
-            .and_then(|id| std::str::from_utf8(id).ok())
-    });
-    let grpc_status = what.and_then(|meta| meta.grpc_status);
-    format!(
-        "req id={} start_ns={} end_ns={} ready_ns={} pid={} tid={} last_tid={} cgroup={} \
-         lport={} rport={} status={} flags={} cpu_ns={} runq_ns={} blocked_down_ns={} \
-         blocked_client_ns={} blocked_io_ns={} blocked_mem_ns={} blocked_fsvc_ns={} blocked_other_ns={} observed_ns={} retro_ns={} down_calls={} \
-         down_wait_ns={} down_service_ns={} down_transfer_ns={} unit_kind={} unit_id={} \
-         stream={} conn={} grpc_status={} helpers={} helper_cpu_ns={} helper_runq_ns={} \
-         helper_down_ns={} helper_client_ns={} helper_io_ns={} helper_mem_ns={} helper_fsvc_ns={} helper_other_ns={} \
-         parked_runnable_ns={} parked_channel_ns={} parked_sync_ns={} parked_sleep_ns={} \
-         parked_network_ns={} parked_gc_ns={} parked_other_ns={} blocked_fsvc_lock_ns={} helper_fsvc_lock_ns={} \
-         before_handler_ns={} after_handler_ns={} parked_task_ns={} parked_blocking_ns={} parked_waker_cpu_ns={} parked_late_ns={} parked_waker_gc_ns={} parked_waker_disk_ns={} parked_waker_down_ns={} parked_waker_sleep_ns={} parked_waker_client_ns={} irq_ns={} helper_irq_ns={} line=\"{}\" path={} trace={}",
-        event.req_id,
-        event.hdr.ts_boot_ns,
-        event.end_boot_ns,
-        event.ready_boot_ns,
-        event.hdr.pid,
-        event.hdr.tid,
-        event.last_tid,
-        event.hdr.cgroup_id,
-        event.lport,
-        event.rport,
-        event.status,
-        event.flags,
-        event.cpu_ns,
-        event.runq_ns,
-        event.blocked_down_ns,
-        event.blocked_client_ns,
-        event.blocked_io_ns,
-        event.blocked_mem_ns,
-        event.blocked_fsvc_ns,
-        event.blocked_other_ns,
-        event.observed_ns,
-        event.retro_ns,
-        event.down_calls,
-        event.down_wait_ns,
-        event.down_service_ns,
-        event.down_transfer_ns,
-        event.first_unit.kind,
-        event.first_unit.id,
-        event.stream_id,
-        event.conn,
-        grpc_status.map_or(-1, i64::from),
-        event.helpers,
-        event.helper_cpu_ns,
-        event.helper_runq_ns,
-        event.helper_down_ns,
-        event.helper_client_ns,
-        event.helper_io_ns,
-        event.helper_mem_ns,
-        event.helper_fsvc_ns,
-        event.helper_other_ns,
-        event.parked_ns[0],
-        event.parked_ns[1],
-        event.parked_ns[2],
-        event.parked_ns[3],
-        event.parked_ns[4],
-        event.parked_ns[5],
-        event.parked_ns[6],
-        event.blocked_fsvc_lock_ns,
-        event.helper_fsvc_lock_ns,
-        event.before_handler_ns,
-        event.after_handler_ns,
-        event.parked_task_ns,
-        event.parked_blocking_ns,
-        event.parked_waker_ns,
-        event.parked_busy_ns,
-        event.parked_waker_gc_ns,
-        event.parked_waker_disk_ns,
-        event.parked_waker_down_ns,
-        event.parked_waker_sleep_ns,
-        event.parked_waker_client_ns,
-        event.irq_ns,
-        event.helper_irq_ns,
-        line_text(event),
-        path.map_or_else(|| "-".to_string(), printable),
-        trace.unwrap_or("-"),
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -466,11 +375,6 @@ mod tests {
         assert!(lines[1].contains("queued=15us"));
         assert!(lines[1].contains("not followed"));
         assert!(!out.contains("on_cpu") && !out.contains("off_thread"));
-        let raw = render_raw(&e, None);
-        assert!(raw.contains(" stream=41 "));
-        assert!(raw.ends_with(
-            " grpc_status=-1 helpers=0 helper_cpu_ns=0 helper_runq_ns=0 helper_down_ns=0 helper_client_ns=0 helper_io_ns=0 helper_mem_ns=0 helper_fsvc_ns=0 helper_other_ns=0 parked_runnable_ns=0 parked_channel_ns=0 parked_sync_ns=0 parked_sleep_ns=0 parked_network_ns=0 parked_gc_ns=0 parked_other_ns=0 blocked_fsvc_lock_ns=0 helper_fsvc_lock_ns=0 before_handler_ns=0 after_handler_ns=0 parked_task_ns=0 parked_blocking_ns=0 parked_waker_cpu_ns=0 parked_late_ns=0 parked_waker_gc_ns=0 parked_waker_disk_ns=0 parked_waker_down_ns=0 parked_waker_sleep_ns=0 parked_waker_client_ns=0 irq_ns=0 helper_irq_ns=0 line=\"-\" path=- trace=-"
-        ));
     }
 
     #[test]
@@ -495,10 +399,6 @@ mod tests {
         ));
         assert!(lines[1].contains(
             "on_cpu=3.0ms interrupts=0us runq=1.0ms blocked=396.0ms (disk=4.0ms fileservice=0us memory=2.0ms other=390.0ms) off_thread=100.0ms queued=15us"
-        ));
-        let raw = render_raw(&e, Some(&what));
-        assert!(raw.ends_with(
-            " grpc_status=5 helpers=0 helper_cpu_ns=0 helper_runq_ns=0 helper_down_ns=0 helper_client_ns=0 helper_io_ns=0 helper_mem_ns=0 helper_fsvc_ns=0 helper_other_ns=0 parked_runnable_ns=0 parked_channel_ns=0 parked_sync_ns=0 parked_sleep_ns=0 parked_network_ns=0 parked_gc_ns=0 parked_other_ns=0 blocked_fsvc_lock_ns=0 helper_fsvc_lock_ns=0 before_handler_ns=0 after_handler_ns=0 parked_task_ns=0 parked_blocking_ns=0 parked_waker_cpu_ns=0 parked_late_ns=0 parked_waker_gc_ns=0 parked_waker_disk_ns=0 parked_waker_down_ns=0 parked_waker_sleep_ns=0 parked_waker_client_ns=0 irq_ns=0 helper_irq_ns=0 line=\"-\" path=/order.Orders/Create?new trace=4bf92f3577b34da6a3ce929d0e0e4736"
         ));
     }
 
@@ -558,10 +458,6 @@ mod tests {
         assert!(lines[2].contains(
             "spawned=3 their on_cpu=12.0ms interrupts=0us runq=1.0ms blocked=903.0ms (downstream=0us disk=900.0ms fileservice=0us memory=0us other=3.0ms)"
         ));
-        let raw = render_raw(&e, None);
-        assert!(raw.contains(
-            " helpers=3 helper_cpu_ns=12000000 helper_runq_ns=1000000 helper_down_ns=0 helper_client_ns=1000000 helper_io_ns=900000000 helper_mem_ns=0 helper_fsvc_ns=0 helper_other_ns=2000000 parked_runnable_ns=0 parked_channel_ns=0 parked_sync_ns=0 parked_sleep_ns=0 parked_network_ns=0 parked_gc_ns=0 parked_other_ns=0 blocked_fsvc_lock_ns=0 helper_fsvc_lock_ns=0 before_handler_ns=0 after_handler_ns=0 parked_task_ns=0 parked_blocking_ns=0 parked_waker_cpu_ns=0 parked_late_ns=0 parked_waker_gc_ns=0 parked_waker_disk_ns=0 parked_waker_down_ns=0 parked_waker_sleep_ns=0 parked_waker_client_ns=0 irq_ns=0 helper_irq_ns=0 line="
-        ));
     }
 
     #[test]
@@ -576,9 +472,6 @@ mod tests {
             "blocked=486.0ms (downstream=380.0ms client=0us disk=4.0ms fileservice=90.0ms memory=2.0ms other=10.0ms) off_thread=10.0ms"
         ));
         assert!(out.contains("(downstream=0us disk=0us fileservice=7.0ms memory=0us other=0us)"));
-        let raw = render_raw(&e, None);
-        assert!(raw.contains(" blocked_mem_ns=2000000 blocked_fsvc_ns=90000000 blocked_other_ns="));
-        assert!(raw.contains(" helper_fsvc_ns=7000000 "));
         // Of it, waiting for a lock: shown only when there was any.
         assert!(!out.contains("(lock="));
         e.blocked_fsvc_lock_ns = 72_000_000;
@@ -586,8 +479,6 @@ mod tests {
         let out = render_request(&e, None, "shop.service", 0);
         assert!(out.contains(" fileservice=90.0ms(lock=72.0ms) memory=2.0ms "));
         assert!(out.contains(" fileservice=7.0ms(lock=1.0ms) "));
-        let raw = render_raw(&e, None);
-        assert!(raw.contains(" blocked_fsvc_lock_ns=72000000 helper_fsvc_lock_ns=1000000 "));
     }
 
     #[test]
@@ -600,10 +491,6 @@ mod tests {
         assert!(out.contains(
             "off_thread: runnable=5.0ms channel=40.0ms sync=20.0ms sleep=0us network=5.0ms gc=0us other=0us not_seen=30.0ms"
         ));
-        let raw = render_raw(&e, None);
-        assert!(raw.contains(
-            " parked_runnable_ns=5000000 parked_channel_ns=40000000 parked_sync_ns=20000000 "
-        ));
         // Before the handler first ran and after it last left: not part of
         // what was not seen.
         e.flags |= REQ_F_HANDLER_TIMED;
@@ -613,8 +500,6 @@ mod tests {
         assert!(out.contains(
             "off_thread: before_handler=12.0ms after_handler=3.0ms runnable=5.0ms channel=40.0ms sync=20.0ms sleep=0us network=5.0ms gc=0us other=0us not_seen=15.0ms"
         ));
-        let raw = render_raw(&e, None);
-        assert!(raw.contains(" before_handler_ns=12000000 after_handler_ns=3000000 parked_task_ns=0 parked_blocking_ns=0 parked_waker_cpu_ns=0 parked_late_ns=0 parked_waker_gc_ns=0 parked_waker_disk_ns=0 parked_waker_down_ns=0 parked_waker_sleep_ns=0 parked_waker_client_ns=0 irq_ns=0 helper_irq_ns=0 line="));
     }
 
     #[test]
@@ -628,9 +513,6 @@ mod tests {
         let out = render_request(&e, None, "shop.service", 0);
         assert!(out.contains(
             "off_thread: runnable=5.0ms channel=0us sync=0us sleep=0us network=20.0ms gc=0us other=0us task=30.0ms blocking=15.0ms not_seen=30.0ms"
-        ));
-        assert!(render_raw(&e, None).contains(
-            " parked_task_ns=30000000 parked_blocking_ns=15000000 parked_waker_cpu_ns=0 parked_late_ns=0 parked_waker_gc_ns=0 parked_waker_disk_ns=0 parked_waker_down_ns=0 parked_waker_sleep_ns=0 parked_waker_client_ns=0 irq_ns=0 helper_irq_ns=0 line="
         ));
     }
 
@@ -654,7 +536,6 @@ mod tests {
     fn an_http1_request_shows_the_trace_id_of_its_traceparent() {
         let mut e = event("GET /api/orders");
         assert!(!render_request(&e, None, "shop.service", 0).contains("trace="));
-        assert!(render_raw(&e, None).ends_with(" trace=-"));
         e.flags |= REQ_F_TRACE;
         e.trace = [
             0x4b, 0xf9, 0x2f, 0x35, 0x77, 0xb3, 0x4d, 0xa6, 0xa3, 0xce, 0x92, 0x9d, 0x0e, 0x0e,
@@ -667,17 +548,5 @@ mod tests {
                 .unwrap()
                 .ends_with("  trace=4bf92f3577b34da6a3ce929d0e0e4736")
         );
-        assert!(render_raw(&e, None).ends_with(" trace=4bf92f3577b34da6a3ce929d0e0e4736"));
-    }
-
-    #[test]
-    fn raw_lines_carry_every_field_in_nanoseconds() {
-        let out = render_raw(&event("GET /a"), None);
-        assert!(out.starts_with(
-            "req id=42 start_ns=1000000000 end_ns=1500000000 ready_ns=999985000 pid=812 tid=815"
-        ));
-        assert!(out.contains(" rport=51234 status=200 "));
-        assert!(out.contains(" down_calls=2 down_wait_ns=381000000 down_service_ns=380500000 down_transfer_ns=300000 "));
-        assert!(out.ends_with("line=\"GET /a\" path=- trace=-"));
     }
 }

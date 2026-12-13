@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Compare `blame --raw` output with what the server says happened.
+"""Compare `blame` as key=value lines (blame_kv.py) output with what the server says happened.
 
     http_check.py TRUTH_LOG SLOW_LOG [--after-ns N]
 
 TRUTH_LOG is the binary log of tests/tools/http_truth.c; SLOW_LOG holds the
-`req key=value ...` lines of `blame --raw --above 0`. Requests are paired
+`req key=value ...` lines of `blame --above 0` as key=value lines (blame_kv.py). Requests are paired
 per client port, in order, and a pair is good when both its start and its end
 are within PAIR_TOL of the server's. Prints one `check key=value ...` line:
 

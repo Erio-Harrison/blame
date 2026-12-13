@@ -112,8 +112,7 @@ want() { [[ -z "${ONLY:-}" || " $ONLY " == *" $1 "* ]]; }
 start_agent() {
     local log=$1
     shift
-    sudo -n "$BIN" --raw --above 0 --interval 0 "$@" >"$log" 2>&1 &
-    AGENT_JOB=$!
+    blame_kv "$log" --above 0 --interval 0 "$@"
     for _ in $(seq 100); do
         grep -q 'blame: attached' "$log" 2>/dev/null && return 0
         sleep 0.1

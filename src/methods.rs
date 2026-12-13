@@ -498,64 +498,6 @@ pub fn render(rows: &[Row], limit: usize) -> String {
     out
 }
 
-/// Text from the wire or a label, safe as one field of a raw line.
-fn field(text: &str) -> String {
-    text.chars()
-        .map(|c| {
-            if c.is_control() || c == ' ' || c == '"' {
-                '?'
-            } else {
-                c
-            }
-        })
-        .collect()
-}
-
-/// The summary for a script: one line per row, counts and sums (ns), with
-/// -1 for a percentile that has too few samples.
-pub fn render_raw(rows: &[Row]) -> String {
-    let mut out = String::new();
-    for row in rows {
-        let s = &row.stats;
-        let latency = summary(&s.hist);
-        out += &format!(
-            "method calls={} ok={} errors={} status_unknown={} reset_client={} reset_server={} \
-             p50_ns={} p99_ns={} max_ns={} timed={} cpu_ns={} runq_ns={} disk_ns={} file_service_ns={} memory_ns={} \
-             blocked_other_ns={} off_thread_ns={} before_handler_ns={} after_handler_ns={} parked_ns={} \
-             not_seen_ns={} irq_ns={} service={} path={}\n",
-            s.calls,
-            s.ok,
-            s.errors,
-            s.status_unknown,
-            s.reset_client,
-            s.reset_server,
-            latency.p50_us * 1000,
-            latency.p99_us.map_or(-1, |us| (us * 1000) as i64),
-            s.max_ns,
-            s.timed,
-            s.cpu_ns,
-            s.runq_ns,
-            s.disk_ns,
-            s.file_service_ns,
-            s.memory_ns,
-            s.blocked_other_ns,
-            s.off_thread_ns,
-            s.before_handler_ns,
-            s.after_handler_ns,
-            s.parked_ns.iter().sum::<u64>(),
-            s.not_seen_ns,
-            s.irq_ns,
-            field(&row.service),
-            match &row.method {
-                Method::Path(path) => field(path),
-                Method::Other => "*".to_string(),
-                Method::Unknown => "-".to_string(),
-            },
-        );
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -678,14 +620,6 @@ mod tests {
         assert_eq!(cells[15], "17.0ms");
         assert!(line.ends_with("(2 timed)"));
         assert!(text.contains("(path not known)"));
-
-        let raw = render_raw(&rows);
-        assert!(raw.contains(
-            "method calls=4 ok=1 errors=1 status_unknown=0 reset_client=1 reset_server=1 "
-        ));
-        assert!(raw.contains(" timed=2 cpu_ns=6000000 "));
-        assert!(raw.contains(" service=shop.service path=/s.S/A\n"));
-        assert!(raw.contains(" path=-\n"));
     }
 
     #[test]
@@ -738,11 +672,6 @@ mod tests {
         );
         // In every rendering.
         let rows = rows(methods.total(), |_| "s".to_string());
-        let raw = render_raw(&rows);
-        assert!(raw.contains(&format!(
-            " off_thread_ns={} before_handler_ns=12000006 after_handler_ns=3000000 parked_ns=18000000 not_seen_ns={} ",
-            s.off_thread_ns, s.not_seen_ns
-        )));
         let text = render(&rows, 20);
         assert!(
             text.lines()
@@ -789,7 +718,6 @@ mod tests {
             .find(|row| row.method == Method::Path("/users/u3".into()))
             .unwrap();
         assert_eq!(third.stats.calls, 2);
-        assert!(render_raw(&rows).contains(" path=*\n"));
     }
 
     #[test]

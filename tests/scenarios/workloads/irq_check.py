@@ -3,7 +3,7 @@
 
     irq_check.py SLOW_RAW ORACLE
 
-SLOW_RAW: `blame --raw` on a server with a thread per connection, whose
+SLOW_RAW: `blame` as key=value lines (blame_kv.py) on a server with a thread per connection, whose
 threads are on a CPU for requests only. ORACLE: what tools/irq_oracle.bt
 printed for the same process over the same time: per thread, how long its
 CPU handled interrupts while it was the current thread, and how much of that

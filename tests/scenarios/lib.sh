@@ -81,7 +81,29 @@ live_agents() {
     done
 }
 
+# Let run again an agent a case stopped, and the sudo above it: a stopped
+# child stops sudo too, and a stopped sudo never reaps the child once it ends.
+resume_agents() {
+    local pid
+    for pid in $(live_agents) $(pgrep -f "^sudo -n $BIN( |$)"); do
+        sudo -n kill -CONT "$pid" 2>/dev/null
+    done
+}
+
 # --- output parsing -----------------------------------------------------------
 
 # Value of KEY=N in the kernel counters line of a log.
 kernel_counter() { grep -oP "(?<=\b$2=)[0-9]+" "$1" | tail -1; }
+
+# --- blame as key=value lines ---------------------------------------------------
+
+# Start blame in the background with ARGS, its JSON records turned into the
+# `req ...`, `method ...`, `process_cpu ...`, `kernel ...` and `blame: ...`
+# lines the checks read (workloads/blame_kv.py), written to LOG as they come:
+# blame_kv LOG ARGS... AGENT_JOB is the pipeline's, done when blame is.
+blame_kv() {
+    local log=$1
+    shift
+    { sudo -n "$BIN" --json --list 0 "$@" 2>&1 | python3 -u "$SCN_DIR/workloads/blame_kv.py" >"$log"; } &
+    AGENT_JOB=$!
+}

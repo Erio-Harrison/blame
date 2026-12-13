@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare `blame --raw --above 0` with the log of a gRPC ground-truth server.
+"""Compare `blame --above 0` as key=value lines (blame_kv.py) with the log of a gRPC ground-truth server.
 
     grpc_check.py SERVER_LOG SLOW_LOG
 
@@ -138,7 +138,7 @@ def main():
     if heard:
         given_up = {t: p for t, p in given_up.items() if t in heard}
     by_trace, by_stream = {}, {}
-    listed = {}  # path -> [requests, cpu ns, longest ns]
+    listed = {}  # path -> [requests, cpu ns, longest ns, timed requests]
     methods = {}
     total = named = unnamed_followed = resets = timed = with_trace = dup_trace = 0
     for line in open(slow_path, errors="replace"):
@@ -156,10 +156,11 @@ def main():
         text = dict(p.split("=", 1) for p in tail.partition('" ')[2].split())
         total += 1
         k["path"], k["trace"] = text["path"], text["trace"]
-        seen = listed.setdefault(k["path"], [0, 0, 0])
+        seen = listed.setdefault(k["path"], [0, 0, 0, 0])
         seen[0] += 1
         seen[1] += k["cpu_ns"] if k["observed_ns"] else 0
         seen[2] = max(seen[2], k["end_ns"] - k["start_ns"])
+        seen[3] += k["observed_ns"] > 0
         resets += bool(k["flags"] & 24)
         timed += k["observed_ns"] > 0
         if k["path"] == "-":
@@ -284,7 +285,10 @@ def main():
         ok, rest = happened.get(path, (0, 0))
         m_calls_ok += m["calls"] == ok + rest
         m_ends_ok += m["ok"] == ok and m["errors"] + m["reset_client"] + m["reset_server"] == rest
-        m_listed_ok += [m["calls"], m["cpu_ns"], m["max_ns"]] == listed.get(path)
+        # The summary has the mean of the timed ones, as an integer.
+        calls, cpu_ns, longest, timed_n = listed.get(path, (0, 0, 0, 0))
+        mean = cpu_ns // timed_n if timed_n else None
+        m_listed_ok += [m["calls"], m.get("mean_on_cpu_ns"), m["max_ns"], m["timed"]] == [calls, mean, longest, timed_n]
 
     print(
         f"grpc served={len(served)} reported={total} named={named} with_trace={with_trace} joined={joined} by_trace={traced}"

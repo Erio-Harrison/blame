@@ -58,7 +58,7 @@ use crate::{
 use attach::attach;
 use inbox::{Inbox, Slowest, place_stream_ids, receive};
 use process::{follow_openmp_functions, inspect_new_processes, raise_open_files_limit};
-use render::{fmt_ns, render_raw, render_request};
+use render::{fmt_ns, render_request};
 use summary::{aggregate, kernel_line, print_bpf_cost, read_groups, render_services, request_line};
 
 #[derive(Debug, Parser)]
@@ -85,14 +85,10 @@ pub struct Opt {
     #[clap(long, default_value_t = 20, value_name = "N")]
     rows: usize,
 
-    /// One `key=value` line per request, with raw timestamps, for scripts.
-    #[clap(long)]
-    raw: bool,
-
     /// Everything as JSON, one object per line: slow requests, summaries by
     /// service and by method, what was found out about each process, and
     /// what was lost. `--json-fields` says what the fields mean.
-    #[clap(long, conflicts_with = "raw")]
+    #[clap(long)]
     json: bool,
 
     /// Print what every field of the `--json` records means, and exit.
@@ -416,17 +412,13 @@ fn print_summaries(
     Ok(())
 }
 
-/// What each process's threads waited for a CPU, as a table or as raw lines.
+/// What each process's threads waited for a CPU, as a table.
 fn render_cpu(
     cpu: &std::collections::BTreeMap<u32, proc_cpu::ProcCpu>,
     over_ns: u64,
     opt: &Opt,
 ) -> String {
-    if opt.raw {
-        proc_cpu::render_raw(cpu, over_ns)
-    } else {
-        proc_cpu::render(cpu, over_ns, opt.rows)
-    }
+    proc_cpu::render(cpu, over_ns, opt.rows)
 }
 
 fn elapsed_ns(since: Instant) -> u64 {
@@ -464,8 +456,6 @@ fn print_request(
     if opt.json {
         let service = (label != UNATTRIBUTED).then_some(label.as_str());
         let _ = writeln!(out, "{}", json::call(event, what, service, wall_offset));
-    } else if opt.raw {
-        let _ = writeln!(out, "{}", render_raw(event, what));
     } else {
         let _ = write!(out, "{}", render_request(event, what, &label, wall_offset));
     }
@@ -521,7 +511,7 @@ fn print_json_summaries(
     println!("{health}");
 }
 
-/// HTTP/2 requests by service and method, as a table or as raw lines.
+/// HTTP/2 requests by service and method, as a table.
 fn render_methods(sums: &methods::Sums, resolver: &mut Resolver, opt: &Opt) -> String {
     let rows = methods::rows(sums, |cgroup| {
         let label = resolver.label(cgroup);
@@ -531,11 +521,7 @@ fn render_methods(sums: &methods::Sums, resolver: &mut Resolver, opt: &Opt) -> S
             label
         }
     });
-    if opt.raw {
-        methods::render_raw(&rows)
-    } else {
-        methods::render(&rows, opt.rows)
-    }
+    methods::render(&rows, opt.rows)
 }
 
 /// Take in the requests that arrived since the last call: sum them up, and

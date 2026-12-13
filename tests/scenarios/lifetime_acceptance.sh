@@ -48,9 +48,7 @@ stop_agent() {
     [[ -z "$AGENT_JOB" ]] && return
     sleep 0.5 # one drain interval, so the last requests are printed
     local pid
-    # One stopped by a case is let run again first, with the sudo above it.
-    for pid in $(live_agents); do sudo -n kill -CONT "$pid" 2>/dev/null; done
-    sudo -n kill -CONT "$AGENT_JOB" 2>/dev/null
+    resume_agents
     for pid in $(live_agents); do sudo -n kill -INT "$pid" 2>/dev/null; done
     wait "$AGENT_JOB" 2>/dev/null
     AGENT_JOB=""
@@ -78,8 +76,14 @@ trap cleanup EXIT
 start_agent() {
     local log=$1
     shift
-    sudo -n "$BIN" --above "${ABOVE:-0}" --interval 0 "$@" >"$log" 2>&1 &
-    AGENT_JOB=$!
+    # --kv: as key=value lines (lib.sh: blame_kv); otherwise as text.
+    if [[ "${1:-}" == --kv ]]; then
+        shift
+        blame_kv "$log" --above "${ABOVE:-0}" --interval 0 "$@"
+    else
+        sudo -n "$BIN" --above "${ABOVE:-0}" --interval 0 "$@" >"$log" 2>&1 &
+        AGENT_JOB=$!
+    fi
     for _ in $(seq 300); do
         grep -q 'blame: attached' "$log" 2>/dev/null && return 0
         sleep 0.1
@@ -125,7 +129,7 @@ h2_calls() { # NAME COUNT GAP
     spawn python3 "$WORKLOADS/h2_short.py" server "$PORT"
     local server=${_TRACKED[-1]} total unnamed
     sleep 0.5
-    start_agent "$WORK/h2_$1.log" --raw --pid "$server" || return
+    start_agent "$WORK/h2_$1.log" --kv --pid "$server" || return
     python3 "$WORKLOADS/h2_short.py" calls "$PORT" "$2" "$3" >/dev/null
     sleep 1
     stop_agent
@@ -145,7 +149,7 @@ h2_calls "connections flat out" 10000 0
 spawn python3 "$WORKLOADS/h2_short.py" server "$PORT"
 server=${_TRACKED[-1]}
 sleep 0.5
-ABOVE=60000 start_agent "$WORK/h2_kept.log" --raw --pid "$server" && {
+ABOVE=60000 start_agent "$WORK/h2_kept.log" --kv --pid "$server" && {
     start=$(awk '/^VmRSS/ {print $2}' "/proc/$(agent_pid)/status")
     python3 "$WORKLOADS/h2_short.py" calls "$PORT" 20000 0 >/dev/null
     sleep 0.5
@@ -200,9 +204,8 @@ else
     if [[ -z "${pids[0]}" || -z "${pids[1]}" ]]; then
         bad "the two servers did not start in the control group"
     else
-        sudo -n "$BIN" --raw --above 100000 --interval 0 --duration 8 \
-            --pid "${pids[0]}" --pid "${pids[1]}" >"$WORK/throttled.log" 2>&1 &
-        AGENT_JOB=$!
+        blame_kv "$WORK/throttled.log" --above 100000 --interval 0 --duration 8 \
+            --pid "${pids[0]}" --pid "${pids[1]}"
         sleep 2.5
         # 4 threads to each, every request 3 ms of CPU: far over 30% of one.
         python3 - "$PORT" "$((PORT + 1))" <<'EOF'
@@ -252,7 +255,7 @@ else
     spawn "$WORK/go125_pie" "$PORT" /dev/null
     server=${_TRACKED[-1]}
     sleep 0.5
-    start_agent "$WORK/go125.log" --raw --deep --pid "$server" && {
+    start_agent "$WORK/go125.log" --kv --deep --pid "$server" && {
         for _ in 1 2 3 4 5; do get "$PORT/w?kids=2&kcpu=1000&size=200"; done
         stop_agent
         stop_servers
@@ -286,7 +289,7 @@ else
         go_args+=(--pid "${_TRACKED[-1]}")
     done
     sleep 0.5
-    start_agent "$WORK/gobin.log" --raw --deep "${go_args[@]}" && {
+    start_agent "$WORK/gobin.log" --kv --deep "${go_args[@]}" && {
         bases=$(entries SPAWN_BASE)
         starts=$(entries SPAWN_SKIP)
         parks=$(entries GO_PARK_BASE)
@@ -325,7 +328,7 @@ echo "[5] a server restarted under the agent: its probes come off"
 if ! tt_build 2>"$WORK/tt_build.log"; then
     skip "tokio_truth did not build: $(tail -1 "$WORK/tt_build.log")"
 else
-    start_agent "$WORK/restart.log" --raw && {
+    start_agent "$WORK/restart.log" --kv && {
         before=$(agent_fds)
         while_running=0
         for _ in 1 2 3; do
@@ -367,7 +370,7 @@ else
     spawn "$WORK/main_exit" "$PORT" 8
     server=${_TRACKED[-1]}
     sleep 0.3
-    start_agent "$WORK/main_exit.log" --raw --pid "$server" && {
+    start_agent "$WORK/main_exit.log" --kv --pid "$server" && {
         grep -q '^State:.*Z' "/proc/$server/status" 2>/dev/null \
             && bad "the main thread ended before the agent was attached"
         for i in 1 2 3; do get "$PORT/before$i"; done
@@ -434,7 +437,7 @@ else
     if ! grep -q 'gomp/libgomp.so.1 (deleted)' "/proc/$server/maps"; then
         bad "replaced: the server does not run on the copy that was replaced"
     else
-        start_agent "$WORK/omp_replaced.log" --raw --deep --pid "$server" && {
+        start_agent "$WORK/omp_replaced.log" --kv --deep --pid "$server" && {
             # The first region's function gets its probes at the next round.
             for _ in $(seq 8); do get "$PORT/n?omp=4&ocpu=3000"; sleep 0.4; done
             stop_agent
@@ -459,7 +462,7 @@ else
         if (( copies != 2 )); then
             bad "two copies: the server maps $copies libgomp files"
         else
-            start_agent "$WORK/omp_two.log" --raw --deep --pid "$server" && {
+            start_agent "$WORK/omp_two.log" --kv --deep --pid "$server" && {
                 for path in a b; do
                     for _ in $(seq 6); do get "$PORT/$path"; sleep 0.4; done
                 done
@@ -499,7 +502,7 @@ else
     # A copy of libssl that no other process of the machine maps.
     mkdir -p "$WORK/ssl"
     cp "$LIBSSL" "$WORK/ssl/libssl.so.3"
-    start_agent "$WORK/ssl.log" --raw --tls && {
+    start_agent "$WORK/ssl.log" --kv --tls && {
         LD_PRELOAD="$WORK/ssl/libssl.so.3" TLS_CERT="$WORK/tls.crt" TLS_KEY="$WORK/tls.key" \
             spawn "$TT_TARGET-tls/release/tokio_truth" "$PORT" /dev/null
         victim=${_TRACKED[-1]}
@@ -528,8 +531,7 @@ else
             wait "$victim" 2>/dev/null
             sleep 0.3
         fi
-        for pid in $(live_agents); do sudo -n kill -CONT "$pid"; done
-        sudo -n kill -CONT "$AGENT_JOB" 2>/dev/null
+        resume_agents
         sudo -n kill "$BPFTRACE_JOB" 2>/dev/null
         BPFTRACE_JOB=""
         sleep 1.5
@@ -569,7 +571,7 @@ python3 "$WORKLOADS/h2_short.py" headers "$PORT" 6 3000 8000 6 >"$WORK/headers.o
 load=$!
 sleep 1
 rss_kb() { awk '/^VmRSS/ {print $2}' "/proc/$(agent_pid)/status"; }
-ABOVE=60000 start_agent "$WORK/headers.log" --raw --pid "$server" && {
+ABOVE=60000 start_agent "$WORK/headers.log" --kv --pid "$server" && {
     start=$(rss_kb)
     wait "$load"
     sleep 0.5
@@ -604,7 +606,7 @@ else
     spawn "$WORK/grpc_go" "$PORT" "$WORK/churn.srv" 2
     server=${_TRACKED[-1]}
     sleep 0.5
-    start_agent "$WORK/churn.log" --raw --pid "$server" && {
+    start_agent "$WORK/churn.log" --kv --pid "$server" && {
         "$WORK/grpc_churn" "$PORT" 24 15 2 30 "1500,0,0,0;1000,2000,1500,0;500,500,500,0;300,0,0,0;1000,0,0,5" \
             >"$WORK/churn.cli" 2>"$WORK/churn.err"
         sleep 1

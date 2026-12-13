@@ -375,28 +375,6 @@ pub(super) fn render(procs: &BTreeMap<u32, ProcCpu>, over_ns: u64, limit: usize)
     out
 }
 
-/// The same for a script: one line per process, sums in ns.
-pub(super) fn render_raw(procs: &BTreeMap<u32, ProcCpu>, over_ns: u64) -> String {
-    procs
-        .iter()
-        .filter(|(_, p)| p.any())
-        .map(|(pid, p)| {
-            let limit = p
-                .runq_cpu_limit_ns
-                .map(|ns| format!(" runq_cpu_limit_ns={ns}"))
-                .unwrap_or_default();
-            let group = p
-                .cgroup_throttled_ns
-                .map(|ns| format!(" cgroup_throttled_ns={ns}"))
-                .unwrap_or_default();
-            format!(
-                "process_cpu pid={pid} over_ns={over_ns} runq_own_threads_ns={}{limit} runq_others_ns={} runq_cpu_idle_ns={} steal_ns={}{group}\n",
-                p.runq_own_ns, p.runq_others_ns, p.runq_cpu_idle_ns, p.steal_ns
-            )
-        })
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -441,11 +419,6 @@ mod tests {
         assert!(lines[2].trim_start().starts_with('1'));
         // A kernel that does not say: no figure, not a zero.
         assert!(lines[2].contains(" - "), "{out}");
-        assert_eq!(
-            render_raw(&procs, 2_000_000_000),
-            "process_cpu pid=1 over_ns=2000000000 runq_own_threads_ns=0 runq_others_ns=20000000 runq_cpu_idle_ns=0 steal_ns=0\n\
-             process_cpu pid=2 over_ns=2000000000 runq_own_threads_ns=100000000 runq_cpu_limit_ns=2000000000 runq_others_ns=4000000 runq_cpu_idle_ns=6000000 steal_ns=0\n"
-        );
     }
 
     #[test]
