@@ -1,7 +1,6 @@
 //! The eBPF object, plus the few kernel interfaces libbpf-rs does not wrap.
 
 use std::{
-    ffi::OsStr,
     io,
     mem::MaybeUninit,
     os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd},
@@ -70,14 +69,6 @@ pub fn open() -> Result<OpenSkel> {
         rodata.pidns_ino = ns.ino;
     }
     Ok(open)
-}
-
-/// Load only the named programs; the others are left out of the kernel.
-pub fn autoload_only(open: &mut OpenSkel, wanted: &[&str]) {
-    for mut program in open.open_object_mut().progs_mut() {
-        let keep = wanted.iter().any(|name| program.name() == OsStr::new(name));
-        program.set_autoload(keep);
-    }
 }
 
 /// Load the object. CO-RE relocations are resolved against the running

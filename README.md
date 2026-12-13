@@ -35,7 +35,6 @@ Use `cargo build`, `cargo check`, etc. as normal. Loading eBPF programs needs ro
 
 ```shell
 cargo build --release
-sudo ./target/release/blame                    # trace exec events
 sudo ./target/release/blame slow --above 100   # HTTP/1.1 requests and gRPC calls slower than 100 ms,
                                                # and where the time went
 sudo ./target/release/blame slow --json --duration 30   # the same as JSON, one record a line:
@@ -190,8 +189,8 @@ and embeds the object in the binary.
 
 ```shell
 cargo test                                # unit tests
-./tests/scenarios/m0_acceptance.sh        # needs root and a built binary
-./tests/scenarios/m4_acceptance.sh        # requests against servers that log the answer; ONLY="1 3" runs sections;
+./tests/scenarios/m4_acceptance.sh        # needs root and a built binary; requests against servers that log
+                                          # the answer; ONLY="1 3" runs sections;
                                           # the Go server needs a Go toolchain (GO=/path/to/go, or go on PATH);
                                           # with bpftrace, interrupt time is compared too; the logs of a run
                                           # in which a check failed are kept (KEEP_WORK=1: always)

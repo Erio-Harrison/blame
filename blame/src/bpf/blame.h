@@ -9,8 +9,6 @@
 #define BLAME_H
 
 #define EVENT_VERSION 7
-#define COMM_LEN 16
-#define FILENAME_LEN 128
 #define CGROUP_PATH_LEN 512
 /*
  * Run-queue histogram: 0-3 us one bucket each, then 4 linear buckets per power
@@ -26,7 +24,6 @@
 #define TASK_SAMPLE_LEN 512
 
 enum event_kind {
-	EVENT_EXEC = 1,
 	EVENT_CGROUP_MKDIR = 2,
 	EVENT_REQUEST = 3,
 	EVENT_H2_HEADERS = 4,
@@ -48,14 +45,6 @@ struct event_header {
 	u32 ifindex;
 	u32 pid;
 	u32 tid;
-};
-
-struct exec_event {
-	struct event_header hdr;
-	char comm[COMM_LEN];
-	char filename[FILENAME_LEN];
-	u32 old_pid;
-	u32 _pad2;
 };
 
 struct cgroup_mkdir_event {
@@ -495,96 +484,95 @@ struct conn_closed_event {
 enum counter {
 	EVENTS_PRODUCED = 0,
 	RINGBUF_FULL = 1,
-	FILENAME_TRUNCATED = 2,
-	FIELD_READ_FAILED = 3,
-	CGROUP_PATH_TRUNCATED = 4,
+	FIELD_READ_FAILED = 2,
+	CGROUP_PATH_TRUNCATED = 3,
 	/* Requests: started = finished + aborted + those still in flight. */
-	REQ_STARTED = 5,
-	REQ_FINISHED = 6,
+	REQ_STARTED = 4,
+	REQ_FINISHED = 5,
 	/* The connection closed, or its parser lost track, before the response ended. */
-	REQ_ABORTED = 7,
+	REQ_ABORTED = 6,
 	/* A table was full; the connection or request is not tracked. */
-	REQ_CONN_INSERT_FAILED = 8,
-	REQ_INSERT_FAILED = 9,
-	REQ_PROC_INSERT_FAILED = 10,
+	REQ_CONN_INSERT_FAILED = 7,
+	REQ_INSERT_FAILED = 8,
+	REQ_PROC_INSERT_FAILED = 9,
 	/* More requests outstanding on one connection than the queue holds. */
-	REQ_QUEUE_FULL = 11,
+	REQ_QUEUE_FULL = 10,
 	/* A parser met bytes it cannot follow; it waits for the next message start. */
-	REQ_PARSE_DESYNC = 12,
-	REQ_PARSE_RESYNC = 13,
+	REQ_PARSE_DESYNC = 11,
+	REQ_PARSE_RESYNC = 12,
 	/* A response ended with no request outstanding. */
-	REQ_RESPONSE_UNMATCHED = 14,
+	REQ_RESPONSE_UNMATCHED = 13,
 	/* Time reported for a request that had already finished. */
-	REQ_LATE_TIME = 15,
+	REQ_LATE_TIME = 14,
 	/* A vectored call had more segments than are read; the rest count as body. */
-	REQ_IOV_TRUNCATED = 16,
-	REQ_CARRIER_FAILED = 17,
+	REQ_IOV_TRUNCATED = 15,
+	REQ_CARRIER_FAILED = 16,
 	/* The per-cgroup latency table is full; the request is not counted there. */
-	REQ_GROUP_INSERT_FAILED = 18,
+	REQ_GROUP_INSERT_FAILED = 17,
 	/* A connection switched protocols (101); it is no longer parsed. */
-	REQ_UPGRADED = 19,
+	REQ_UPGRADED = 18,
 	/*
 	 * A request wrote on a downstream connection while another request's
 	 * answer was still outstanding there (pipelined or multiplexed); the
 	 * calls involved are not timed.
 	 */
-	REQ_DOWN_MIXED = 20,
+	REQ_DOWN_MIXED = 19,
 	/* Times a runtime was asked which unit is running on a thread ... */
-	UNIT_READ = 21,
+	UNIT_READ = 20,
 	/*
 	 * Times the runtime's own scheduler ran on a thread (Go: runtime.execute)
 	 * and its memory did not name the thread: the offsets are wrong.
 	 */
-	UNIT_READ_INCONSISTENT = 22,
+	UNIT_READ_INCONSISTENT = 21,
 	/*
 	 * CPU time, in ns, during which a thread went from one unit to another
 	 * with no kernel event in between; it is charged to no request.
 	 */
-	UNIT_CPU_UNSEEN_NS = 23,
+	UNIT_CPU_UNSEEN_NS = 22,
 	/* An HTTP/2 connection's frames could no longer be followed; its open streams are dropped. */
-	REQ_H2_LOST = 24,
+	REQ_H2_LOST = 23,
 	/* The stream table is full; the stream is not tracked. */
-	REQ_STREAM_INSERT_FAILED = 25,
+	REQ_STREAM_INSERT_FAILED = 24,
 	/*
 	 * A gRPC server handed a stream to a handler and the stream id read
 	 * there cannot be one of the connection's: it was not read from where
 	 * the stream id is. The handler's time is not attributed.
 	 */
-	GRPC_HANDOFF_UNMATCHED = 26,
+	GRPC_HANDOFF_UNMATCHED = 25,
 	/*
 	 * HTTP/2 streams that were reset instead of answered. They are reported
 	 * like finished requests: started = finished + reset + aborted + those
 	 * still in flight.
 	 */
-	REQ_RESET = 27,
+	REQ_RESET = 26,
 	/* Goroutines and tasks bound to the request of the unit that spawned them. */
-	SPAWN_FOLLOWED = 28,
+	SPAWN_FOLLOWED = 27,
 	/*
 	 * Time, in ns, of spawned units after their request had finished (work
 	 * left running in the background), up to the unit's next switch:
 	 * charged to no request. From then on the unit is not followed, and
 	 * what it does is not counted here either.
 	 */
-	HELPER_LATE_NS = 29,
+	HELPER_LATE_NS = 28,
 	/*
 	 * OpenMP parallel regions opened for a request whose function had no
 	 * probes yet (one seen for the first time, until user space has put
 	 * them there), or that shared nothing to tell their work by: the threads
 	 * that took up their work were not followed.
 	 */
-	OMP_REGION_UNFOLLOWED = 30,
+	OMP_REGION_UNFOLLOWED = 29,
 	/*
 	 * CPU time, in ns, of threads of OpenMP teams outside the pieces of
 	 * work they took up: spinning for the rest of their team to finish a
 	 * region, or for the next region, and the runtime's own doings. It is
 	 * charged to no request.
 	 */
-	OMP_TEAM_IDLE_CPU_NS = 31,
+	OMP_TEAM_IDLE_CPU_NS = 30,
 	/*
 	 * A traced process's figures on a CPU had no room in PROC_CPU: its
 	 * threads' waits there, and what they ran there, are not counted.
 	 */
-	PROC_CPU_INSERT_FAILED = 32,
+	PROC_CPU_INSERT_FAILED = 31,
 	/*
 	 * A probe in a server process was given a request's headers or its
 	 * status, on a connection whose header blocks cannot be decoded here,
@@ -593,15 +581,15 @@ enum counter {
 	 * request's method and trace id, or its status, are not known from the
 	 * process. The process's layout is not the one these probes know.
 	 */
-	H2_PROCESS_UNREAD = 33,
+	H2_PROCESS_UNREAD = 32,
 	/* Client connections whose bytes are taken from a TLS library's calls. */
-	TLS_FOLLOWED = 34,
+	TLS_FOLLOWED = 33,
 	/*
 	 * Calls of a TLS library whose socket is not known (its session was set
 	 * up before the probes were there, and no socket call has shown it
 	 * since): their bytes are not looked at.
 	 */
-	TLS_NO_SOCKET = 35,
+	TLS_NO_SOCKET = 34,
 	/*
 	 * Client connections that began with a TLS handshake, in a process
 	 * whose TLS library is not read (no --tls, or a library blame does not
@@ -609,8 +597,8 @@ enum counter {
 	 * after the handshake are counted again in TLS_KERNEL, and user space
 	 * takes them off: their plaintext goes through the socket calls.
 	 */
-	TLS_UNREAD = 36,
-	TLS_KERNEL = 37,
+	TLS_UNREAD = 35,
+	TLS_KERNEL = 36,
 	/*
 	 * Reads of an HTTP/2 client connection followed by stream (request/h2c.h)
 	 * whose frames were not all placed: out of step with its frames (a frame
@@ -618,17 +606,17 @@ enum counter {
 	 * middle). Until it is in step again, its streams' waits are cut at the
 	 * read's latest arrival.
 	 */
-	H2C_UNSYNCED = 38,
+	H2C_UNSYNCED = 37,
 	/*
 	 * Frames such a client handled whose arrival was not known: the read
 	 * that brought them was not walked, or more than H2C_ARR arrivals came
 	 * after theirs, or it came before the connection was followed. The
 	 * wait it ends is cut at a later arrival, short of the frame's own.
 	 */
-	H2C_UNPLACED = 39,
+	H2C_UNPLACED = 38,
 	/* Client connections followed so (request/h2c.h). */
-	H2C_FOLLOWED = 40,
-	COUNTER_MAX = 41,
+	H2C_FOLLOWED = 39,
+	COUNTER_MAX = 40,
 };
 
 struct runq_hist {
@@ -643,9 +631,6 @@ ASSERT_LAYOUT(struct event_header, 40);
 ASSERT_OFFSET(struct event_header, ts_boot_ns, 8);
 ASSERT_OFFSET(struct event_header, cgroup_id, 16);
 ASSERT_OFFSET(struct event_header, pid, 32);
-ASSERT_LAYOUT(struct exec_event, 192);
-ASSERT_OFFSET(struct exec_event, filename, 56);
-ASSERT_OFFSET(struct exec_event, old_pid, 184);
 ASSERT_LAYOUT(struct cgroup_mkdir_event, 568);
 ASSERT_OFFSET(struct cgroup_mkdir_event, id, 40);
 ASSERT_OFFSET(struct cgroup_mkdir_event, root, 48);

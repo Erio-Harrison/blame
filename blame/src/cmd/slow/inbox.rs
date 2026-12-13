@@ -108,7 +108,7 @@ pub(super) fn receive(inbox: &mut Inbox, record: &[u8]) {
             }
             None => inbox.rejected += 1,
         },
-        Some(EventKind::Exec) | None => inbox.rejected += 1,
+        None => inbox.rejected += 1,
     }
 }
 

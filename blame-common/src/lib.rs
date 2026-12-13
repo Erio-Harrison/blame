@@ -14,13 +14,6 @@
 /// reinterpreting their bytes. Bump this on any layout change.
 pub const EVENT_VERSION: u16 = 7;
 
-/// Length of a `comm` string, matching the kernel's `TASK_COMM_LEN`.
-pub const COMM_LEN: usize = 16;
-
-/// Bytes reserved for an exec'd binary path. Longer paths are truncated and
-/// counted in [`Counter::FilenameTruncated`].
-pub const FILENAME_LEN: usize = 128;
-
 /// Bytes reserved for a cgroup path. Longer paths are truncated and counted in
 /// [`Counter::CgroupPathTruncated`].
 pub const CGROUP_PATH_LEN: usize = 512;
@@ -33,7 +26,6 @@ pub const REQ_LINE_LEN: usize = 64;
 #[repr(u16)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EventKind {
-    Exec = 1,
     CgroupMkdir = 2,
     Request = 3,
     H2Headers = 4,
@@ -45,7 +37,6 @@ pub enum EventKind {
 impl EventKind {
     pub const fn from_raw(raw: u16) -> Option<Self> {
         match raw {
-            1 => Some(Self::Exec),
             2 => Some(Self::CgroupMkdir),
             3 => Some(Self::Request),
             4 => Some(Self::H2Headers),
@@ -83,17 +74,6 @@ pub struct EventHeader {
     pub ifindex: u32,
     pub pid: u32,
     pub tid: u32,
-}
-
-/// A process replaced its image (`sched:sched_process_exec`).
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct ExecEvent {
-    pub hdr: EventHeader,
-    pub comm: [u8; COMM_LEN],
-    pub filename: [u8; FILENAME_LEN],
-    pub old_pid: u32,
-    pub _pad2: u32,
 }
 
 /// A cgroup was created (`cgroup:cgroup_mkdir`). Carries the path while the
@@ -547,135 +527,132 @@ pub enum Counter {
     /// Ring buffer reservations that failed because the buffer was full. This is
     /// the authoritative kernel-side drop count.
     RingbufFull = 1,
-    /// Exec paths that did not fit in [`FILENAME_LEN`].
-    FilenameTruncated = 2,
     /// A field could not be read out of a tracepoint record. The event is still
     /// emitted, with the unreadable field zeroed, so this counter is the only
     /// way to tell that part of it was fabricated rather than observed.
-    FieldReadFailed = 3,
+    FieldReadFailed = 2,
     /// cgroup paths that did not fit in [`CGROUP_PATH_LEN`].
-    CgroupPathTruncated = 4,
+    CgroupPathTruncated = 3,
     /// Requests whose first byte was read. Started = finished + aborted +
     /// those still in flight.
-    ReqStarted = 5,
-    ReqFinished = 6,
+    ReqStarted = 4,
+    ReqFinished = 5,
     /// The connection closed, or its parser lost track, before the response
     /// ended.
-    ReqAborted = 7,
+    ReqAborted = 6,
     /// The connection table is full; the connection is not tracked.
-    ReqConnInsertFailed = 8,
+    ReqConnInsertFailed = 7,
     /// The request table is full; the request is not tracked.
-    ReqInsertFailed = 9,
+    ReqInsertFailed = 8,
     /// The table of traced processes is full; the process is not traced.
-    ReqProcInsertFailed = 10,
+    ReqProcInsertFailed = 9,
     /// More requests outstanding on one connection than its queue holds.
-    ReqQueueFull = 11,
+    ReqQueueFull = 10,
     /// A parser met bytes it cannot follow (not HTTP/1.x, headers longer
     /// than it scans per call, or data it cannot read) and waits for the next
     /// message start.
-    ReqParseDesync = 12,
+    ReqParseDesync = 11,
     /// A parser found a message start again.
-    ReqParseResync = 13,
+    ReqParseResync = 12,
     /// A response ended with no request outstanding.
-    ReqResponseUnmatched = 14,
+    ReqResponseUnmatched = 13,
     /// Time reported for a request that had already finished.
-    ReqLateTime = 15,
+    ReqLateTime = 14,
     /// A vectored call had more segments than are read; the rest count as
     /// body bytes.
-    ReqIovTruncated = 16,
+    ReqIovTruncated = 15,
     /// Per-thread state could not be allocated; the thread is not followed.
-    ReqCarrierFailed = 17,
+    ReqCarrierFailed = 16,
     /// The per-cgroup latency table is full; the request is not counted there.
-    ReqGroupInsertFailed = 18,
+    ReqGroupInsertFailed = 17,
     /// A connection switched protocols (101, e.g. to WebSocket); it is no
     /// longer parsed.
-    ReqUpgraded = 19,
+    ReqUpgraded = 18,
     /// A request wrote on a downstream connection while another request's
     /// answer was still outstanding there (pipelined or multiplexed); the
     /// calls involved are not timed.
-    ReqDownMixed = 20,
+    ReqDownMixed = 19,
     /// Times a runtime was asked which unit is running on a thread ...
-    UnitRead = 21,
+    UnitRead = 20,
     /// ... and the answer did not hold together: the offsets are wrong for
     /// this build, or foreign code (cgo) was running.
-    UnitReadInconsistent = 22,
+    UnitReadInconsistent = 21,
     /// CPU time, in ns, during which a thread went from one unit to another
     /// with no kernel event in between; it is charged to no request.
-    UnitCpuUnseenNs = 23,
+    UnitCpuUnseenNs = 22,
     /// An HTTP/2 connection's frames could no longer be followed; its open
     /// streams are dropped (counted as aborted).
-    ReqH2Lost = 24,
+    ReqH2Lost = 23,
     /// The stream table is full; the stream is not tracked.
-    ReqStreamInsertFailed = 25,
+    ReqStreamInsertFailed = 24,
     /// A gRPC server handed a stream to a handler and the stream id read
     /// there cannot be one of the connection's: it was not read from where
     /// the stream id is. The handler's time is not attributed.
-    GrpcHandoffUnmatched = 26,
+    GrpcHandoffUnmatched = 25,
     /// HTTP/2 streams that were reset instead of answered. They are reported
     /// like finished requests: started = finished + reset + aborted + those
     /// still in flight.
-    ReqReset = 27,
+    ReqReset = 26,
     /// Goroutines and tasks bound to the request of the unit that spawned
     /// them ([`PROC_F_SPAWN`]).
-    SpawnFollowed = 28,
+    SpawnFollowed = 27,
     /// Time, in ns, of spawned units after their request had finished (work
     /// left running in the background), up to the unit's next switch:
     /// charged to no request. From then on the unit is not followed, and
     /// what it does is not counted here either.
-    HelperLateNs = 29,
+    HelperLateNs = 28,
     /// OpenMP parallel regions opened for a request whose function had no
     /// probes yet (one seen for the first time, until the agent has put them
     /// there), or that shared nothing to tell their work by: the threads
     /// that took up their work were not followed.
-    OmpRegionUnfollowed = 30,
+    OmpRegionUnfollowed = 29,
     /// CPU time, in ns, of threads of OpenMP teams outside the pieces of
     /// work they took up: spinning for the rest of their team to finish a
     /// region, or for the next region, and the runtime's own doings. It is
     /// charged to no request.
-    OmpTeamIdleCpuNs = 31,
+    OmpTeamIdleCpuNs = 30,
     /// A traced process's figures on a CPU had no room in the table of
     /// what each process ran and waited on each CPU: its threads' waits
     /// there, and what they ran there, are not counted.
-    ProcCpuInsertFailed = 32,
+    ProcCpuInsertFailed = 31,
     /// A probe in a server process was given a request's headers or its
     /// status, on a connection whose header blocks cannot be decoded here,
     /// and what it read there did not hold together: the request's method
     /// and trace id, or its status, are not known from the process.
-    H2ProcessUnread = 33,
+    H2ProcessUnread = 32,
     /// Client connections whose bytes are taken from a TLS library's calls.
-    TlsFollowed = 34,
+    TlsFollowed = 33,
     /// Calls of a TLS library whose socket is not known (its session was set
     /// up before the probes were there, and no socket call has shown it
     /// since): their bytes are not looked at.
-    TlsNoSocket = 35,
+    TlsNoSocket = 34,
     /// Client connections that began with a TLS handshake, in a process
     /// whose TLS library is not read (no `--tls`, or a library blame does not
     /// know): their requests are not seen. Those kernel TLS took up after
     /// the handshake ([`Counter::TlsKernel`]) are taken off when read.
-    TlsUnread = 36,
+    TlsUnread = 35,
     /// Client connections that began with a TLS handshake and that kernel TLS
     /// then took up: their plaintext goes through the socket calls.
-    TlsKernel = 37,
+    TlsKernel = 36,
     /// Reads of an HTTP/2 client connection followed by stream whose frames
     /// were not all placed (out of step: a frame header cut between reads,
     /// more frames than are walked, attached in the middle). Until in step
     /// again, its streams' waits are cut at the read's latest arrival.
-    H2cUnsynced = 38,
+    H2cUnsynced = 37,
     /// Frames such a client handled whose arrival was not known: the wait
     /// they end is cut at the read's latest arrival, short of their own.
-    H2cUnplaced = 39,
+    H2cUnplaced = 38,
     /// HTTP/2 client connections followed by stream.
-    H2cFollowed = 40,
+    H2cFollowed = 39,
 }
 
 /// Number of slots in the counter array.
-pub const COUNTER_MAX: u32 = 41;
+pub const COUNTER_MAX: u32 = 40;
 
 impl Counter {
     pub const ALL: [Self; COUNTER_MAX as usize] = [
         Self::EventsProduced,
         Self::RingbufFull,
-        Self::FilenameTruncated,
         Self::FieldReadFailed,
         Self::CgroupPathTruncated,
         Self::ReqStarted,
@@ -720,7 +697,6 @@ impl Counter {
         match self {
             Self::EventsProduced => "events_produced",
             Self::RingbufFull => "ringbuf_full",
-            Self::FilenameTruncated => "filename_truncated",
             Self::FieldReadFailed => "field_read_failed",
             Self::CgroupPathTruncated => "cgroup_path_truncated",
             Self::ReqStarted => "req_started",
@@ -785,7 +761,6 @@ impl Counter {
             | Self::H2cFollowed
             | Self::HelperLateNs => false,
             Self::RingbufFull
-            | Self::FilenameTruncated
             | Self::FieldReadFailed
             | Self::CgroupPathTruncated
             | Self::ReqAborted
@@ -855,9 +830,6 @@ const _: () = {
     assert!(offset_of!(EventHeader, ts_boot_ns) == 8);
     assert!(offset_of!(EventHeader, cgroup_id) == 16);
     assert!(offset_of!(EventHeader, pid) == 32);
-    assert!(size_of::<ExecEvent>() == 192);
-    assert!(offset_of!(ExecEvent, filename) == 56);
-    assert!(offset_of!(ExecEvent, old_pid) == 184);
     assert!(size_of::<CgroupMkdirEvent>() == 568);
     assert!(offset_of!(CgroupMkdirEvent, id) == 40);
     assert!(offset_of!(CgroupMkdirEvent, root) == 48);
@@ -1030,20 +1002,6 @@ impl H2Fields {
 impl ConnClosedEvent {
     pub fn parse(buf: &[u8]) -> Option<&Self> {
         parse_prefix(buf)
-    }
-}
-
-impl ExecEvent {
-    pub fn parse(buf: &[u8]) -> Option<&Self> {
-        parse_prefix(buf)
-    }
-
-    pub fn comm_bytes(&self) -> &[u8] {
-        nul_trimmed(&self.comm)
-    }
-
-    pub fn filename_bytes(&self) -> &[u8] {
-        nul_trimmed(&self.filename)
     }
 }
 

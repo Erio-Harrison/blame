@@ -67,34 +67,6 @@ static __always_inline const void *data_loc(const void *ctx, u32 loc)
 	return (const char *)ctx + (loc & 0xFFFF);
 }
 
-SEC("tracepoint/sched/sched_process_exec")
-int sched_process_exec(struct trace_event_raw_sched_process_exec *ctx)
-{
-	/* Built on the stack and copied in, so no reservation is held across reads. */
-	struct exec_event event = {};
-	long copied;
-
-	fill_header(&event.hdr, EVENT_EXEC);
-	event.old_pid = ctx->old_pid;
-	if (bpf_get_current_comm(event.comm, sizeof(event.comm)))
-		bump(FIELD_READ_FAILED);
-
-	copied = bpf_probe_read_kernel_str(event.filename, sizeof(event.filename),
-					   data_loc(ctx, ctx->__data_loc_filename));
-	/* The count includes the NUL, so a full buffer means a longer source. */
-	if (copied < 0)
-		bump(FIELD_READ_FAILED);
-	else if (copied == FILENAME_LEN)
-		bump(FILENAME_TRUNCATED);
-
-	if (bpf_ringbuf_output(&EVENTS, &event, sizeof(event), 0)) {
-		bump(RINGBUF_FULL);
-		return 0;
-	}
-	bump(EVENTS_PRODUCED);
-	return 0;
-}
-
 /*
  * cgroup creation, so that a cgroup can still be named after it is removed:
  * its path is only readable from cgroupfs while it exists.

@@ -91,11 +91,6 @@ struct bpf_pidns_info {
 
 #pragma clang attribute push(__attribute__((preserve_access_index)), apply_to = record)
 
-struct trace_event_raw_sched_process_exec {
-	u32 __data_loc_filename;
-	pid_t old_pid;
-};
-
 /* A CPU's run queue: its clock, as the scheduler last read it. */
 struct rq {
 	u64 clock;

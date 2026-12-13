@@ -41,23 +41,6 @@ impl Counters {
     pub fn get(&self, counter: Counter) -> u64 {
         self.values[counter as usize]
     }
-
-    /// Render as `name=value` pairs, flagging any non-zero loss counter.
-    pub fn render(&self) -> String {
-        Counter::ALL
-            .iter()
-            .map(|&counter| {
-                let value = self.get(counter);
-                let flag = if counter.is_loss() && value > 0 {
-                    " (!)"
-                } else {
-                    ""
-                };
-                format!("{}={value}{flag}", counter.name())
-            })
-            .collect::<Vec<_>>()
-            .join("  ")
-    }
 }
 
 /// A point-in-time sample of the agent's own resource use.
