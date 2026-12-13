@@ -25,8 +25,8 @@ const FN_HANDSHAKE_CONTEXT: &str = "crypto/tls.(*Conn).handshakeContext";
 /// Where the handshake is made (`handshakeFn`), by the server or the client
 /// side: its socket calls show which socket a session is on before its
 /// first Read. `handshakeContext` would be too, but it is called by every
-/// Read and Write, returning at once after the handshake: probed, it cost
-/// ~1.1 µs each time. A binary that is only a client (or only a server)
+/// Read and Write, returning at once after the handshake: probed, it would
+/// cost a trap each time. A binary that is only a client (or only a server)
 /// has only one of them.
 const FN_HANDSHAKES: [&str; 2] = [
     "crypto/tls.(*Conn).serverHandshake",

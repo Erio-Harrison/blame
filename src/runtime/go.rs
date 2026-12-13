@@ -224,8 +224,8 @@ fn go_functions<const N: usize>(elf: &Elf, names: [&str; N]) -> [Option<u64>; N]
 /// does not start with one that is known (`Arch::past_go_stack_check`).
 ///
 /// A uprobe makes the kernel run the instruction it replaces: a branch it
-/// runs itself (~135 ns a hit, measured on arm64, kernel 6.8), any other
-/// one is copied out and single-stepped (~700 ns). A stack that is grown
+/// runs itself, any other one is copied out and single-stepped, which costs
+/// far more. A stack that is grown
 /// starts the function again, so the branch is passed again, as the entry
 /// is.
 pub(crate) fn go_probe_offset(elf: &Elf, addr: u64) -> Option<u64> {

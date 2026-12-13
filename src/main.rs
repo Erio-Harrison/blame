@@ -124,10 +124,7 @@ pub struct Opt {
     /// `_ex` forms, `SSL_sendfile`), Go's crypto/tls (`(*Conn).Read` and
     /// `Write`, on arm64), rustls 0.23. Each of those calls then costs a trap
     /// into the kernel, two for Go's: on light requests over TLS that is a
-    /// large share of throughput (measured with one CPU saturated, on top of
-    /// what blame costs without it: some 10-17% for gRPC calls, 25-30%
-    /// for HTTP/1.1 requests of 100 bytes, 40-50% with OpenSSL at 60k
-    /// requests/s), so it is off unless asked for. Without `--pid`, libssl's
+    /// large share of throughput, so it is off unless asked for. Without `--pid`, libssl's
     /// probes are on the file: other programs that use the same libssl pay
     /// that trap as well. Without it, client
     /// connections that begin with a TLS handshake are counted as
@@ -427,8 +424,7 @@ fn list_max(opt: &Opt) -> Option<u64> {
 /// Where the requests of one batch are written: one write to the standard
 /// output for the batch, not one for each. Line by line, a server answering
 /// tens of thousands of calls a second fills the ring buffer faster than the
-/// agent empties it when every call is listed (`--list 0`): 60-80% of the
-/// records were lost so at 50,000 calls a second.
+/// agent empties it when every call is listed (`--list 0`).
 fn batch_out() -> std::io::BufWriter<std::io::StdoutLock<'static>> {
     std::io::BufWriter::with_capacity(256 * 1024, std::io::stdout().lock())
 }
