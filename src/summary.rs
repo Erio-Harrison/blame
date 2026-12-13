@@ -136,7 +136,7 @@ pub(super) fn kernel_line(counters: &Counters) -> String {
             render_counter(counters, Counter::UnitCpuUnseenNs)
         );
     }
-    // Only where spawned units are followed (`--deep`).
+    // Only where spawned units are followed.
     if counters.get(Counter::SpawnFollowed) > 0 {
         line += &format!(
             "  {}  {}",

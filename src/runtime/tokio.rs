@@ -379,10 +379,8 @@ fn tokio_version(image: &[u8]) -> Option<(u32, String)> {
     None
 }
 
-/// `None`: no sign of tokio in the binary. `spawned`: also follow the tasks
-/// a request spawns (`blame --deep`); the probe where tasks are
-/// registered is there anyway.
-pub(super) fn inspect(elf: &Elf, spawned: bool) -> Option<Inspected> {
+/// `None`: no sign of tokio in the binary.
+pub(super) fn inspect(elf: &Elf) -> Option<Inspected> {
     // Both manglings spell the path as length-prefixed names.
     let context = elf.tls_symbol("5tokio7runtime7context7CONTEXT");
     let version = tokio_version(elf.image);
@@ -426,7 +424,7 @@ pub(super) fn inspect(elf: &Elf, spawned: bool) -> Option<Inspected> {
             // task that waits and is polled again on the same thread before
             // the next event gets the CPU of the tasks polled in between
             // (only 40% of handlers' CPU right, measured). The spawn probe
-            // finds HTTP/2 handlers, and spawned tasks when asked.
+            // finds HTTP/2 handlers and spawned tasks.
             let h2 = find(elf.image, b"/h2-0.").is_some();
             let mut probes = task_probes(elf);
             let mut headers_note = String::new();
@@ -449,11 +447,7 @@ pub(super) fn inspect(elf: &Elf, spawned: bool) -> Option<Inspected> {
                 }
             }
             if probes.is_empty() {
-                let not_spawned = if spawned {
-                    "; task functions not found: task switches are inferred (CPU can go to the wrong task), spawned tasks not followed"
-                } else {
-                    "; task functions not found: task switches are inferred (CPU can go to the wrong task)"
-                };
+                let not_spawned = "; task functions not found: task switches are inferred (CPU can go to the wrong task), spawned tasks not followed";
                 Inspected {
                     cfg,
                     note: Some(format!("{plain}{not_spawned}")),
@@ -467,11 +461,7 @@ pub(super) fn inspect(elf: &Elf, spawned: bool) -> Option<Inspected> {
                     unsupported,
                 }
             } else {
-                let blocking = if spawned {
-                    blocking_spawns(elf)
-                } else {
-                    Vec::new()
-                };
+                let blocking = blocking_spawns(elf);
                 // The legacy mangling leaves a poll function's type
                 // arguments out, so the blocking pool's are not told apart
                 // by name: its tasks are then told by being seen spawned.
@@ -483,14 +473,15 @@ pub(super) fn inspect(elf: &Elf, spawned: bool) -> Option<Inspected> {
                     " (spawn_blocking too)"
                 };
                 probes.extend(blocking);
-                let (wakes, which) = if spawned {
-                    wake_probes(elf)
+                let (wakes, which) = wake_probes(elf);
+                let (park_flag, park_note) = if wakes.is_empty() {
+                    (
+                        0,
+                        "; why tasks wait not followed: the schedulers' or the drivers' functions not found"
+                            .to_string(),
+                    )
                 } else {
-                    (Vec::new(), "")
-                };
-                let (park_flag, park_note) = match (spawned, wakes.is_empty()) {
-                    (false, _) => (0, String::new()),
-                    (true, false) => (
+                    (
                         PROC_F_PARK
                             | if blocking_by_spawn {
                                 PROC_F_TOKIO_BLOCKING
@@ -498,20 +489,12 @@ pub(super) fn inspect(elf: &Elf, spawned: bool) -> Option<Inspected> {
                                 0
                             },
                         format!("; why tasks wait followed (by what woke them, on {which})"),
-                    ),
-                    (true, true) => (
-                        0,
-                        "; why tasks wait not followed: the schedulers' or the drivers' functions not found"
-                            .to_string(),
-                    ),
+                    )
                 };
                 probes.extend(wakes);
-                let (spawn_flag, spawn_note) = match (spawned, multi_thread_spawns(elf)) {
-                    (false, _) => (0, String::new()),
-                    (true, true) => (
-                        PROC_F_SPAWN,
-                        format!("; spawned tasks followed{blocking_note}"),
-                    ),
+                let spawn_note = if multi_thread_spawns(elf) {
+                    format!("; spawned tasks followed{blocking_note}")
+                } else {
                     // No bind_inner of the multi-thread scheduler's own: an
                     // optimised build may have merged it with the
                     // current-thread one, whose probe then sees both (the
@@ -519,29 +502,23 @@ pub(super) fn inspect(elf: &Elf, spawned: bool) -> Option<Inspected> {
                     // given out was a spawn seen), or inlined it into its
                     // callers, whose spawns are then not seen. Which, the
                     // binary does not say.
-                    (true, false) => (
-                        PROC_F_SPAWN,
-                        format!(
-                            "; spawned tasks followed{blocking_note} (the multi-thread runtime's spawn has no function of its own in this build: if it was merged with the current-thread one its spawns are seen, if inlined they are not)"
-                        ),
-                    ),
+                    format!(
+                        "; spawned tasks followed{blocking_note} (the multi-thread runtime's spawn has no function of its own in this build: if it was merged with the current-thread one its spawns are seen, if inlined they are not)"
+                    )
                 };
                 let h2_note = if h2 {
                     format!("; HTTP/2 handlers followed{headers_note}")
                 } else {
                     String::new()
                 };
-                let lost = match (h2, spawned) {
-                    (true, true) => {
-                        "HTTP/2 handlers and spawned tasks not followed, task switches inferred"
-                    }
-                    (true, false) => "HTTP/2 handlers not followed, task switches inferred",
-                    (false, true) => "spawned tasks not followed, task switches inferred",
-                    (false, false) => "task switches inferred (CPU can go to the wrong task)",
+                let lost = if h2 {
+                    "HTTP/2 handlers and spawned tasks not followed, task switches inferred"
+                } else {
+                    "spawned tasks not followed, task switches inferred"
                 };
                 Inspected {
                     cfg: ProcCfg {
-                        flags: PROC_F_UNIT_PROBES | spawn_flag | park_flag,
+                        flags: PROC_F_UNIT_PROBES | PROC_F_SPAWN | park_flag,
                         ..cfg_with_headers
                     },
                     note: Some(format!("{plain}{h2_note}{spawn_note}{park_note}")),

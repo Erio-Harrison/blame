@@ -142,8 +142,8 @@ struct proc_cfg {
 #define PROC_F_UNIT_PROBES 1
 /*
  * Goroutines and tasks spawned by a unit bound to a request work for that
- * request (SRC_SPAWN). Set only when the user asked for it: Go needs probes
- * on goroutine creation for it.
+ * request (SRC_SPAWN). Set where they can be followed: Go needs probes on
+ * goroutine creation for it.
  */
 #define PROC_F_SPAWN 2
 /*

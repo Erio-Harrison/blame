@@ -16,8 +16,8 @@
  *   (connection, stream id) -> request binds the task.
  *
  * - Any other task bound to a request that spawns one makes the new task a
- *   helper of that request (bind_spawned), when the user asked for spawned
- *   units to be followed (PROC_F_SPAWN). A closure given to
+ *   helper of that request (bind_spawned), where spawned units are followed
+ *   (PROC_F_SPAWN). A closure given to
  *   tokio::task::spawn_blocking (and so every tokio::fs call) becomes a task
  *   that does not go through bind_inner: blocking::pool::Spawner::spawn_task
  *   sees its header instead (up_tokio_spawn_blocking), and it is followed

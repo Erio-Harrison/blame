@@ -179,22 +179,21 @@ impl Inspected {
 
 /// Look at the binary `pid` runs. `/proc/<pid>/exe` reaches it in whatever
 /// mount namespace it lives.
-/// `spawned`: also follow goroutines and tasks a request spawns.
-pub fn inspect(proc: &Path, pid: u32, spawned: bool) -> Inspected {
+pub fn inspect(proc: &Path, pid: u32) -> Inspected {
     match std::fs::read(proc.join(pid.to_string()).join("exe")) {
-        Ok(image) => inspect_image(&image, spawned),
+        Ok(image) => inspect_image(&image),
         Err(_) => Inspected::threads(None),
     }
 }
 
-fn inspect_image(image: &[u8], spawned: bool) -> Inspected {
+fn inspect_image(image: &[u8]) -> Inspected {
     let Some(elf) = Elf::parse(image) else {
         return Inspected::threads(None);
     };
-    if let Some(found) = go::inspect(&elf, spawned) {
+    if let Some(found) = go::inspect(&elf) {
         return found;
     }
-    if let Some(found) = tokio::inspect(&elf, spawned) {
+    if let Some(found) = tokio::inspect(&elf) {
         return found;
     }
     Inspected::threads(None)
@@ -206,10 +205,7 @@ mod tests {
 
     #[test]
     fn a_file_that_is_not_elf_is_a_threaded_process() {
-        assert_eq!(
-            inspect_image(b"#!/bin/sh\n", false),
-            Inspected::threads(None)
-        );
-        assert_eq!(inspect_image(b"\x7fELF", true), Inspected::threads(None));
+        assert_eq!(inspect_image(b"#!/bin/sh\n"), Inspected::threads(None));
+        assert_eq!(inspect_image(b"\x7fELF"), Inspected::threads(None));
     }
 }

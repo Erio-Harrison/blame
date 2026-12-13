@@ -30,7 +30,7 @@ else
 fi
 for _ in $(seq 300); do grep -q ready "$out/server.out" 2>/dev/null && break; sleep 0.2; done
 grep -q ready "$out/server.out" || { cat "$out/server.out"; exit 1; }
-sudo -n "$blame" --json --above 0 --list 0 --interval 0 --deep --pid "$server" > "$out/blame.json" 2> "$out/blame.err" & agent=$!
+sudo -n "$blame" --json --above 0 --list 0 --interval 0 --pid "$server" > "$out/blame.json" 2> "$out/blame.err" & agent=$!
 for _ in $(seq 300); do grep -q '"type":"process"' "$out/blame.json" 2>/dev/null && break; sleep 0.1; done
 if [[ $scenario == cpu ]]; then
     for _ in 1 2 3 4 5 6; do ( while :; do :; done ) & hogs+=($!); done

@@ -84,7 +84,7 @@ taskset -c 0-1 "$pay" -role load -addr 127.0.0.1:8490 -workers 8 -secs 24 > "$ou
 sleep 3
 # Attached while the services are busy, as it would be.
 args=(); for p in "${pids[@]}"; do args+=(--pid "$p"); done
-sudo -n "$blame" --json --above 0 --list 0 --interval 0 --deep "${args[@]}" > "$out/blame.json" 2> "$out/blame.err" & agent=$!
+sudo -n "$blame" --json --above 0 --list 0 --interval 0 "${args[@]}" > "$out/blame.json" 2> "$out/blame.err" & agent=$!
 for _ in $(seq 300); do (( $(grep -c '"type":"process"' "$out/blame.json" 2>/dev/null) >= ${#pids[@]} )) && break; sleep 0.1; done
 case $scenario in
 cpu)

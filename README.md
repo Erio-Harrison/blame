@@ -50,7 +50,7 @@ trace id; their time is broken down for servers on grpc-go 1.40–1.85 and on
 tokio (tonic), which get probes in the process; on connections older than
 blame those probes also read the method, trace id and status the process has
 already decoded. HTTP/1.1 requests carry the trace id of their `traceparent`
-header too, read as the headers arrive. `--deep` also follows the goroutines and tasks a request
+header too, read as the headers arrive. blame also follows the goroutines and tasks a request
 spawns (tokio's `spawn_blocking` too) and shows their time apart, and why the
 request's goroutine or task was on no thread: for Go, why it parked (a
 channel, a lock, a timer, the network, the garbage collector, or waiting to
@@ -76,10 +76,10 @@ through a lock the reader held and when it is queued behind other requests'
 work), an answer on a connection the process called out on (`waker_down`: a
 handler waiting on a channel for a pooled HTTP client, a raft round to the
 peers), a timer (`waker_sleep`: a task that waits out a timeout), the client
-to send (`waker_client`). Each is a lower bound. It costs
-some 10-13% of throughput on light Go requests (the default mode some 6-8%).
+to send (`waker_client`). Each is a lower bound. For Go this costs
+some 10-13% of throughput on light requests.
 In a process attributed by thread that computes in parallel with GNU's OpenMP
-runtime (libgomp: PyTorch's Linux wheels bring their own), `--deep` follows
+runtime (libgomp: PyTorch's Linux wheels bring their own), blame follows
 the threads of a team that take up a request's work, and shows their time on
 a CPU and waiting for one the same way: a forward pass of 4.5 ms whose thread
 was on a CPU 3.7 ms had 14.6 ms more of its team's. Not what a team's threads
@@ -102,10 +102,10 @@ hypervisor took from the CPUs the process used (steal, as `/proc/stat` says
 it; 0 also where the hypervisor does not say), and the most its control
 groups were throttled by a CPU limit (`cpu.stat`), which is what tells of a
 limit on kernels older than 6.6. That is where a Go or tokio service robbed
-of its CPU, or out of its limit, shows without `--deep`: a request's own wait
+of its CPU, or out of its limit, shows as a whole: a request's own wait
 for a CPU stays near zero there, because the runtime's thread that could not
 run was not yet working for it, and the request only waits longer on a
-channel, a lock or the network; with `--deep`, most of that is `waker_cpu`
+channel, a lock or the network; most of that is `waker_cpu`
 (`examples/pay-demo`). The figures are the process's, not divided among
 requests; another process of the same service is "something else".
 A request's `on_cpu` is all the time its thread, goroutine or task was on a

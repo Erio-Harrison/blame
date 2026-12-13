@@ -369,7 +369,7 @@ pub(crate) fn go_function_ranges<const N: usize>(
 /// and, in a position-independent executable up to Go 1.25, the one of the
 /// data made read-only after relocation that it is then part of. Looked for
 /// under the first alone, such a binary had no function found in it:
-/// `--deep` said `runtime.newproc1 not found` and followed nothing spawned.
+/// blame said `runtime.newproc1 not found` and followed nothing spawned.
 const PCLNTAB: [&str; 2] = [".gopclntab", ".data.rel.ro.gopclntab"];
 
 /// The Go function table of a binary, if it has one.
@@ -522,7 +522,7 @@ fn go_offsets(minor: u32) -> Option<ProcCfg> {
     })
 }
 
-/// Follow goroutines started for a request (`blame --deep`): a
+/// Follow goroutines started for a request: a
 /// probe where goroutines are created, on entry and on return.
 fn follow_spawned(elf: &Elf, minor: u32, found: &mut Inspected, plain_cfg: ProcCfg, plain: &str) {
     let [newproc] = go_functions(elf, [FN_NEWPROC1]);
@@ -675,7 +675,7 @@ fn follow_spawned(elf: &Elf, minor: u32, found: &mut Inspected, plain_cfg: ProcC
 }
 
 /// `None`: not a Go binary.
-pub(super) fn inspect(elf: &Elf, spawned: bool) -> Option<Inspected> {
+pub(super) fn inspect(elf: &Elf) -> Option<Inspected> {
     let buildinfo = elf.section(".go.buildinfo")?;
     let version = match go_version(buildinfo)? {
         Ok(version) => version,
@@ -776,15 +776,13 @@ pub(super) fn inspect(elf: &Elf, spawned: bool) -> Option<Inspected> {
             ));
         }
     }
-    if spawned {
-        follow_spawned(
-            elf,
-            go_minor(&version).unwrap_or(0),
-            &mut found,
-            cfg,
-            &plain,
-        );
-    }
+    follow_spawned(
+        elf,
+        go_minor(&version).unwrap_or(0),
+        &mut found,
+        cfg,
+        &plain,
+    );
     // Set last, so that no fallback (without the probes) has it.
     if found.probes.iter().any(|p| p.at == ProbeAt::GoExecute) {
         found.cfg.flags |= PROC_F_GO_EXECUTE;

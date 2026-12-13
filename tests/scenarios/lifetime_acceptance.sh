@@ -7,7 +7,7 @@
 #   [1] HTTP/2 calls on connections of one call each keep their names; a
 #       path is shown without its query, ids in it as a route
 #   [2] two processes of one control group are both shown its throttled time
-#   [3] a position-independent Go binary of Go 1.25 is read (--deep)
+#   [3] a position-independent Go binary of Go 1.25 is read
 #   [4] what is read from a Go binary is kept once, for all its processes,
 #       and deleted with the last of them
 #   [5] the probes of a process that is gone are taken off
@@ -241,7 +241,7 @@ fi
 # --- [3] a position-independent Go 1.25 binary --------------------------------
 want 3 && {
 echo
-echo "[3] Go 1.25, position-independent (--deep)"
+echo "[3] Go 1.25, position-independent"
 # Up to Go 1.25 the linker puts the function table of such a binary in the
 # data made read-only after relocation, under another section name.
 GO125="${GO125:-go1.25.7}"
@@ -255,7 +255,7 @@ else
     spawn "$WORK/go125_pie" "$PORT" /dev/null
     server=${_TRACKED[-1]}
     sleep 0.5
-    start_agent "$WORK/go125.log" --kv --deep --pid "$server" && {
+    start_agent "$WORK/go125.log" --kv --pid "$server" && {
         for _ in 1 2 3 4 5; do get "$PORT/w?kids=2&kcpu=1000&size=200"; done
         stop_agent
         stop_servers
@@ -273,7 +273,7 @@ fi
 # --- [4] Go tables, once a binary ---------------------------------------------
 want 4 && {
 echo
-echo "[4] what is read from a Go binary is kept once for its processes (--deep)"
+echo "[4] what is read from a Go binary is kept once for its processes"
 if [[ -z "$GO_CMD" ]]; then
     skip "no go command"
 elif ! command -v bpftool >/dev/null; then
@@ -289,7 +289,7 @@ else
         go_args+=(--pid "${_TRACKED[-1]}")
     done
     sleep 0.5
-    start_agent "$WORK/gobin.log" --kv --deep "${go_args[@]}" && {
+    start_agent "$WORK/gobin.log" --kv "${go_args[@]}" && {
         bases=$(entries SPAWN_BASE)
         starts=$(entries SPAWN_SKIP)
         parks=$(entries GO_PARK_BASE)
@@ -419,7 +419,7 @@ status=$(cat "$WORK/pipe.status")
 # --- [8] OpenMP runtimes ---------------------------------------------------------------
 want 8 && {
 echo
-echo "[8] OpenMP: a libgomp replaced under the server, and two in one process (--deep)"
+echo "[8] OpenMP: a libgomp replaced under the server, and two in one process"
 LIBGOMP=$(ldconfig -p 2>/dev/null | awk '/libgomp\.so\.1 /{print $NF; exit}')
 if [[ -z "$HAVE_OMP" || -z "$LIBGOMP" ]]; then
     skip "no OpenMP to build with"
@@ -437,7 +437,7 @@ else
     if ! grep -q 'gomp/libgomp.so.1 (deleted)' "/proc/$server/maps"; then
         bad "replaced: the server does not run on the copy that was replaced"
     else
-        start_agent "$WORK/omp_replaced.log" --kv --deep --pid "$server" && {
+        start_agent "$WORK/omp_replaced.log" --kv --pid "$server" && {
             # The first region's function gets its probes at the next round.
             for _ in $(seq 8); do get "$PORT/n?omp=4&ocpu=3000"; sleep 0.4; done
             stop_agent
@@ -462,7 +462,7 @@ else
         if (( copies != 2 )); then
             bad "two copies: the server maps $copies libgomp files"
         else
-            start_agent "$WORK/omp_two.log" --kv --deep --pid "$server" && {
+            start_agent "$WORK/omp_two.log" --kv --pid "$server" && {
                 for path in a b; do
                     for _ in $(seq 6); do get "$PORT/$path"; sleep 0.4; done
                 done

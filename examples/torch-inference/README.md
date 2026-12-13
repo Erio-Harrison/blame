@@ -1,6 +1,6 @@
 # PyTorch inference
 
-What `blame --deep` tells about a request that is computed in parallel:
+What `blame` tells about a request that is computed in parallel:
 a PyTorch server on the CPU, one thread per connection. The thread that
 handles a request does a fifth of the computing; a team of OpenMP threads
 does the rest, and they are not the request's thread.
@@ -59,7 +59,7 @@ Mean per request, in ms:
 | **its team: waiting for a CPU** | 0.99 | **16.58** | 0.21 |
 | its team: pieces of work | 55 | 55 | 55 |
 
-The team's two rows are what `--deep` adds. Without them:
+The team's two rows are what following the team adds. Without them:
 
 - `normal` looks like a request that computes 3.8 ms on one thread. It used
   17.2 ms of CPU, 3.7 times what it took: two of them at a time fill this

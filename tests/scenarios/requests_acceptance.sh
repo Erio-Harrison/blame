@@ -25,12 +25,11 @@
 # [10] gRPC          calls by method, status and trace id, and the time of the
 #                    handler that served each, against grpc-go and tonic servers
 # [11] spawned       goroutines and tasks a request spawns are followed as its
-#                    helpers (--deep)
+#                    helpers
 # [12] file services waits for NFS, FUSE or virtiofs are not taken for disk
 #                    waits (needs a directory on one: BLAME_FSVC_DIR, or this
 #                    checkout on one)
 # [13] park reasons  why a request's goroutine or task was on no thread
-#                    (--deep)
 # [14] OpenMP        the threads of a team that take up a request's parallel
 #                    work (GNU libgomp): their CPU and their wait for a CPU,
 #                    against a server that opens regions (needs -fopenmp)
@@ -1590,7 +1589,7 @@ fi
 # --- [11] spawned units ------------------------------------------------------
 want 11 && {
 echo
-echo "[11] goroutines and tasks a request spawns (--deep)"
+echo "[11] goroutines and tasks a request spawns"
 # Plain requests; ones that spawn three units that compute; two that each
 # spawn one more; two that write to disk and flush; and one that leaves a
 # unit behind that works only after the response. Handlers and spawned units
@@ -1647,7 +1646,7 @@ sp_attributed() {
 # sp_suite RT SERVER FRAMEWORK_SPAWNS WHAT NOTE
 sp_suite() {
     local rt=$1 server=$2 own=$3 what=$4 says=$5
-    sp_run "$rt" "$server" "$own" 8 2000 --deep && {
+    sp_run "$rt" "$server" "$own" 8 2000 && {
         grep -q "^blame: pid $SERVER_PID: .*; $says" "$WORK/s_$rt.log" \
             && ok "$rt: says it follows them ($(grep -oP "^blame: pid $SERVER_PID: \K.*" "$WORK/s_$rt.log"))" \
             || bad "$rt: $(grep '^blame: pid' "$WORK/s_$rt.log")"
@@ -1659,18 +1658,7 @@ sp_suite() {
     # nothing, but the server times its spin by the clock. Seen: their CPU
     # total -3 to -12% with the collector on, +0.5 to +0.9% with it off, the
     # gap all in a few requests 20-46 ms short. So the collector is off here.
-    SP_ENV="GOGC=off" sp_run "$rt-busy" "$server" "$own" 32 0 --deep && sp_attributed "$rt-busy" "$what"
-    # Without the option nothing is followed, and nothing is made up.
-    sp_run "$rt-off" "$server" 0 8 2000 && {
-        # The handler's own CPU is right without the option too.
-        ge "$(val cpu_ok_pct)" "$ATTR_OK_PCT_MIN" && le "$(abs "$(val cpu_err_pct)")" "$ATTR_ERR_PCT_MAX" \
-            && (( $(val cpu_n) > 100 )) \
-            && ok "$rt: without --deep the handler's CPU is still its own ($(val cpu_ok_pct)%, total $(val cpu_err_pct)%)" \
-            || bad "$rt-off: handler CPU: ok $(val cpu_ok_pct)%, total $(val cpu_err_pct)%"
-        (( $(val spawn_count_under) == $(val spawn_n) && $(val spawn_n) > 100 && $(val spawn_extra_us) == 0 )) \
-            && ok "$rt: without --deep no request has spawned units ($(val spawn_n) that did)" \
-            || bad "$rt-off: spawn_count_under=$(val spawn_count_under) of $(val spawn_n), extra $(val spawn_extra_us)us"
-    }
+    SP_ENV="GOGC=off" sp_run "$rt-busy" "$server" "$own" 32 0 && sp_attributed "$rt-busy" "$what"
 }
 
 SP_GO="${GO:-$(command -v go || true)}"
@@ -1782,7 +1770,7 @@ done
 # --- [13] why a goroutine is off its thread -------------------------------------
 want 13 && {
 echo
-echo "[13] why a request's goroutine or task was on no thread (Go, tokio, --deep)"
+echo "[13] why a request's goroutine or task was on no thread (Go, tokio)"
 # Each kind of wait the server logs: a channel a timer closes, a mutex a
 # timer unlocks, a sleep, a call to the backend; plain requests beside them.
 PK_PATHS="/n?size=200&cpu=600,/c?size=200&cpu=500&pch=1500,/m?size=200&cpu=500&pmu=1500,/s?size=200&cpu=500&sleep=1500,/d?size=200&cpu=500&d=1500"
@@ -1793,7 +1781,7 @@ pk_run() {
     spawn ${SP_ENV:+env $SP_ENV} "$server" "$PORT" "$WORK/p_$name.bin" -b "$BACKEND_PORT" -p "$procs"
     SERVER_PID="${_TRACKED[-1]}"
     sleep 0.5
-    start_agent "$WORK/p_$name.log" --pid "$SERVER_PID" --deep || return 1
+    start_agent "$WORK/p_$name.log" --pid "$SERVER_PID" || return 1
     load "$conns" "$DUR" "$think" "$paths"
     stop_agent
     stop_servers
@@ -1851,7 +1839,7 @@ hog_case() {
     spawn taskset -c "$hog_cpu" sh -c 'while :; do :; done'
     spawn taskset -c "$hog_cpu" sh -c 'while :; do :; done'
     sleep 0.5
-    if start_agent "$WORK/p_$name.log" --pid "$SERVER_PID" --deep; then
+    if start_agent "$WORK/p_$name.log" --pid "$SERVER_PID"; then
         load 4 "$DUR" 2000 "/d?size=200&cpu=200&d=500"
         stop_agent
         stop_servers
@@ -1938,7 +1926,7 @@ if [[ -n "$PK_GO" ]]; then
     spawn "$WORK/go_truth" "$PORT" "$WORK/p_go-body.bin" -b "$BACKEND_PORT" -p 2
     SERVER_PID="${_TRACKED[-1]}"
     sleep 0.5
-    if start_agent "$WORK/p_go-body.log" --pid "$SERVER_PID" --deep; then
+    if start_agent "$WORK/p_go-body.log" --pid "$SERVER_PID"; then
         python3 "$WORKLOADS/http_body_load.py" "$PORT" 8 "$DUR" "/b?size=200&cpu=300&rbody=1" 6000 1500 >/dev/null 2>&1
         stop_agent
         stop_servers
@@ -2029,7 +2017,7 @@ PY
             spawn taskset -c "$cpu" sh -c 'while :; do :; done'
         done
         sleep 0.5
-        if ! start_agent "$WORK/h_$name.log" --pid "$SERVER_PID" --deep; then
+        if ! start_agent "$WORK/h_$name.log" --pid "$SERVER_PID"; then
             stop_servers
             return
         fi
@@ -2145,7 +2133,7 @@ fi
 # --- [14] OpenMP teams ----------------------------------------------------------
 want 14 && {
 echo
-echo "[14] the threads of an OpenMP team that take up a request's work (GNU libgomp, --deep)"
+echo "[14] the threads of an OpenMP team that take up a request's work (GNU libgomp)"
 # Requests that open four regions of six threads, each computing 1.5 ms; ones
 # that open two of three threads, 0.4 ms each; and plain ones. The server logs
 # what the threads other than the handler's computed in the regions, how many
@@ -2203,21 +2191,21 @@ if [[ -z "$HAVE_OMP" ]]; then
     note "the compiler has no OpenMP (-fopenmp); the cases are skipped"
 else
     # Idle threads of a team spin for a while (the default) ...
-    omp_run spin 4 first --deep && omp_followed omp-spin
+    omp_run spin 4 first && omp_followed omp-spin
     # ... or sleep at once.
-    OMP_ENV="OMP_WAIT_POLICY=passive" omp_run sleep 4 first --deep && omp_followed omp-sleep
+    OMP_ENV="OMP_WAIT_POLICY=passive" omp_run sleep 4 first && omp_followed omp-sleep
     # The teams were there before the agent: whose a thread is cannot be had
     # from who made it.
-    omp_run late 4 late --deep && omp_followed omp-late
-    # Without the option nothing is followed, and nothing is made up.
-    omp_run off 4 first && {
+    omp_run late 4 late && omp_followed omp-late
+    # With --threads-only nothing is followed, and nothing is made up.
+    omp_run off 4 first --threads-only && {
         ge "$(val cpu_ok_pct)" "$ATTR_OK_PCT_MIN" && le "$(abs "$(val cpu_err_pct)")" "$ATTR_ERR_PCT_MAX" \
             && (( $(val cpu_n) > 100 )) \
-            && ok "omp: without --deep the handler's CPU is still its own ($(val cpu_ok_pct)%, total $(val cpu_err_pct)%)" \
+            && ok "omp: with --threads-only the handler's CPU is still its own ($(val cpu_ok_pct)%, total $(val cpu_err_pct)%)" \
             || bad "omp-off: handler CPU: ok $(val cpu_ok_pct)%, total $(val cpu_err_pct)%"
         (( $(val spawn_count_under) == $(val spawn_n) && $(val spawn_n) > 100 && $(val spawn_extra_us) == 0 )) \
-            && ok "omp: without --deep no request has a team ($(val spawn_n) that opened regions)" \
-            || bad "omp-off: $(minus "$(val spawn_n)" "$(val spawn_count_under)") of $(val spawn_n) requests have team time without --deep"
+            && ok "omp: with --threads-only no request has a team ($(val spawn_n) that opened regions)" \
+            || bad "omp-off: $(minus "$(val spawn_n)" "$(val spawn_count_under)") of $(val spawn_n) requests have team time with --threads-only"
     }
 fi
 }

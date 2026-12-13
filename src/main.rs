@@ -112,22 +112,12 @@ pub struct Opt {
     max_requests: Option<u32>,
 
     /// Attribute by thread in every process, also where a Go or tokio
-    /// runtime was recognised.
+    /// runtime was recognised, and follow no OpenMP teams: no probes in the
+    /// processes' own code. By default blame follows goroutines and tokio
+    /// tasks, the ones a request spawns too, and why they wait.
     #[clap(long)]
     threads_only: bool,
 
-    /// Follow the runtime more closely, for the time of an investigation:
-    /// the goroutines and tokio tasks a request spawns (their time is shown
-    /// as the request's helpers'), and, for Go, why the request's goroutine
-    /// was on no thread (parked on a channel, a lock, a timer, the network,
-    /// the garbage collector, or waiting to be run). Go needs probes on
-    /// goroutine creation, parking and scheduling for it, which cost some
-    /// 10-13% of throughput on light requests (the default mode some 6-8%).
-    /// In a process attributed by thread that computes in parallel with
-    /// GNU's OpenMP runtime (libgomp, as PyTorch's wheels do): the threads
-    /// of a team that take up a request's work, shown the same way.
-    #[clap(long, conflicts_with = "threads_only")]
-    deep: bool,
     /// Read the requests of TLS connections (HTTPS, gRPC over TLS) from the
     /// TLS library where it hands the plaintext over, in each traced process:
     /// OpenSSL's libssl when it is loaded (`SSL_read`, `SSL_write` and their

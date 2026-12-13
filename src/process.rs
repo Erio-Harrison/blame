@@ -175,12 +175,12 @@ fn attach_hint(err: &str) -> &'static str {
     }
 }
 
-/// With `--deep`, in a process attributed by thread that has loaded GNU's
+/// In a process attributed by thread that has loaded GNU's
 /// OpenMP runtime: probes where it opens parallel regions, so that the
 /// threads of a team that take up a request's work are followed
 /// (`bpf/runtime/omp.h`). All of them, or none.
 fn follow_openmp(skel: &Skel, opt: &Opt, pid: u32, found: &mut Inspected) -> Vec<Link> {
-    if !opt.deep || found.cfg != ProcCfg::threads() || found.note.is_some() {
+    if opt.threads_only || found.cfg != ProcCfg::threads() || found.note.is_some() {
         return Vec::new();
     }
     let proc = Path::new("/proc");
@@ -646,7 +646,7 @@ fn inspect(opt: &Opt, pid: u32) -> Inspected {
             unsupported: Vec::new(),
         }
     } else {
-        runtime::inspect(Path::new("/proc"), pid, opt.deep)
+        runtime::inspect(Path::new("/proc"), pid)
     }
 }
 

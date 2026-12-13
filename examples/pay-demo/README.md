@@ -1,7 +1,7 @@
 # Pay demo
 
-One payment through five processes and three runtimes, and what `blame
---deep` says of it at each of them: which service is slow, and what it waits
+One payment through five processes and three runtimes, and what `blame`
+says of it at each of them: which service is slow, and what it waits
 for there.
 
 ```
@@ -158,7 +158,7 @@ handler from 93 to 514. The services it waits for were not that much slower
 which waits for a CPU before it can read it and make the goroutine runnable:
 that thread works for no request yet, and its wait is counted for none.
 
-With `--deep` that wait is found, along the wake-up: the thread that ran
+blame finds that wait along the wake-up: the thread that ran
 netpoll, the goroutine that reads the gRPC connection, the helper that ends
 the WaitGroup, each waiting for a CPU once the answer was there, before
 Charge's goroutine was woken. It is shown as `waker_cpu` ("waiting: what

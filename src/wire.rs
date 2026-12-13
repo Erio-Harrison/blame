@@ -163,8 +163,7 @@ pub const PROC_F_UNIT_PROBES: u8 = 1;
 /// at the next of those or the next kernel event.
 pub const PROC_F_GO_EXECUTE: u8 = 8;
 /// Goroutines and tasks spawned by a unit bound to a request work for that
-/// request. Only when asked for (`blame --deep`): Go needs probes on
-/// goroutine creation for it.
+/// request. Go needs probes on goroutine creation for it.
 pub const PROC_F_SPAWN: u8 = 2;
 /// Go: probes say when a goroutine parks and why, and when it runs again
 /// ([`RequestEvent::parked_ns`]).

@@ -165,8 +165,7 @@ fn parked_line(event: &RequestEvent, off_thread_ns: u64) -> String {
         ));
         parts.push(format!("after_handler={}", fmt_ns(split.after_handler_ns)));
     }
-    // Why the handler was off its thread in between (--deep). The last
-    // two are tokio's alone: shown when there is any.
+    // Why the handler was off its thread in between. The last two are tokio's alone: shown when there is any.
     if seen > 0 {
         parts.extend(
             PARKED
@@ -182,7 +181,7 @@ fn parked_line(event: &RequestEvent, off_thread_ns: u64) -> String {
     format!("      off_thread: {}\n", parts.join(" "))
 }
 
-/// The goroutines and tasks a request spawned (`--deep`), if any: their
+/// The goroutines and tasks a request spawned, if any: their
 /// time, which is not part of the breakdown above it. They run side by side
 /// with the handler and with each other, so it can add up to more than the
 /// latency; it is not a share of it.

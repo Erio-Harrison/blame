@@ -67,7 +67,7 @@ fn is_id(segment: &str) -> bool {
 /// A request's time off any thread (`off_thread_ns`), in parts that add up
 /// to it: before its handler first ran and after it last left its thread
 /// (when the runtime's switches were followed exactly), parked, by why
-/// (`--deep`), and the rest, which nothing split (`not_seen_ns`).
+/// and the rest, which nothing split (`not_seen_ns`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct OffThread {
     pub before_handler_ns: u64,
@@ -147,8 +147,8 @@ pub struct Stats {
     pub before_handler_ns: u64,
     pub after_handler_ns: u64,
     pub not_seen_ns: u64,
-    /// Of the timed requests: the goroutines and tasks they spawned
-    /// (`--deep`), and the time of those, by what they did.
+    /// Of the timed requests: the goroutines and tasks they spawned, and
+    /// the time of those, by what they did.
     pub spawned: u64,
     pub spawned_cpu_ns: u64,
     pub spawned_irq_ns: u64,
