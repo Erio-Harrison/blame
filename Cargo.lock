@@ -93,7 +93,6 @@ name = "blame"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "blame-common",
  "clap",
  "env_logger",
  "fluke-hpack",
@@ -106,10 +105,6 @@ dependencies = [
  "serde_json",
  "tokio",
 ]
-
-[[package]]
-name = "blame-common"
-version = "0.1.0"
 
 [[package]]
 name = "bumpalo"

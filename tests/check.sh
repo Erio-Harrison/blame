@@ -14,7 +14,7 @@ step "cargo fmt --check"
 cargo fmt --all -- --check
 
 step "cargo clippy"
-cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy --all-targets -- -D warnings
 
 step "cargo test"
 # The tests run under `sudo -E` (.cargo/config.toml), whose PATH has no go:
@@ -22,7 +22,7 @@ step "cargo test"
 if [[ -z "${GOROOT:-}" ]] && command -v go >/dev/null; then
     export GOROOT="$(go env GOROOT)"
 fi
-cargo test --workspace
+cargo test
 
 if [[ "${1:-}" == "--full" ]]; then
     step "cargo build --release"
@@ -30,7 +30,7 @@ if [[ "${1:-}" == "--full" ]]; then
     # Every scenario runs, so one failure does not hide the others. They run
     # one after another: each stops the agents it started when it is done.
     failed=()
-    for s in tests/scenarios/m4_acceptance.sh tests/scenarios/cpu_wait.sh \
+    for s in tests/scenarios/requests_acceptance.sh tests/scenarios/cpu_wait.sh \
              tests/scenarios/lifetime_acceptance.sh tests/scenarios/core_acceptance.sh; do
         step "$s"
         bash "$s" || failed+=("$s")

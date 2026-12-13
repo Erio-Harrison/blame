@@ -7,7 +7,7 @@ service or a lock, by thread, goroutine or tokio task. Worked examples with
 their figures are in `examples/` (`thread-server`, `torch-inference`,
 `pay-demo`).
 
-The kernel side is C (`blame/src/bpf/`), compiled with clang and loaded by
+The kernel side is C (`src/bpf/`), compiled with clang and loaded by
 libbpf through [libbpf-rs](https://github.com/libbpf/libbpf-rs); the user-space side is Rust.
 
 ## Prerequisites
@@ -182,14 +182,14 @@ user, which cannot load eBPF programs; either run the built binary with sudo as
 above, or set a local cargo runner that prefixes `sudo` (`.cargo/config.toml`
 is not tracked).
 
-`blame/build.rs` compiles the eBPF programs, generates the Rust skeleton
+`build.rs` compiles the eBPF programs, generates the Rust skeleton
 and embeds the object in the binary.
 
 ## Tests
 
 ```shell
 cargo test                                # unit tests
-./tests/scenarios/m4_acceptance.sh        # needs root and a built binary; requests against servers that log
+./tests/scenarios/requests_acceptance.sh  # needs root and a built binary; requests against servers that log
                                           # the answer; ONLY="1 3" runs sections;
                                           # the Go server needs a Go toolchain (GO=/path/to/go, or go on PATH);
                                           # with bpftrace, interrupt time is compared too; the logs of a run
@@ -205,7 +205,7 @@ cargo test                                # unit tests
 blame is distributed under the [MIT license].
 
 The one exception is the eBPF code that is loaded into the kernel
-(`blame/src/bpf/`), which is available under either the [MIT license] or
+(`src/bpf/`), which is available under either the [MIT license] or
 the [GNU General Public License, Version 2], at your option. You can use it
 under MIT terms; the GPL option is there because the kernel only lets
 GPL-compatible programs call some of the helpers it uses (for example
