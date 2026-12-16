@@ -986,7 +986,7 @@ rt_attributed() {
 rt_suite() {
     local rt=$1 server=$2 level=$3 unseen
     rt_run "$rt" "$server" 8 2000 "$RT_PATHS" && {
-        grep -q "^blame: pid $SERVER_PID: .*: $level\$" "$WORK/r_$rt.log" \
+        grep -qE "^blame: pid $SERVER_PID: .*: $level; spawned .* followed.*; why .* followed\b" "$WORK/r_$rt.log" \
             && ok "$rt: recognised ($(grep -oP "^blame: pid $SERVER_PID: \K.*" "$WORK/r_$rt.log"))" \
             || bad "$rt: not recognised: $(grep '^blame: pid' "$WORK/r_$rt.log")"
         rt_attributed "$rt"
@@ -1096,7 +1096,7 @@ RT_LATE="$TT_TARGET/release/tokio_truth"
         stop_agent
         stop_servers
         check "$WORK/r_late.bin" "$WORK/r_late.log" --after-ns "$late_from"
-        grep -q "^blame: pid $SERVER_PID: .*task-level\$" "$WORK/r_late.log" \
+        grep -qE "^blame: pid $SERVER_PID: .*: task-level(;.*)?\$" "$WORK/r_late.log" \
             && ge "$(val paired_pct)" "$PAIRED_PCT_MIN" \
             && ge "$(val down_ok_pct)" "$ATTR_OK_PCT_MIN" && ge "$(val cpu_ok_pct)" "$ATTR_OK_PCT_MIN" \
             && (( $(val down_n) > 100 )) \
