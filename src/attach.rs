@@ -160,11 +160,15 @@ pub(super) fn follow_sleepers(skel: &Skel) {
 /// disk for good, and a socket marked by `sock_def_readable` stayed the one
 /// every later wakeup on that CPU came from. So returns first (0), then the
 /// entries of functions (1), which only mark: by the time the programs that
-/// follow requests are on (2), what they read is kept up to date.
+/// follow requests are on (2), what they read is kept up to date. An fexit
+/// named `req_mark_` marks on the way out of the function that opens a
+/// section, and goes with the entries.
 pub(super) fn attach_rank(name: &str, program: NonNull<libbpf_sys::bpf_program>) -> u8 {
     // SAFETY: a loaded program of the object.
     let attach_type = unsafe { libbpf_sys::bpf_program__expected_attach_type(program.as_ptr()) };
-    if attach_type == libbpf_sys::BPF_TRACE_FEXIT || name.starts_with("req_exit_") {
+    if name.starts_with("req_mark_") {
+        1
+    } else if attach_type == libbpf_sys::BPF_TRACE_FEXIT || name.starts_with("req_exit_") {
         0
     } else if attach_type == libbpf_sys::BPF_TRACE_FENTRY {
         1

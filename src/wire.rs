@@ -10,7 +10,7 @@
 ///
 /// The agent rejects records carrying a version it does not know rather than
 /// reinterpreting their bytes. Bump this on any layout change.
-pub const EVENT_VERSION: u16 = 7;
+pub const EVENT_VERSION: u16 = 8;
 
 /// Bytes reserved for a cgroup path. Longer paths are truncated and counted in
 /// [`Counter::CgroupPathTruncated`].
@@ -416,6 +416,11 @@ pub struct RequestEvent {
     /// in [`Self::cpu_ns`]. The request's, and its spawned units'.
     pub irq_ns: u64,
     pub helper_irq_ns: u64,
+    /// Of [`Self::cpu_ns`] (and [`Self::helper_cpu_ns`]): inside a memory
+    /// stall section, the kernel reclaiming or compacting memory for the
+    /// thread, which could not go on until it had.
+    pub reclaim_ns: u64,
+    pub helper_reclaim_ns: u64,
 }
 
 /// Bytes of a new task looked at to find which stream it serves.
@@ -834,8 +839,9 @@ const _: () = {
     assert!(offset_of!(ProcCfg, tokio_task_id) == 12);
     assert!(size_of::<UnitKey>() == 16);
     assert!(offset_of!(UnitKey, id) == 8);
-    assert!(size_of::<RequestEvent>() == 560);
+    assert!(size_of::<RequestEvent>() == 576);
     assert!(offset_of!(RequestEvent, irq_ns) == 544);
+    assert!(offset_of!(RequestEvent, reclaim_ns) == 560);
     assert!(offset_of!(RequestEvent, parked_task_ns) == 472);
     assert!(offset_of!(RequestEvent, parked_waker_disk_ns) == 512);
     assert!(offset_of!(RequestEvent, parked_waker_sleep_ns) == 528);

@@ -799,4 +799,55 @@ int BPF_PROG(req_exit_softirq)
 	return 0;
 }
 
+/*
+ * The current thread has entered or left a memory stall section: the kernel
+ * reclaims or compacts memory for it (memcg or direct reclaim), or it waits
+ * for a page it had evicted. Its time on a CPU up to here is charged as it
+ * was, and from here on as the section is now. That is read from the task,
+ * after the kernel's function: a nested enter or leave changes nothing there
+ * and nothing here, and with PSI turned off the section never opens.
+ * Sleeps inside the section are memory already (sleep_seg).
+ */
+static __always_inline void memstall_change(void)
+{
+	struct task_struct *task = bpf_get_current_task_btf();
+	struct carrier *cr = carrier_of_current(false);
+	u64 now;
+	u8 in;
+
+	if (!cr || !bpf_core_field_exists(task->in_memstall))
+		return;
+	in = BPF_CORE_READ_BITFIELD(task, in_memstall);
+	if (in == cr->memstall)
+		return;
+	if (!cr->on_ns) {
+		cr->memstall = in;
+		return;
+	}
+	now = bpf_ktime_get_boot_ns();
+	settle_cpu(cr, now);
+	cr->memstall = in;
+	/* A request that ends on another thread meanwhile counts the rest so (core.h). */
+	unit_doing(cr, now, BIND_RUNNING);
+}
+
+/*
+ * On the way out of both, so that the section is read as the kernel left it.
+ * The leave is attached first (its name says so): an enter attached first
+ * could mark a thread whose leave is never seen.
+ */
+SEC("fexit/psi_memstall_enter")
+int BPF_PROG(req_mark_memstall)
+{
+	memstall_change();
+	return 0;
+}
+
+SEC("fexit/psi_memstall_leave")
+int BPF_PROG(req_exit_memstall)
+{
+	memstall_change();
+	return 0;
+}
+
 #endif

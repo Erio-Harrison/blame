@@ -71,6 +71,15 @@ enum seg {
 
 struct seg_acc {
 	u64 ns[SEG_MAX];
+	/*
+	 * Of ns[SEG_CPU]: inside a memory stall section (psi_memstall_enter to
+	 * psi_memstall_leave), the kernel reclaiming or compacting memory for
+	 * the thread, which waits for it. Its own CPU time, but what it waits
+	 * for is memory. Not a part of its own: the loops over the parts stay
+	 * as they are (one more is two more stack slots in programs that have
+	 * none to spare).
+	 */
+	u64 reclaim_ns;
 };
 
 /*
@@ -383,7 +392,13 @@ struct carrier {
 	u8 taken;
 	/* How many interrupts deep the thread's CPU is (req_irq_enter); 0: in none. */
 	u8 irq_depth;
-	u8 _pad5[2];
+	/*
+	 * Inside a memory stall section (req_mark_memstall): its time on a CPU
+	 * is the kernel's reclaim for it (seg_acc.reclaim_ns). Kept across
+	 * switches, as the kernel keeps the section open.
+	 */
+	u8 memstall;
+	u8 _pad5[1];
 	/*
 	 * Interrupt time (units.h): since when the stretch that is open has
 	 * not been counted (0: none open, or not said yet), all that was
@@ -512,7 +527,9 @@ struct binding {
 	u8 woke;
 	/* The wait up to the take was counted when the take was seen (unit_on). */
 	u8 taken_paid;
-	u8 _pad[2];
+	/* Its thread was inside a memory stall section since `since` (carrier.memstall). */
+	u8 memstall;
+	u8 _pad[1];
 	/*
 	 * A thread took the unit while the thread it was on (taken_from) had
 	 * not said it had left it: since when. What that thread did and waited

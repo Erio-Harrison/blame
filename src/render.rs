@@ -106,7 +106,7 @@ pub(super) fn render_request(
     );
     out += &format!(
         "      on_cpu={} interrupts={} runq={} blocked={} (downstream={} client={} disk={} fileservice={} memory={} other={}) off_thread={} queued={}\n",
-        fmt_ns(event.cpu_ns),
+        cpu_text(event.cpu_ns, event.reclaim_ns),
         fmt_ns(event.irq_ns),
         fmt_ns(event.runq_ns),
         fmt_ns(b.blocked_ns),
@@ -198,7 +198,7 @@ fn helpers_line(event: &RequestEvent) -> String {
     format!(
         "      spawned={} their on_cpu={} interrupts={} runq={} blocked={} (downstream={} disk={} fileservice={} memory={} other={})\n",
         event.helpers,
-        fmt_ns(event.helper_cpu_ns),
+        cpu_text(event.helper_cpu_ns, event.helper_reclaim_ns),
         fmt_ns(event.helper_irq_ns),
         fmt_ns(event.helper_runq_ns),
         fmt_ns(blocked),
@@ -213,6 +213,16 @@ fn helpers_line(event: &RequestEvent) -> String {
 /// A file-service wait, and of it the part spent waiting for a lock that
 /// another thread held (mostly another request writing or flushing the same
 /// file), when there was any: `76ms(lock=72ms)`.
+/// Time on a CPU, with how much of it the kernel spent reclaiming memory
+/// for the thread, when it did.
+fn cpu_text(total_ns: u64, reclaim_ns: u64) -> String {
+    if reclaim_ns == 0 {
+        fmt_ns(total_ns)
+    } else {
+        format!("{}(reclaim={})", fmt_ns(total_ns), fmt_ns(reclaim_ns))
+    }
+}
+
 fn fsvc_text(total_ns: u64, lock_ns: u64) -> String {
     if lock_ns == 0 {
         fmt_ns(total_ns)
@@ -281,7 +291,7 @@ fn render_stream(
     let second = if followed {
         format!(
             "      on_cpu={} interrupts={} runq={} blocked={} (disk={} fileservice={} memory={} other={}) off_thread={} queued={}",
-            fmt_ns(event.cpu_ns),
+            cpu_text(event.cpu_ns, event.reclaim_ns),
             fmt_ns(event.irq_ns),
             fmt_ns(event.runq_ns),
             fmt_ns(b.blocked_ns),
@@ -478,6 +488,21 @@ mod tests {
         let out = render_request(&e, None, "shop.service", 0);
         assert!(out.contains(" fileservice=90.0ms(lock=72.0ms) memory=2.0ms "));
         assert!(out.contains(" fileservice=7.0ms(lock=1.0ms) "));
+    }
+
+    #[test]
+    fn cpu_time_spent_reclaiming_memory_is_shown_as_part_of_on_cpu() {
+        let mut e = event("POST /orders");
+        assert!(!render_request(&e, None, "shop.service", 0).contains("(reclaim="));
+        e.reclaim_ns = 2_000_000;
+        e.helpers = 1;
+        e.helper_cpu_ns = 12_000_000;
+        e.helper_reclaim_ns = 9_000_000;
+        let out = render_request(&e, None, "shop.service", 0);
+        // Part of on_cpu: off_thread does not change.
+        assert!(out.contains("on_cpu=3.0ms(reclaim=2.0ms) interrupts=0us "));
+        assert!(out.contains("off_thread=100.0ms"));
+        assert!(out.contains("their on_cpu=12.0ms(reclaim=9.0ms) "));
     }
 
     #[test]

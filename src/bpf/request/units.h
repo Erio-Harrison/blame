@@ -73,6 +73,8 @@ static __always_inline void acc_add_to(struct seg_acc *to, const struct seg_acc 
 #pragma unroll
 	for (int i = 0; i < SEG_MAX; i++)
 		__sync_fetch_and_add(&to->ns[i], acc->ns[i]);
+	if (acc->reclaim_ns)
+		__sync_fetch_and_add(&to->reclaim_ns, acc->reclaim_ns);
 }
 
 static __always_inline void acc_clear(struct seg_acc *acc)
@@ -242,6 +244,12 @@ static __noinline int settle_cpu_do(struct carrier *cr, u64 now)
 		add_time(cr, SEG_IRQ, irq);
 	if (gone > irq)
 		add_time(cr, SEG_CPU, gone - irq);
+	if (gone > irq && cr->memstall) {
+		if (cr->req_id)
+			cr->acc.reclaim_ns += gone - irq;
+		else
+			cr->pend.reclaim_ns += gone - irq;
+	}
 	cr->on_ns = now;
 	return 0;
 }
@@ -444,6 +452,7 @@ static __always_inline void unit_doing(struct carrier *cr, u64 now, u8 doing)
 		b->since = now;
 		b->doing = doing;
 		b->irq_open = 0;
+		b->memstall = cr->memstall;
 	}
 	if (!req_add(cr->req_id, &cr->acc, cr->source))
 		unbind(cr);
@@ -555,6 +564,7 @@ static __always_inline void unit_on(const struct carrier *cr, struct binding *b,
 	b->on_tid = (u32)cur_pid_tgid();
 	b->since = now;
 	b->irq_open = 0;
+	b->memstall = cr->memstall;
 	b->doing = BIND_RUNNING;
 	if (b->source == SRC_RUNTIME && !b->ran && switches_exact(cr)) {
 		b->ran = 1;

@@ -156,6 +156,7 @@ pub fn call(
             .map(|kind| json!({"kind": kind, "id": event.first_unit.id})),
         "time": timed.then(|| json!({
             "on_cpu_ns": event.cpu_ns,
+            "on_cpu_reclaim_ns": event.reclaim_ns,
             "interrupts_ns": event.irq_ns,
             "runq_ns": event.runq_ns,
             "blocked_downstream_ns": event.blocked_down_ns,
@@ -205,6 +206,7 @@ pub fn call(
             json!({
                 "count": event.helpers,
                 "on_cpu_ns": event.helper_cpu_ns,
+                "on_cpu_reclaim_ns": event.helper_reclaim_ns,
                 "interrupts_ns": event.helper_irq_ns,
                 "runq_ns": event.helper_runq_ns,
                 "blocked_downstream_ns": event.helper_down_ns,
@@ -439,6 +441,7 @@ pub fn fields() -> Value {
                 "handler": "What served the request: {kind: thread|goroutine|task, id}. null for an HTTP/2 call whose handler was not followed.",
                 "time": "Where the handler's time went. null if no handler was followed: then nothing is known about where the time went, not that it went nowhere.",
                 "time.on_cpu_ns": "Running on a CPU, without `interrupts_ns`.",
+                "time.on_cpu_reclaim_ns": "Of `on_cpu_ns`: the kernel reclaiming or compacting memory for the thread (inside a memory stall section, as Linux's pressure stall information counts it), because its cgroup was at its memory limit or the machine short of free memory. Its CPU time, but what it waited for is memory. Not seen when the kernel's pressure stall information is turned off (`psi=0`).",
                 "time.interrupts_ns": "On a CPU that was handling an interrupt meanwhile: a device's or a timer's handler, and the work those leave for right after (packets received, timers run out). The kernel counts this as the interrupted thread's CPU time (so do `top` and `/proc`); it is not what the request computed. On x86, the local timer's and other vectors' own handlers are not seen and stay in `on_cpu_ns`.",
                 "time.runq_ns": "Runnable, waiting for a CPU. High values mean CPU contention or throttling, not slow code.",
                 "time.blocked_downstream_ns": "Asleep until a downstream connection of the request had data (HTTP/1, thread-per-request servers).",
@@ -461,7 +464,7 @@ pub fn fields() -> Value {
                 "request": "http1: method and path, without the query string, up to 64 bytes.",
                 "http_status": "http1: the response status. null: not seen.",
                 "downstream": "http1, only if the handler made downstream calls: {calls, wait_ns (first write to last read), first_byte_ns, transfer_ns}.",
-                "spawned": "Only if the request spawned goroutines or tasks (the units bound to it spawned them while they were; what those spawned counts too): {count, on_cpu_ns, runq_ns, blocked_downstream_ns, blocked_client_ns, blocked_disk_ns, blocked_memory_ns, blocked_file_service_ns, blocked_file_service_lock_ns, blocked_other_ns}, as in `time` but for them. Not part of `time`: they run side by side with the handler and with each other, so the sum can exceed `duration_ns`. Their time after the request ended is not counted. tokio's `spawn_blocking` closures (and so `tokio::fs` calls) count as spawned tasks. In a process attributed by thread that opens OpenMP parallel regions (GNU libgomp) for a request, the threads of the team that take up the regions' work count here too: `count` is the pieces of work they took up (a thread takes one per region), their time is from the start of a piece to its end, and `runq_ns` also has what a thread waited for a CPU, woken for a region, before it got to its piece. What a team's threads do between pieces (spinning for the next region) is not counted.",
+                "spawned": "Only if the request spawned goroutines or tasks (the units bound to it spawned them while they were; what those spawned counts too): {count, on_cpu_ns, on_cpu_reclaim_ns, runq_ns, blocked_downstream_ns, blocked_client_ns, blocked_disk_ns, blocked_memory_ns, blocked_file_service_ns, blocked_file_service_lock_ns, blocked_other_ns}, as in `time` but for them. Not part of `time`: they run side by side with the handler and with each other, so the sum can exceed `duration_ns`. Their time after the request ended is not counted. tokio's `spawn_blocking` closures (and so `tokio::fs` calls) count as spawned tasks. In a process attributed by thread that opens OpenMP parallel regions (GNU libgomp) for a request, the threads of the team that take up the regions' work count here too: `count` is the pieces of work they took up (a thread takes one per region), their time is from the start of a piece to its end, and `runq_ns` also has what a thread waited for a CPU, woken for a region, before it got to its piece. What a team's threads do between pieces (spinning for the next region) is not counted.",
             },
             "service": {
                 "about": "Latency of all requests of a service, slow or not, over a window or the whole run.",

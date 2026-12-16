@@ -79,6 +79,8 @@ def req(r):
         ("before_handler_ns", t.get("before_handler_ns", 0)),
         ("after_handler_ns", t.get("after_handler_ns", 0)),
         ("irq_ns", t.get("interrupts_ns", 0)), ("helper_irq_ns", s.get("interrupts_ns", 0)),
+        ("reclaim_ns", t.get("on_cpu_reclaim_ns", 0)),
+        ("helper_reclaim_ns", s.get("on_cpu_reclaim_ns", 0)),
     ]
     # As the request line was printed: control bytes as ?, a cut one marked.
     line = "".join("?" if ord(c) < 32 or ord(c) == 127 else c for c in r.get("request") or "")

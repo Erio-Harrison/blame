@@ -133,6 +133,17 @@ vectors' handlers have entries of their own, which are not followed: their
 time stays in `on_cpu`. The four programs this takes run on every interrupt
 of the machine, some 50 ns each: about 2% of throughput for the lightest
 requests on a saturated server.
+Of `on_cpu`, the part the kernel spent reclaiming or compacting memory for
+the thread is shown with it, as `on_cpu=150ms(reclaim=140ms)` (JSON:
+`on_cpu_reclaim_ns`): a thread whose control group is at its memory limit,
+or whose machine is short of free memory, frees memory itself before it can
+go on, mostly on its CPU. That is the thread's CPU time, but the request was
+waiting for memory, not computing; what it slept of the same reclaim is
+`memory`. It is the time inside the kernel's memory stall sections, as
+pressure stall information (`/proc/pressure/memory`) counts them, and is not
+seen where that is turned off (`psi=0`). On a Go server in a group at its
+limit, against the kernel's reclaim tracepoints: 95-97% of their time on a
+CPU, the rest in `interrupts`, and none on requests no reclaim ran in.
 Waits for a file on network storage or a FUSE filesystem (NFS such as EFS or a
 NAS, SMB, virtiofs) are shown as `fileservice`, apart from the local disk;
 the part of it spent waiting for a lock another thread held, mostly another

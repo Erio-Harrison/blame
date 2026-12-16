@@ -231,6 +231,8 @@ __noinline int req_end_of(u64 id)
 							irq = open;
 						req->acc.ns[SEG_IRQ] += irq;
 						req->acc.ns[SEG_CPU] += open - irq;
+						if (hb->memstall)
+							req->acc.reclaim_ns += open - irq;
 					}
 					else if (hb->doing == BIND_WAITING)
 						req->acc.ns[SEG_RUNQ] += open;
@@ -287,6 +289,8 @@ __noinline int req_end_of(u64 id)
 			event->parked_waker_client_ns = req->park[PARK_WAKER_CLIENT];
 			event->irq_ns = req->acc.ns[SEG_IRQ];
 			event->helper_irq_ns = req->helper.ns[SEG_IRQ];
+			event->reclaim_ns = req->acc.reclaim_ns;
+			event->helper_reclaim_ns = req->helper.reclaim_ns;
 			event->helpers = (u32)req->helpers;
 			event->_pad3 = 0;
 			event->before_handler_ns = before;

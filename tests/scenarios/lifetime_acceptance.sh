@@ -20,6 +20,8 @@
 #  [10] header tables of connections joined late are held to their size
 #  [11] grpc-go: a handler that starts or ends after its connection was
 #       closed is not taken for one of the next connection at that address
+#  [12] what the kernel spends reclaiming memory for a request is said to be
+#       that, out of its time on a CPU
 #
 # Usage: lifetime_acceptance.sh [path-to-blame-binary]
 # Env: ONLY (space separated section numbers; default all),
@@ -629,6 +631,95 @@ else
             || bad "grpc_handoff_unmatched=${unmatched:-none} (handlers of closed connections looked up at an address that is another's)"
     }
     stop_servers
+fi
+}
+
+# --- [12] memory reclaim on a request's thread ---------------------------------
+want 12 && {
+echo
+echo "[12] requests the kernel reclaims memory for, in a control group at its limit"
+# A thread whose memory the group cannot hold runs the kernel's reclaim
+# itself, mostly on its CPU: that time was counted as its own computing, and
+# only what it slept of it as memory. The tracepoints of reclaim are the
+# truth: what of it ran on the request's thread, in its handler.
+CG_MAX=$((1024 * 1024 * 1024))
+if [[ -z "$GO_CMD" ]]; then
+    skip "no go command (set GO or put go on PATH)"
+elif ! command -v systemd-run >/dev/null || ! command -v bpftrace >/dev/null; then
+    skip "needs systemd-run (a group with a memory limit) and bpftrace (the truth)"
+elif [[ ! -e /proc/pressure/memory ]]; then
+    skip "the kernel's pressure stall information is off (psi=0): reclaim is not marked"
+elif ! (cd "$TOOLS/reclaim_truth" && GOTOOLCHAIN=local "$GO_CMD" build -o "$WORK/reclaim_truth" .) 2>"$WORK/reclaim_build.err"; then
+    bad "reclaim_truth does not build: $(head -c 300 "$WORK/reclaim_build.err")"
+else
+    rport=$((PORT + 20))
+    # load SECONDS: 6 workers send requests one after the other.
+    load() { "$WORK/reclaim_truth" -addr "127.0.0.1:$rport" -load "${1}s" -c 6 >/dev/null; }
+
+    # Without a limit: nothing is reclaim.
+    spawn "$WORK/reclaim_truth" -addr "127.0.0.1:$rport" -truth "$WORK/rc_free.truth"
+    server=${_TRACKED[-1]}
+    sleep 0.5
+    start_agent "$WORK/rc_free.log" --kv --pid "$server" && {
+        load 5
+        sleep 1
+        stop_agent
+        total=$(grep -c '^req .*GET /work/' "$WORK/rc_free.log")
+        some=$(grep '^req ' "$WORK/rc_free.log" | grep -vc ' reclaim_ns=0 ')
+        (( total >= 300 && some == 0 )) \
+            && ok "with memory to spare, no request's time is reclaim ($total requests)" \
+            || bad "with memory to spare: $some of $total requests with reclaim"
+    }
+    stop_servers
+
+    # At the limit: 4 goroutines fill the group with negative dentries first.
+    SCOPE="blame-reclaim-$$.scope"
+    sudo -n systemd-run --quiet --scope --unit="$SCOPE" -p MemoryMax="$CG_MAX" -p MemorySwapMax=0 -- \
+        "$WORK/reclaim_truth" -addr "127.0.0.1:$rport" -mb 32 -neg 4 -dir "$WORK/neg" \
+        -truth "$WORK/rc_full.truth" >/dev/null 2>&1 &
+    sleep 1
+    server=$(pgrep -nx reclaim_truth)
+    cg="/sys/fs/cgroup$(sudo -n systemctl show -p ControlGroup --value "$SCOPE" 2>/dev/null)"
+    for _ in $(seq 120); do
+        (( $(cat "$cg/memory.current" 2>/dev/null || echo 0) >= CG_MAX * 95 / 100 )) && break
+        sleep 0.5
+    done
+    if [[ -z "$server" ]] || (( $(cat "$cg/memory.current" 2>/dev/null || echo 0) < CG_MAX * 95 / 100 )); then
+        bad "the group did not fill (server ${server:-not started}, $(( $(cat "$cg/memory.current" 2>/dev/null || echo 0) >> 20 )) MiB of $((CG_MAX >> 20)))"
+    else
+        sudo -n bpftrace "$TOOLS/reclaim_oracle.bt" "$server" >"$WORK/rc_full.oracle" 2>&1 &
+        BPFTRACE_JOB=$!
+        for _ in $(seq 300); do grep -q Attaching "$WORK/rc_full.oracle" && break; sleep 0.1; done
+        start_agent "$WORK/rc_full.log" --kv --pid "$server" && {
+            load 20
+            sleep 1
+            stop_agent
+            sudo -n kill -INT "$BPFTRACE_JOB" 2>/dev/null
+            wait "$BPFTRACE_JOB" 2>/dev/null
+            BPFTRACE_JOB=""
+            R=$(python3 "$WORKLOADS/reclaim_check.py" "$WORK/rc_full.truth" "$WORK/rc_full.oracle" "$WORK/rc_full.log")
+            rval() { tr ' ' '\n' <<<"$R" | sed -n "s/^$1=//p"; }
+            note "$R"
+            truth=$(rval truth_cpu_us) seen=$(rval reclaim_us) irq=$(rval irq_us)
+            # The tracepoints' time on a CPU has the interrupts in it; blame
+            # says those apart.
+            # Reclaim comes in stalls of the whole group, a second or more
+            # for every request then running: what is judged is its time.
+            if ! isnum "$truth" || (( $(rval with) < 5 || truth < 1000000 )); then
+                bad "too little reclaim on requests to judge (at least 1 s on 5): $R"
+            else
+                (( (seen + irq) * 100 >= truth * 90 && (seen + irq) * 100 <= truth * 110 )) \
+                    && ok "reclaim on a CPU is said to be reclaim: $((seen / 1000)) ms (+ $((irq / 1000)) ms interrupts) of $((truth / 1000)) ms by the kernel's tracepoints, $(rval with) requests" \
+                    || bad "reclaim on a CPU: blame $seen us (+ $irq us interrupts), tracepoints $truth us ($R)"
+                (( $(rval without_us) * 50 <= seen && $(rval over) == 0 && $(rval timed) * 100 >= $(rval requests) * 99 )) \
+                    && ok "and nowhere else: $(rval without_us) us on the $(( $(rval timed) - $(rval with) )) requests no reclaim ran in; never more than on_cpu" \
+                    || bad "reclaim where there was none, or more than on_cpu: $R"
+            fi
+        }
+    fi
+    sudo -n systemctl stop "$SCOPE" 2>/dev/null
+    SCOPE=""
+    sudo -n rm -rf "$WORK/neg"
 fi
 }
 

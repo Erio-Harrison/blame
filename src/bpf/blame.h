@@ -8,7 +8,7 @@
 #ifndef BLAME_H
 #define BLAME_H
 
-#define EVENT_VERSION 7
+#define EVENT_VERSION 8
 #define CGROUP_PATH_LEN 512
 /*
  * Run-queue histogram: 0-3 us one bucket each, then 4 linear buckets per power
@@ -389,6 +389,12 @@ struct request_event {
 	 */
 	u64 irq_ns;
 	u64 helper_irq_ns;
+	/*
+	 * Of cpu_ns (and helper_cpu_ns): inside a memory stall section, the
+	 * kernel reclaiming or compacting memory for the thread.
+	 */
+	u64 reclaim_ns;
+	u64 helper_reclaim_ns;
 };
 
 /* h2_headers_event.bits */
@@ -643,7 +649,7 @@ ASSERT_OFFSET(struct proc_cfg, grpc_id_off, 18);
 ASSERT_OFFSET(struct proc_cfg, rs_entries_ptr, 20);
 ASSERT_OFFSET(struct proc_cfg, rs_entries_len, 22);
 ASSERT_OFFSET(struct proc_cfg, go_bin, 24);
-ASSERT_LAYOUT(struct request_event, 560);
+ASSERT_LAYOUT(struct request_event, 576);
 ASSERT_OFFSET(struct request_event, req_id, 40);
 ASSERT_OFFSET(struct request_event, first_unit, 64);
 ASSERT_OFFSET(struct request_event, cpu_ns, 96);
@@ -668,6 +674,7 @@ ASSERT_OFFSET(struct request_event, parked_waker_disk_ns, 512);
 ASSERT_OFFSET(struct request_event, parked_waker_sleep_ns, 528);
 ASSERT_OFFSET(struct request_event, parked_waker_client_ns, 536);
 ASSERT_OFFSET(struct request_event, irq_ns, 544);
+ASSERT_OFFSET(struct request_event, reclaim_ns, 560);
 ASSERT_LAYOUT(struct h2_headers_event, 320);
 ASSERT_OFFSET(struct h2_headers_event, data, 64);
 ASSERT_LAYOUT(struct conn_closed_event, 48);

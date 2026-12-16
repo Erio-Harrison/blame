@@ -647,6 +647,8 @@ mod test_event {
             parked_waker_client_ns: 0,
             irq_ns: 0,
             helper_irq_ns: 0,
+            reclaim_ns: 0,
+            helper_reclaim_ns: 0,
             lport: 8080,
             rport: 51234,
             status: 200,

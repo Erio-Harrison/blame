@@ -1,0 +1,55 @@
+// What the kernel spent reclaiming memory for the threads of process $1, by
+// its own tracepoints: one line per reclaim,
+// R tid begin end on_cpu asleep waiting_for_a_cpu kind (ns, CLOCK_BOOTTIME;
+// kind 1 = the group's limit, 2 = the machine short of memory).
+tracepoint:vmscan:mm_vmscan_memcg_reclaim_begin
+/pid == $1/
+{
+	@rb[tid] = nsecs(boot); @on[tid] = nsecs(boot); @cpu[tid] = (uint64)0; @sl[tid] = (uint64)0; @rq[tid] = (uint64)0; @kind[tid] = 1;
+}
+
+tracepoint:vmscan:mm_vmscan_direct_reclaim_begin
+/pid == $1/
+{
+	@rb[tid] = nsecs(boot); @on[tid] = nsecs(boot); @cpu[tid] = (uint64)0; @sl[tid] = (uint64)0; @rq[tid] = (uint64)0; @kind[tid] = 2;
+}
+
+tracepoint:sched:sched_switch
+{
+	$p = args.prev_pid;
+	if (@rb[$p]) {
+		@cpu[$p] += nsecs(boot) - @on[$p];
+		@off[$p] = nsecs(boot);
+		@slept[$p] = (args.prev_state != 0 && args.prev_state != 256) ? 1 : 0;   // 256 = TASK_REPORT_MAX = preempted
+		@wk[$p] = 0;
+	}
+	$n = args.next_pid;
+	if (@rb[$n] && @off[$n]) {
+		if (@slept[$n]) {
+			$w = @wk[$n] ? @wk[$n] : nsecs(boot);
+			@sl[$n] += $w - @off[$n];
+			@rq[$n] += nsecs(boot) - $w;
+		} else {
+			@rq[$n] += nsecs(boot) - @off[$n];
+		}
+		@on[$n] = nsecs(boot); @off[$n] = 0;
+	}
+}
+
+tracepoint:sched:sched_waking
+/@rb[args.pid] && @off[args.pid]/
+{
+	@wk[args.pid] = nsecs(boot);
+}
+
+tracepoint:vmscan:mm_vmscan_memcg_reclaim_end,
+tracepoint:vmscan:mm_vmscan_direct_reclaim_end
+/@rb[tid]/
+{
+	@cpu[tid] += nsecs(boot) - @on[tid];
+	printf("R %d %llu %llu %llu %llu %llu %d\n", tid, @rb[tid], nsecs(boot), @cpu[tid], @sl[tid], @rq[tid], @kind[tid]);
+	delete(@rb[tid]); delete(@on[tid]); delete(@off[tid]); delete(@cpu[tid]);
+	delete(@sl[tid]); delete(@rq[tid]); delete(@kind[tid]); delete(@slept[tid]); delete(@wk[tid]);
+}
+
+END { clear(@rb); clear(@on); clear(@off); clear(@cpu); clear(@sl); clear(@rq); clear(@kind); clear(@slept); clear(@wk); }
