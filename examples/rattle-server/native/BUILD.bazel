@@ -1,0 +1,7 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+# The server in plain Rattle, with its proofs.
+rattle_binary(
+    name = "server",
+    deps = ["@rattle//library/std"],
+)
