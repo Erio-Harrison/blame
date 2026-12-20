@@ -13,8 +13,8 @@
 #   rustc                 dialect/, by rustc (the file is Rust too), to compare
 #
 # The two with proofs are built by Bazel (BAZEL, default bazel), which also
-# checks the proofs of the library below them: about 13 minutes and 8 GB of
-# memory the first time, seconds after that.
+# checks the proofs of the library below them: 6 to 13 minutes and close to
+# 8 GB of memory the first time, seconds after that.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 out=$1

@@ -1,7 +1,0 @@
-load("@rattle//bazel:rules.bzl", "rattle_binary")
-
-# The decoder in plain Rattle, with the fix of hyper 0.14.10 and its proof.
-rattle_binary(
-    name = "chunked",
-    deps = ["@rattle//library/std"],
-)

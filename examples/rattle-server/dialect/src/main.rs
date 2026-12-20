@@ -1,8 +1,9 @@
 // An HTTP/1.1 server in Rattle, one thread per connection: what blame tells
 // about a service in a language it has never heard of. The same file is Rust
 // (a `.rs` file is Rattle's Rust dialect), so `rustc` builds it too. In the
-// dialect a bad index or an overflow ends the program, as in Rust; ../native has
-// the server in plain Rattle, where each has a proof instead.
+// dialect a bad index or an overflow ends the whole program (in Rust, the
+// thread); ../native has the server in plain Rattle, where each has a proof
+// instead.
 //
 //   server -role front   -addr PORT -backend PORT -file PATH -log FILE
 //   server -role backend -addr PORT -log FILE
@@ -11,6 +12,7 @@
 //   GET  /compute   2 ms of computing
 //   GET  /lock      waits for a mutex, then computes 1 ms holding it
 //   POST /save      writes 16 KB to PATH and flushes it (fsync)
+//                   (its body may be chunked: the decoder is hyper's, see below)
 //   GET  /backend   asks the backend (GET /sleep) over a connection of its own
 // backend:
 //   GET  /sleep     sleeps 5 ms
@@ -135,12 +137,233 @@ fn header<'a>(head: &'a [u8], name: &[u8]) -> &'a [u8] {
     }
 }
 
+// The chunked body decoder of hyper 0.14.9 (src/proto/h1/decode.rs), as it was
+// before the fix for CVE-2021-32714: a chunk size of more than 16 hex digits
+// overflows `size`. The states, the matches and the arithmetic are hyper's; its
+// asynchronous reader is a slice and a position here, and its io::Error a text.
+// hyper is Copyright (c) 2014-2021 Sean McArthur, under the MIT licence in
+// ../../LICENSE-hyper. Not for use: ../../native has it with the fix.
+
+#[derive(Clone, Copy, PartialEq)]
+enum ChunkedState {
+    Size,
+    SizeLws,
+    Extension,
+    SizeLf,
+    Body,
+    BodyCr,
+    BodyLf,
+    Trailer,
+    TrailerLf,
+    EndCr,
+    EndLf,
+    End,
+}
+
+const EOF: &str = "unexpected EOF during chunk size line";
+
+fn byte(input: &[u8], at: &mut usize) -> Option<u8> {
+    if *at < input.len() {
+        let b = input[*at];
+        *at += 1;
+        Some(b)
+    } else {
+        None
+    }
+}
+
+fn read_size(input: &[u8], at: &mut usize, size: &mut u64) -> Result<ChunkedState, &'static str> {
+    let radix = 16;
+    let b = match byte(input, at) {
+        Some(b) => b,
+        None => return Err(EOF),
+    };
+    match b {
+        b'0'..=b'9' => {
+            *size *= radix;
+            *size += (b - b'0') as u64;
+        }
+        b'a'..=b'f' => {
+            *size *= radix;
+            *size += (b + 10 - b'a') as u64;
+        }
+        b'A'..=b'F' => {
+            *size *= radix;
+            *size += (b + 10 - b'A') as u64;
+        }
+        b'\t' | b' ' => return Ok(ChunkedState::SizeLws),
+        b';' => return Ok(ChunkedState::Extension),
+        b'\r' => return Ok(ChunkedState::SizeLf),
+        _ => return Err("Invalid chunk size line: Invalid Size"),
+    }
+    Ok(ChunkedState::Size)
+}
+
+fn read_size_lws(input: &[u8], at: &mut usize) -> Result<ChunkedState, &'static str> {
+    match byte(input, at) {
+        None => Err(EOF),
+        Some(b'\t') | Some(b' ') => Ok(ChunkedState::SizeLws),
+        Some(b';') => Ok(ChunkedState::Extension),
+        Some(b'\r') => Ok(ChunkedState::SizeLf),
+        Some(_) => Err("Invalid chunk size linear white space"),
+    }
+}
+
+fn read_extension(input: &[u8], at: &mut usize) -> Result<ChunkedState, &'static str> {
+    match byte(input, at) {
+        None => Err(EOF),
+        Some(b'\r') => Ok(ChunkedState::SizeLf),
+        Some(_) => Ok(ChunkedState::Extension),
+    }
+}
+
+fn read_size_lf(input: &[u8], at: &mut usize, size: u64) -> Result<ChunkedState, &'static str> {
+    match byte(input, at) {
+        None => Err(EOF),
+        Some(b'\n') => {
+            if size == 0 {
+                Ok(ChunkedState::EndCr)
+            } else {
+                Ok(ChunkedState::Body)
+            }
+        }
+        Some(_) => Err("Invalid chunk size LF"),
+    }
+}
+
+fn read_body(
+    input: &[u8],
+    at: &mut usize,
+    rem: &mut u64,
+    body: &mut Vec<u8>,
+) -> Result<ChunkedState, &'static str> {
+    // cap remaining bytes at the max capacity of usize
+    let rem_cap = if *rem > usize::MAX as u64 { usize::MAX } else { *rem as usize };
+
+    let to_read = rem_cap;
+    let left = input.len() - *at;
+    let count = if to_read < left { to_read } else { left };
+
+    if count == 0 {
+        *rem = 0;
+        return Err("end of file before message length reached");
+    }
+    body.extend_from_slice(&input[*at..*at + count]);
+    *at += count;
+    *rem -= count as u64;
+
+    if *rem > 0 {
+        Ok(ChunkedState::Body)
+    } else {
+        Ok(ChunkedState::BodyCr)
+    }
+}
+
+fn read_body_cr(input: &[u8], at: &mut usize) -> Result<ChunkedState, &'static str> {
+    match byte(input, at) {
+        None => Err(EOF),
+        Some(b'\r') => Ok(ChunkedState::BodyLf),
+        Some(_) => Err("Invalid chunk body CR"),
+    }
+}
+
+fn read_body_lf(input: &[u8], at: &mut usize) -> Result<ChunkedState, &'static str> {
+    match byte(input, at) {
+        None => Err(EOF),
+        Some(b'\n') => Ok(ChunkedState::Size),
+        Some(_) => Err("Invalid chunk body LF"),
+    }
+}
+
+fn read_trailer(input: &[u8], at: &mut usize) -> Result<ChunkedState, &'static str> {
+    match byte(input, at) {
+        None => Err(EOF),
+        Some(b'\r') => Ok(ChunkedState::TrailerLf),
+        Some(_) => Ok(ChunkedState::Trailer),
+    }
+}
+
+fn read_trailer_lf(input: &[u8], at: &mut usize) -> Result<ChunkedState, &'static str> {
+    match byte(input, at) {
+        None => Err(EOF),
+        Some(b'\n') => Ok(ChunkedState::EndCr),
+        Some(_) => Err("Invalid trailer end LF"),
+    }
+}
+
+fn read_end_cr(input: &[u8], at: &mut usize) -> Result<ChunkedState, &'static str> {
+    match byte(input, at) {
+        None => Err(EOF),
+        Some(b'\r') => Ok(ChunkedState::EndLf),
+        Some(_) => Ok(ChunkedState::Trailer),
+    }
+}
+
+fn read_end_lf(input: &[u8], at: &mut usize) -> Result<ChunkedState, &'static str> {
+    match byte(input, at) {
+        None => Err(EOF),
+        Some(b'\n') => Ok(ChunkedState::End),
+        Some(_) => Err("Invalid chunk end LF"),
+    }
+}
+
+fn step(
+    state: ChunkedState,
+    input: &[u8],
+    at: &mut usize,
+    size: &mut u64,
+    body: &mut Vec<u8>,
+) -> Result<ChunkedState, &'static str> {
+    match state {
+        ChunkedState::Size => read_size(input, at, size),
+        ChunkedState::SizeLws => read_size_lws(input, at),
+        ChunkedState::Extension => read_extension(input, at),
+        ChunkedState::SizeLf => read_size_lf(input, at, *size),
+        ChunkedState::Body => read_body(input, at, size, body),
+        ChunkedState::BodyCr => read_body_cr(input, at),
+        ChunkedState::BodyLf => read_body_lf(input, at),
+        ChunkedState::Trailer => read_trailer(input, at),
+        ChunkedState::TrailerLf => read_trailer_lf(input, at),
+        ChunkedState::EndCr => read_end_cr(input, at),
+        ChunkedState::EndLf => read_end_lf(input, at),
+        ChunkedState::End => Ok(ChunkedState::End),
+    }
+}
+
+/// Decodes a chunked body that starts at `from` in `pending`, reading more of the stream as the decoder comes
+/// to the end of what is there. Returns where the body ends; None if the body is wrong or the stream ends in it.
+fn read_chunked(stream: &mut TcpStream, pending: &mut Vec<u8>, from: usize) -> Option<usize> {
+    let mut chunk = [0u8; 4096];
+    let mut state = ChunkedState::Size;
+    let mut size = 0u64;
+    let mut at = from;
+    let mut body: Vec<u8> = Vec::new();
+    while state != ChunkedState::End {
+        if at >= pending.len() {
+            // hyper's reader would wait here; an end of the stream is left for the decoder to refuse.
+            let n = stream.read(&mut chunk).unwrap_or(0);
+            pending.extend_from_slice(&chunk[..n]);
+        }
+        match step(state, pending, &mut at, &mut size, &mut body) {
+            Ok(next) => state = next,
+            Err(_) => return None,
+        }
+    }
+    Some(at)
+}
+
 /// Reads one message with its body into `pending`, and returns its head. None at the end of the stream.
 fn read_message(stream: &mut TcpStream, pending: &mut Vec<u8>) -> Option<Vec<u8>> {
     let mut chunk = [0u8; 4096];
     loop {
         if let Some(end) = find(pending, b"\r\n\r\n") {
             let head: Vec<u8> = pending[..end + 4].to_vec();
+            if find(header(&head, b"Transfer-Encoding:"), b"chunked").is_some() {
+                let at = read_chunked(stream, pending, end + 4)?;
+                let rest: Vec<u8> = pending[at..].to_vec();
+                *pending = rest;
+                return Some(head);
+            }
             let length = number(header(&head, b"Content-Length:")) as usize;
             while pending.len() < end + 4 + length {
                 let n = stream.read(&mut chunk).unwrap_or(0);
