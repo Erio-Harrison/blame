@@ -268,7 +268,10 @@ static __always_inline void http_line_byte(struct http_run *x, u8 ch)
 		/* "HTTP/1.1 200": the status is bytes 9 to 11. */
 		if (h->lpos >= 9 && h->lpos <= 11 && ch >= '0' && ch <= '9')
 			h->status = h->status * 10 + (ch - '0');
-	} else if (h->lsp < 2) {
+	} else if (h->lsp < 2 &&
+		   /* Spaces after the method are one separator. */
+		   !(ch == ' ' && h->lsp == 1 && h->line_len &&
+		     x->cur_line[(h->line_len - 1) & (REQ_LINE_LEN - 1)] == ' ')) {
 		/* Method and path; the query string and the version are left out. */
 		if (ch == ' ')
 			h->lsp++;
