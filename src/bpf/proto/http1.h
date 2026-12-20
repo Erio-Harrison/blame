@@ -352,6 +352,44 @@ static __always_inline void http_trace_byte(struct http_run *x, u8 ch)
 	h->tpos++;
 }
 
+/*
+ * One byte of a Transfer-Encoding value. The body is chunked only when the
+ * last coding of the list is "chunked": not for "chunked, gzip", "chunked1"
+ * or "chunked,", and a response with any of these runs to the close. The
+ * lines of a repeated header are one list. tpos holds the bytes of
+ * "chunked" the current coding has matched; TE_OTHER, a coding that is not
+ * it; TE_AFTER, blanks after one that may be.
+ */
+#define TE_AFTER 0x40
+#define TE_OTHER 0x80
+static __always_inline void http_encoding_byte(struct http_dir *h, u8 ch)
+{
+	u8 lc = http_lower(ch), p = h->tpos;
+
+	if (ch == ',') {
+		/* The next coding: until it is seen, the last is not "chunked". */
+		h->tpos = 0;
+		h->flags &= ~HF_CHUNKED;
+		return;
+	}
+	if (ch == ' ' || ch == '\t' || ch == '\r') {
+		if (p && !(p & TE_OTHER))
+			h->tpos = p | TE_AFTER;
+		return;
+	}
+	if (p == 0)
+		p = lc == 'c' ? 1 : TE_OTHER;
+	else if (!(p & (TE_AFTER | TE_OTHER)) && p < 7 && HTTP_CHUNKED[p & 7] == lc)
+		p++;
+	else
+		p = TE_OTHER;
+	h->tpos = p;
+	if (p == 7)
+		h->flags |= HF_CHUNKED;
+	else
+		h->flags &= ~HF_CHUNKED;
+}
+
 static __always_inline void http_byte(struct http_run *x, u8 ch)
 {
 	struct http_dir *h = &x->h;
@@ -434,15 +472,7 @@ static __always_inline void http_byte(struct http_run *x, u8 ch)
 		} else if (h->hk == HK_TRACE) {
 			http_trace_byte(x, ch);
 		} else if (h->hk == HK_ENCODING) {
-			u8 lc = http_lower(ch);
-
-			if (h->tpos < 7 && HTTP_CHUNKED[h->tpos & 7] == lc) {
-				h->tpos++;
-				if (h->tpos == 7)
-					h->flags |= HF_CHUNKED;
-			} else {
-				h->tpos = (lc == 'c') ? 1 : 0;
-			}
+			http_encoding_byte(h, ch);
 		}
 		return;
 	case HS_HEND:
