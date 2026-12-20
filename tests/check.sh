@@ -3,7 +3,8 @@
 # root, eBPF and a kernel to try them on.
 #
 #   tests/check.sh          fast: fmt, clippy, unit tests (no root needed)
-#   tests/check.sh --full   also builds the release binary and runs the
+#   tests/check.sh --full   also builds the release binary, fuzzes the
+#                           protocol parsers (tests/fuzz) and runs the
 #                           acceptance scenarios (they use sudo themselves)
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -30,6 +31,8 @@ if [[ "${1:-}" == "--full" ]]; then
     # Every scenario runs, so one failure does not hide the others. They run
     # one after another: each stops the agents it started when it is done.
     failed=()
+    step "tests/fuzz/run.sh 30"
+    tests/fuzz/run.sh 30 || failed+=("tests/fuzz/run.sh")
     for s in tests/scenarios/requests_acceptance.sh tests/scenarios/cpu_wait.sh \
              tests/scenarios/lifetime_acceptance.sh tests/scenarios/core_acceptance.sh; do
         step "$s"

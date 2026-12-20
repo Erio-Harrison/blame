@@ -1,0 +1,20 @@
+[package]
+name = "hpack-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+fluke-hpack = "0.3.1"
+
+[[bin]]
+name = "hpack"
+path = "fuzz_targets/hpack.rs"
+
+[profile.release]
+debug = true
+overflow-checks = true
+debug-assertions = true
