@@ -45,6 +45,9 @@ enum http_state {
 #define HF_LENGTH 1
 #define HF_CHUNKED 2
 
+/* A length whose next digit could overflow http_dir.num is no length a body has: the message is given up. */
+#define HTTP_NUM_FULL(n) ((n) >> 56)
+
 /* Header names looked for: bits of http_dir.cand, values of http_dir.hk. */
 #define HK_LENGTH 1
 #define HK_ENCODING 2
@@ -423,6 +426,10 @@ static __always_inline void http_byte(struct http_run *x, u8 ch)
 			return;
 		}
 		if (h->hk == HK_LENGTH && ch >= '0' && ch <= '9') {
+			if (HTTP_NUM_FULL(h->num)) {
+				http_lost(x);
+				return;
+			}
 			h->num = h->num * 10 + (ch - '0');
 		} else if (h->hk == HK_TRACE) {
 			http_trace_byte(x, ch);
@@ -448,6 +455,10 @@ static __always_inline void http_byte(struct http_run *x, u8 ch)
 		int v = http_hex(ch);
 
 		if (v >= 0) {
+			if (HTTP_NUM_FULL(h->num)) {
+				http_lost(x);
+				return;
+			}
 			h->num = h->num * 16 + v;
 			return;
 		}
