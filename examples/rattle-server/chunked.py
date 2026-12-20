@@ -4,10 +4,9 @@
     examples/rattle-server/build.sh /tmp/server
     examples/rattle-server/chunked.py /tmp/server
 
-The first is an honest POST /save of one chunk of 3 bytes. The second is the
-one of hyper's test for CVE-2021-32714: its chunk says it is
-0xf0000000000000003 bytes long, and after 3 bytes and the last chunk comes the
-text of a GET /compute. Two answers to it mean that text was served as a
+The first is an honest POST /save of one chunk of 3 bytes. The second has a
+chunk with the size of hyper's test for CVE-2021-32714, 0xf0000000000000003
+bytes, and after 3 bytes and the last chunk comes the text of a GET /compute. Two answers to it mean that text was served as a
 second request. Uses ports 9451 and 9452.
 """
 import re

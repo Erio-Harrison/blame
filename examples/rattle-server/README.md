@@ -62,9 +62,9 @@ the three additions: after a product that fits, 15 more fits too. `native/` has
 what hyper did in 0.14.10, `checked_mul` and `checked_add` and an error for a
 size that does not fit.
 
-[`chunked.py`](chunked.py) sends a server the request of hyper's own test for
-the fix: a chunk that says it is `f0000000000000003` bytes long, 3 bytes, the
-last chunk, and then the text of a `GET /compute`. (The load below sends no
+[`chunked.py`](chunked.py) sends a server a chunk with the size of hyper's own
+test for the fix, `f0000000000000003`, then 3 bytes, the last chunk, and the
+text of a `GET /compute`. (The load below sends no
 chunked body, so blame's figures are of the rest of the server.)
 
 | build | what it did |
@@ -79,6 +79,11 @@ overflow is safe. The wrong length is gone, and the service with it. The
 dialect asks what plain Rattle asked once a function says it must not panic
 (`#[never_panics]`), which a `.rs` file may not say: the file has to be a `.rt`
 one that begins `#![dialect(Rust)]`.
+
+blame reads the same sizes to find where a request ends, and added them up the
+same way: sent that request, it counted the text after the body as a request
+the `native/` server never served. It now gives such a message up and counts it
+(`req_parse_desync`).
 
 Neither server is proved to decode a chunked body correctly. Each goal was
 about a product, and none about HTTP: a 400 would be the right answer to that
