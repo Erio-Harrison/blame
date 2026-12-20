@@ -1,0 +1,7 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+# The decoder in Rattle's Rust dialect, as hyper 0.14.9 had it, with its proof.
+rattle_binary(
+    name = "chunked",
+    deps = ["@rattle//library/std"],
+)

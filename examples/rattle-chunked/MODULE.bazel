@@ -1,0 +1,3 @@
+"""The decoder as a Bazel module, for a build with proofs. build.sh says where Rattle's checkout is."""
+
+bazel_dep(name = "rattle")
