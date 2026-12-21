@@ -4,7 +4,8 @@
 #   tests/fuzz/run.sh [SECONDS] [TARGET...]
 #
 # Each target first replays every seed (the seeds that once failed are
-# regression tests), then fuzzes for SECONDS (default 30; 0 = replay only).
+# regression tests), and those of seeds/TARGET-giveup, which blame must give
+# up; then it fuzzes for SECONDS (default 30; 0 = replay only).
 # Targets: h1req h1resp h2 hpack (default: all).
 #
 #   h1req   src/bpf/proto/http1.h, requests, against llhttp
@@ -84,6 +85,13 @@ for t in "${targets[@]}"; do
     if ! (cd "$work/out" && H1_DIFF=1 "$build/$t" "$here/seeds/$t"/* >"$log" 2>&1); then
         echo "a seed fails: see $log"
         grep -E 'MISMATCH|blame:|ref:|panicked' "$log" | head -6 || true
+        failed+=("$t")
+        continue
+    fi
+    if [[ -d $here/seeds/$t-giveup ]] && ! (cd "$work/out" && H1_DIFF=1 H1_EXPECT_GIVEUP=1 \
+            "$build/$t" "$here/seeds/$t-giveup"/* >"$log" 2>&1); then
+        echo "a seed blame must give up is not given up: see $log"
+        grep -E '^Running|MISMATCH' "$log" | grep -B1 MISMATCH | head -4 || true
         failed+=("$t")
         continue
     fi

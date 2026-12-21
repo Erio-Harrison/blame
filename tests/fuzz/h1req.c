@@ -400,6 +400,11 @@ int LLVMFuzzerTestOneInput(const u8 *in, size_t n)
 
 	blame_run(data, len, cuts, ncuts, segcuts, nseg_cuts, &B);
 	blame_run(data, len, cuts, 0, segcuts, 0, &B1);
+	/* A seed of seeds/<target>-giveup: blame must give it up. */
+	if (getenv("H1_EXPECT_GIVEUP") && !B.gave_up) {
+		fprintf(stderr, "MISMATCH blame did not give up\n");
+		abort();
+	}
 	err = ref_run(data, len, &R);
 
 	/* Cut-invariance: when neither run gave up, cutting changes nothing. */
@@ -418,6 +423,9 @@ int LLVMFuzzerTestOneInput(const u8 *in, size_t n)
 
 	if (getenv("H1_DIFF") == NULL)
 		return 0;
+	/* Exploring: blame gave up on a stream llhttp took whole. */
+	if (getenv("H1_GAVEUP") && B.gave_up && err == -1)
+		report("gave-up-on-valid", 0, data, len);
 	if (B.gave_up || err == -2)
 		return 0;
 	if (err >= 0) {

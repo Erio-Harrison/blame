@@ -33,6 +33,8 @@ enum http_state {
 	HS_CHUNK_SIZE,
 	HS_CHUNK_EXT,
 	HS_CHUNK_DATA,
+	/* The CRLF after a chunk's data. */
+	HS_CHUNK_END,
 	HS_TRAILER,
 	HS_BODY,
 	/* A response with no length: it ends when the connection closes. */
@@ -44,9 +46,25 @@ enum http_state {
 
 #define HF_LENGTH 1
 #define HF_CHUNKED 2
+/* A Transfer-Encoding header, chunked or not. */
+#define HF_ENCODING 4
 
 /* A length whose next digit could overflow http_dir.num is no length a body has: the message is given up. */
 #define HTTP_NUM_FULL(n) ((n) >> 56)
+
+/* http_dir.tpos while a Content-Length value is read. */
+#define CL_NONE 0
+#define CL_DIGITS 1
+#define CL_AFTER 2
+
+/* http_dir.npos while a chunk-size line is read: what has been seen. */
+#define CS_DIGITS 1
+#define CS_BLANK 2
+#define CS_CR 4
+
+/* http_dir.npos in the trailer section: the line has bytes; a CR was seen. */
+#define TR_LINE 1
+#define TR_CR 2
 
 /* Header names looked for: bits of http_dir.cand, values of http_dir.hk. */
 #define HK_LENGTH 1
@@ -200,9 +218,15 @@ static __always_inline void http_headers_done(struct http_run *x)
 			http_message_done(x);
 			return;
 		}
+		/* Both a length and a coding: the message is given up. */
+		if ((h->flags & HF_LENGTH) && (h->flags & HF_ENCODING)) {
+			http_lost(x);
+			return;
+		}
 		if (h->flags & HF_CHUNKED) {
 			h->st = HS_CHUNK_SIZE;
 			h->num = 0;
+			h->npos = 0;
 		} else if (!(h->flags & HF_LENGTH)) {
 			h->st = HS_BODY_EOF;
 		} else if (h->num == 0) {
@@ -213,9 +237,18 @@ static __always_inline void http_headers_done(struct http_run *x)
 		}
 		return;
 	}
+	/*
+	 * A request with both a length and a coding, or with a coding that is
+	 * not chunked, is given up.
+	 */
+	if ((h->flags & HF_ENCODING) && ((h->flags & HF_LENGTH) || !(h->flags & HF_CHUNKED))) {
+		http_lost(x);
+		return;
+	}
 	if (h->flags & HF_CHUNKED) {
 		h->st = HS_CHUNK_SIZE;
 		h->num = 0;
+		h->npos = 0;
 	} else if ((h->flags & HF_LENGTH) && h->num) {
 		h->remain = h->num;
 		h->st = HS_BODY;
@@ -434,9 +467,16 @@ static __always_inline void http_byte(struct http_run *x, u8 ch)
 				h->trace_nonzero = 0;
 			}
 			if (h->hk == HK_LENGTH) {
+				/* A second length: the message is given up. */
+				if (h->flags & HF_LENGTH) {
+					http_lost(x);
+					return;
+				}
 				h->num = 0;
 				h->flags |= HF_LENGTH;
 			}
+			if (h->hk == HK_ENCODING)
+				h->flags |= HF_ENCODING;
 			h->tpos = 0;
 			h->st = HS_HVAL;
 			return;
@@ -444,6 +484,14 @@ static __always_inline void http_byte(struct http_run *x, u8 ch)
 		if (ch == '\n') {
 			h->npos = 0;
 			h->cand = HK_ALL;
+			return;
+		}
+		/*
+		 * A blank in a name, or at the start of a line that continues the
+		 * one before: the message is given up.
+		 */
+		if (ch == ' ' || ch == '\t') {
+			http_lost(x);
 			return;
 		}
 		{
@@ -461,17 +509,32 @@ static __always_inline void http_byte(struct http_run *x, u8 ch)
 		return;
 	case HS_HVAL:
 		if (ch == '\n') {
+			/* A length with no digits: the message is given up. */
+			if (h->hk == HK_LENGTH && h->tpos == CL_NONE) {
+				http_lost(x);
+				return;
+			}
 			h->st = HS_HNAME;
 			h->npos = 0;
 			h->cand = HK_ALL;
 			return;
 		}
-		if (h->hk == HK_LENGTH && ch >= '0' && ch <= '9') {
-			if (HTTP_NUM_FULL(h->num)) {
+		if (h->hk == HK_LENGTH) {
+			/* Digits, with blanks only around them; anything else gives the message up. */
+			if (ch >= '0' && ch <= '9') {
+				if (h->tpos == CL_AFTER || HTTP_NUM_FULL(h->num)) {
+					http_lost(x);
+					return;
+				}
+				h->num = h->num * 10 + (ch - '0');
+				h->tpos = CL_DIGITS;
+			} else if (ch == ' ' || ch == '\t' || ch == '\r') {
+				if (h->tpos == CL_DIGITS)
+					h->tpos = CL_AFTER;
+			} else {
 				http_lost(x);
 				return;
 			}
-			h->num = h->num * 10 + (ch - '0');
 		} else if (h->hk == HK_TRACE) {
 			http_trace_byte(x, ch);
 		} else if (h->hk == HK_ENCODING) {
@@ -482,51 +545,101 @@ static __always_inline void http_byte(struct http_run *x, u8 ch)
 		if (ch == '\n')
 			http_headers_done(x);
 		else
-			h->st = HS_HNAME;
+			http_lost(x);
 		return;
 	case HS_CHUNK_SIZE: {
+		/*
+		 * Hex digits, then blanks, a ';' that starts an extension, or
+		 * the end of the line. npos: CS_DIGITS, CS_BLANK, CS_CR seen.
+		 */
 		int v = http_hex(ch);
 
-		if (v >= 0) {
+		if (v >= 0 && !(h->npos & (CS_BLANK | CS_CR))) {
 			if (HTTP_NUM_FULL(h->num)) {
 				http_lost(x);
 				return;
 			}
 			h->num = h->num * 16 + v;
+			h->npos |= CS_DIGITS;
 			return;
 		}
-		if (ch == ';') {
+		if (!(h->npos & CS_DIGITS)) {
+			http_lost(x);
+			return;
+		}
+		if ((ch == ' ' || ch == '\t') && !(h->npos & CS_CR)) {
+			h->npos |= CS_BLANK;
+			return;
+		}
+		if (ch == ';' && !(h->npos & CS_CR)) {
 			h->st = HS_CHUNK_EXT;
 			return;
 		}
-		if (ch != '\n')
+		if (ch != '\r' && ch != '\n') {
+			http_lost(x);
 			return;
+		}
 	}
 		/* fallthrough */
 	case HS_CHUNK_EXT:
-		if (ch != '\n')
+		/* The line ends with CRLF; a CR or LF alone and it is given up. */
+		if (h->npos & CS_CR) {
+			if (ch != '\n') {
+				http_lost(x);
+				return;
+			}
+		} else if (ch == '\r') {
+			h->npos |= CS_CR;
 			return;
+		} else if (ch == '\n') {
+			http_lost(x);
+			return;
+		} else {
+			return;
+		}
 		if (h->num == 0) {
 			h->st = HS_TRAILER;
 			h->npos = 0;
 			return;
 		}
-		/* The data and the CRLF after it. */
-		h->remain = h->num + 2;
+		h->remain = h->num;
 		h->st = HS_CHUNK_DATA;
 		return;
+	case HS_CHUNK_END:
+		/* CRLF; anything else gives the message up. */
+		if (ch == '\r' && !h->npos) {
+			h->npos = 1;
+		} else if (ch == '\n' && h->npos) {
+			h->st = HS_CHUNK_SIZE;
+			h->num = 0;
+			h->npos = 0;
+		} else {
+			http_lost(x);
+		}
+		return;
 	case HS_TRAILER:
-		if (ch == '\r')
-			return;
-		if (ch == '\n') {
-			if (h->npos == 0) {
+		/* Lines that end with CRLF, up to an empty one. npos: TR_LINE, TR_CR. */
+		if (h->npos & TR_CR) {
+			if (ch != '\n') {
+				http_lost(x);
+				return;
+			}
+			if (!(h->npos & TR_LINE)) {
 				http_message_done(x);
 				return;
 			}
 			h->npos = 0;
 			return;
 		}
-		h->npos = 1;
+		if (ch == '\r') {
+			h->npos |= TR_CR;
+			return;
+		}
+		if (ch == '\n') {
+			http_lost(x);
+			return;
+		}
+		h->npos |= TR_LINE;
 		return;
 	}
 }
@@ -565,8 +678,8 @@ static long http_step(u32 i, void *ctx)
 			if (h->st == HS_BODY) {
 				http_message_done(x);
 			} else {
-				h->st = HS_CHUNK_SIZE;
-				h->num = 0;
+				h->st = HS_CHUNK_END;
+				h->npos = 0;
 			}
 		}
 		return 0;

@@ -215,6 +215,11 @@ int LLVMFuzzerTestOneInput(const u8 *in, size_t n)
 		}
 	blame_run(data, len, cuts, ncuts, &B);
 	blame_run(data, len, cuts, 0, &B1);
+	/* A seed of seeds/<target>-giveup: blame must give it up. */
+	if (getenv("H1_EXPECT_GIVEUP") && !B.gave_up) {
+		fprintf(stderr, "MISMATCH blame did not give up\n");
+		abort();
+	}
 	err = ref_run(data, len, &R);
 
 	if (!B.gave_up && !B1.gave_up && len <= HTTP_STEPS) {
@@ -224,6 +229,9 @@ int LLVMFuzzerTestOneInput(const u8 *in, size_t n)
 			if (B.status[i] != B1.status[i])
 				report("cut-status", i, data, len);
 	}
+	/* Exploring: blame gave up on a stream llhttp took whole. */
+	if (getenv("H1_GAVEUP") && B.gave_up && err == -1)
+		report("gave-up-on-valid", 0, data, len);
 	if (!getenv("H1_DIFF") || B.gave_up || err == -2 || B.opaque || ref_odd_interim)
 		return 0;
 	if (err >= 0) {
