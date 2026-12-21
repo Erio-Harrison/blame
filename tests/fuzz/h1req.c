@@ -10,7 +10,10 @@
  *   - requests started == llhttp messages begun (before any llhttp error)
  *   - each request's line == method + " " + path up to '?' (64 bytes)
  *   - each request's trace id == the reference rule's
- * Also: blame's result does not depend on how the bytes were cut (mode 2).
+ * Also: blame's result does not depend on how the bytes were cut (mode 2);
+ * and with the end of each call not seen (byte 0's top 3 bits: from which
+ * fraction of the call's last buffer), it is the same when all of those bytes
+ * are body, and given up when one is not.
  */
 #include <stdint.h>
 #include <stdbool.h>
@@ -47,6 +50,44 @@ struct result {
 };
 
 /* ---------- blame side ---------- */
+
+/*
+ * Bytes not seen. A run with `rec` set marks in `in_body` the stream bytes
+ * the parser passed as body without reading them. A run with `hole` set gives
+ * the end of each call as a buffer that is not seen, from that fraction (of
+ * 256) of the call's last buffer on; `hole_bad` says some byte of those was
+ * not marked.
+ */
+#define MAXLEN 65536
+static u8 in_body[MAXLEN];
+static int rec, hole, hole_bad;
+
+static bool body_state(u8 st)
+{
+	return st == HS_BODY || st == HS_CHUNK_DATA || st == HS_BODY_EOF;
+}
+
+/* The end of a call's last buffer, from `hole` on, as one more buffer not seen. */
+static void put_hole(struct http_run *x, size_t end)
+{
+	u32 last = x->nseg - 1;
+	u64 keep = x->seg_len[last] * hole / 256;
+	size_t from = end - (x->seg_len[last] - keep);
+
+	if (!hole || from == end || (!keep && !last))
+		return; /* nothing left out, or the first buffer, which is always seen */
+	if (keep && last + 1 < HTTP_SEGS) {
+		x->seg_base[last + 1] = 0;
+		x->seg_len[last + 1] = x->seg_len[last] - keep;
+		x->seg_len[last] = keep;
+		x->nseg++;
+	} else {
+		from = end - x->seg_len[last];
+		x->seg_base[last] = 0;
+	}
+	for (size_t i = from; i < end && i < MAXLEN; i++)
+		hole_bad |= !in_body[i];
+}
 
 static void blame_run(const u8 *data, size_t len, const size_t *cuts, int ncuts,
 		      const int *segcuts, int nseg_cuts, struct result *r)
@@ -106,9 +147,10 @@ static void blame_run(const u8 *data, size_t len, const size_t *cuts, int ncuts,
 			ns++;
 			x->nseg = ns;
 		}
+		put_hole(x, end);
 		if (x->h.st == HS_LINE)
 			memcpy(x->cur_line, rx_line, REQ_LINE_LEN);
-		if (x->h.st == HS_UNSYNC && x->nseg && x->seg_len[0] >= 4) {
+		if (x->h.st == HS_UNSYNC && x->nseg && x->seg_len[0] >= 4 && x->seg_base[0]) {
 			u32 word;
 			memcpy(&word, (void *)(uintptr_t)x->seg_base[0], 4);
 			if (http_method(word))
@@ -124,8 +166,18 @@ static void blame_run(const u8 *data, size_t len, const size_t *cuts, int ncuts,
 				for (u32 s = 0; s < x->si && s < x->nseg; s++)
 					off += x->seg_len[s];
 				off += x->so;
-				if (http_step(i, &ctx))
-					break;
+				{
+					u8 st = x->h.st;
+					u32 si = x->si;
+					u64 so = x->so;
+					long stop = http_step(i, &ctx);
+
+					if (rec && body_state(st) && x->si == si)
+						for (u64 k = so; k < x->so && off + (k - so) < MAXLEN; k++)
+							in_body[off + (k - so)] = 1;
+					if (stop)
+						break;
+				}
 				if (x->nstart != prev_nstart) {
 					if (pushed_before + x->nstart - 1 < MAXREQ)
 						r->start_off[pushed_before + x->nstart - 1] = off;
@@ -332,7 +384,7 @@ static long ref_run(const u8 *data, size_t len, struct result *r)
 
 /* ---------- the check ---------- */
 
-static struct result B, B1, R;
+static struct result B, B1, R, U;
 
 static void report(const char *what, int i, const u8 *data, size_t len)
 {
@@ -398,8 +450,33 @@ int LLVMFuzzerTestOneInput(const u8 *in, size_t n)
 			segcuts[j - 1] = t;
 		}
 
+	memset(in_body, 0, len < MAXLEN ? len : MAXLEN);
+	rec = 1;
 	blame_run(data, len, cuts, ncuts, segcuts, nseg_cuts, &B);
+	rec = 0;
 	blame_run(data, len, cuts, 0, segcuts, 0, &B1);
+	/* The same calls with their ends not seen. */
+	hole = (in[0] >> 5) * 32;
+	if (hole && !B.gave_up && len + 16 <= HTTP_STEPS) {
+		hole_bad = 0;
+		blame_run(data, len, cuts, ncuts, segcuts, nseg_cuts, &U);
+		hole = 0;
+		if (hole_bad != U.gave_up)
+			report(hole_bad ? "unseen-not-given-up" : "unseen-given-up", 0, data, len);
+		if (!hole_bad) {
+			if (U.nreq != B.nreq)
+				report("unseen-count", 0, data, len);
+			for (int i = 0; i < B.nreq && i < REQ_QUEUE; i++) {
+				if (B.has_line[i] != U.has_line[i] ||
+				    (B.has_line[i] && strcmp(B.line[i], U.line[i])))
+					report("unseen-line", i, data, len);
+				if (B.has_trace[i] != U.has_trace[i] ||
+				    (B.has_trace[i] && memcmp(B.trace[i], U.trace[i], 16)))
+					report("unseen-trace", i, data, len);
+			}
+		}
+	}
+	hole = 0;
 	/* A seed of seeds/<target>-giveup: blame must give it up. */
 	if (getenv("H1_EXPECT_GIVEUP") && !B.gave_up) {
 		fprintf(stderr, "MISMATCH blame did not give up\n");

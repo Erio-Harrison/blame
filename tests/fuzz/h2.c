@@ -1,20 +1,35 @@
 /*
  * Fuzz blame's HTTP/2 frame parser (src/bpf/proto/http2.h, unchanged) with
- * the per-call driver of src/bpf/request/http2.h (h2_call / h2_round)
- * copied here, against a plain frame walker.
+ * the per-call driver of src/bpf/request/http2.h (h2_sync, h2_call,
+ * h2_round) copied here, against a plain frame walker.
  *
- * Input: byte 0: bit 0 direction (0 = client's bytes, after the preface;
- * 1 = server's), bits 1-3 call cuts, bits 4-5 segment cuts per call,
- * bit 6 vectored (iov) or given buffers; then cut bytes; then the stream.
+ * Input:
+ *   byte 0: bit 0 direction (0 = client's bytes, 1 = server's), bits 1-3
+ *           call cuts, bits 4-5 segment cuts per call, bit 6 vectored (iov)
+ *           or given buffers, bit 7 the last given buffer of each call is
+ *           not seen (no address: the rest of a long vector, or of a TLS
+ *           library's pieces);
+ *   byte 1: low 4 bits, where the connection is joined: 0 = followed from
+ *           its first byte; k = the direction is not in step, and calls
+ *           before the k-th are not seen at all;
+ *   then the cut bytes, then the stream.
  *
- * Checked:
- *   - stream events (open / end / reset, with stream ids) equal the walker's,
- *     or, where blame gave up, are a prefix of them; blame gives up only
- *     where the walker finds the frames wrong;
- *   - the header block bytes sent to user space are exactly the payloads of
- *     HEADERS and CONTINUATION frames, in order, with seq counting parts;
- *   - all of it is the same whatever the cuts.
+ * A stretch is the calls from where blame gets in step to where it gives
+ * up, or to the end. Checked for each:
+ *   - it starts at a frame boundary of the stream (with H2_FALSE_SYNC set;
+ *     otherwise such an input is passed over: bytes of a payload that are
+ *     frames from first to last cannot be told from frames);
+ *   - its stream events are the walker's from there, all of them, or, where
+ *     blame gave up, those of the calls before and a prefix of that call's;
+ *   - blame gives up in the call where the walker finds the frames wrong or
+ *     bytes not seen outside a payload, and in no other;
+ *   - the header block bytes sent to user space are the payloads of HEADERS
+ *     and CONTINUATION frames, less what was not seen, and the parts not
+ *     seen are counted.
+ * And: a call that is frames from first to last, 16 at most, gets a
+ * direction that is out of step in step.
  */
+#include <stddef.h>
 #include <stdint.h>
 #include <stdbool.h>
 #include <string.h>
@@ -37,6 +52,7 @@ typedef uint64_t u64;
 #define BPF_RB_AVAIL_DATA 0
 #define BPF_RB_NO_WAKEUP 1
 #define BPF_RB_FORCE_WAKEUP 2
+#define FOURCC(a, b, c, d) ((u32)(a) | ((u32)(b) << 8) | ((u32)(c) << 16) | ((u32)(d) << 24))
 enum { FIELD_READ_FAILED, RINGBUF_FULL };
 static int EVENTS;
 static void bump(int k) { (void)k; }
@@ -63,17 +79,27 @@ static long bpf_probe_read_user(void *dst, u32 n, const void *src)
 }
 static u64 bpf_ringbuf_query(void *m, u64 f) { (void)m; (void)f; return 0; }
 
-/* What user space was sent. */
 #define MAXHB (1 << 16)
+#define MAXEV 4096
+#define MAXCALL 9
+
+/* What one side says of a stretch. */
 struct out {
 	u8 hb[MAXHB];
 	size_t hb_len;
-	u32 parts;	   /* parts sent */
-	u32 last_seq_plus1; /* seq of the last part + 1 */
-	int seq_bad;
-	u32 ev_kind[4096], ev_sid[4096];
+	/* Header block parts counted and not sent (blame), or not seen (walker). */
+	u32 hb_gaps;
+	/* blame: parts sent. */
+	u32 parts;
+	u32 next_seq;
+	int seq_back;
+	u32 ev_kind[MAXEV], ev_sid[MAXEV];
+	/* Walker: the stream offset at which the event is known. */
+	size_t ev_off[MAXEV];
 	int nev;
-	int gave_up;
+	/* The call in which the stretch was given up; -1 = it was not. */
+	int lost_call;
+	u32 max_sid;
 };
 static struct out *cur_out;
 
@@ -84,9 +110,9 @@ static long bpf_ringbuf_output(void *m, void *data, u64 size, u64 flags)
 	(void)flags;
 	if (size != __builtin_offsetof(struct h2_headers_event, data) + e->len)
 		abort();
-	if (e->seq != cur_out->last_seq_plus1)
-		cur_out->seq_bad = 1;
-	cur_out->last_seq_plus1 = e->seq + 1;
+	if (e->seq < cur_out->next_seq)
+		cur_out->seq_back = 1;
+	cur_out->next_seq = e->seq + 1;
 	cur_out->parts++;
 	if (cur_out->hb_len + e->len <= MAXHB) {
 		memcpy(cur_out->hb + cur_out->hb_len, e->data, e->len);
@@ -97,55 +123,424 @@ static long bpf_ringbuf_output(void *m, void *data, u64 size, u64 flags)
 
 #include "../../src/bpf/proto/http2.h"
 
-static void blame_run(const u8 *data, size_t len, int tx, const size_t *cuts, int ncuts,
-		      const int *segcuts, int nsegc, int vectored, struct out *o)
+/* The calls of an input. */
+struct calls {
+	int n;
+	size_t start[MAXCALL], end[MAXCALL];
+	/* Where the bytes not seen begin; == end: all seen. */
+	size_t hole[MAXCALL];
+	u64 base[MAXCALL][HTTP_SEGS], len[MAXCALL][HTTP_SEGS];
+	int nseg[MAXCALL];
+};
+
+static int call_of(const struct calls *cs, size_t off)
+{
+	for (int c = 0; c < cs->n; c++)
+		if (off < cs->end[c])
+			return c;
+	return cs->n - 1;
+}
+
+/* ---------- the walker: frames by RFC 9113 ---------- */
+
+static bool plausible(const u8 *h, u32 *len)
+{
+	u32 sid = (u32)h[5] << 24 | (u32)h[6] << 16 | (u32)h[7] << 8 | h[8];
+	u8 type = h[3];
+
+	*len = (u32)h[0] << 16 | (u32)h[1] << 8 | h[2];
+	if (type > 9 || *len > 16384 || (sid >> 31))
+		return false;
+	if (type == 4 || type == 6 || type == 7)
+		return sid == 0;
+	if (type == 8)
+		return true;
+	return sid != 0;
+}
+
+/*
+ * Walk frames from `from` to the end of the stream or the first thing
+ * wrong.
+ */
+static void walk(const u8 *d, size_t len, size_t from, int tx, u32 max_sid, const struct calls *cs,
+		 struct out *o)
+{
+	size_t at = from;
+	u32 cont_sid = 0;
+	int cont_end = 0;
+
+	memset(o, 0, offsetof(struct out, ev_kind));
+	o->nev = 0;
+	o->lost_call = -1;
+	while (at < len) {
+		u32 flen, sid;
+		u8 type, flags;
+		int ends = 0, c;
+		size_t pay, stop;
+
+		/* A header some of which is not seen. */
+		for (c = call_of(cs, at); c < cs->n && cs->start[c] < at + 9 && cs->start[c] < len; c++) {
+			if (cs->hole[c] < cs->end[c] && cs->hole[c] < at + 9 && cs->hole[c] < len &&
+			    cs->end[c] > at) {
+				o->lost_call = c;
+				o->max_sid = max_sid;
+				return;
+			}
+		}
+		if (at + 9 > len)
+			break;
+		flen = (u32)d[at] << 16 | (u32)d[at + 1] << 8 | d[at + 2];
+		type = d[at + 3];
+		flags = d[at + 4];
+		sid = ((u32)d[at + 5] << 24 | (u32)d[at + 6] << 16 | (u32)d[at + 7] << 8 | d[at + 8]) &
+		      0x7fffffff;
+		pay = at + 9;
+		if (cont_sid) {
+			if (type != 9 || sid != cont_sid) {
+				o->lost_call = call_of(cs, at + 8);
+				break;
+			}
+			if (flags & 4) {
+				ends = cont_end;
+				cont_sid = 0;
+			}
+		} else if (type == 1) {
+			if (!tx && (sid & 1) && sid > max_sid) {
+				max_sid = sid;
+				if (o->nev < MAXEV) {
+					o->ev_kind[o->nev] = H2_EV_OPEN;
+					o->ev_sid[o->nev] = sid;
+					o->ev_off[o->nev++] = pay;
+				}
+			}
+			if (!(flags & 4)) {
+				cont_sid = sid;
+				cont_end = flags & 1;
+			} else {
+				ends = flags & 1;
+			}
+		} else if (type == 0) {
+			ends = flags & 1;
+		} else if (type == 3) {
+			if (o->nev < MAXEV) {
+				o->ev_kind[o->nev] = H2_EV_RST;
+				o->ev_sid[o->nev] = sid;
+				o->ev_off[o->nev++] = pay;
+			}
+		} else if (type == 9) {
+			o->lost_call = call_of(cs, at + 8);
+			break;
+		}
+		stop = pay + flen < len ? pay + flen : len;
+		/*
+		 * Bytes of the payload not seen: fine if the rest of their call
+		 * is payload too.
+		 */
+		for (c = call_of(cs, pay); c < cs->n && cs->start[c] < stop; c++) {
+			size_t h = cs->hole[c];
+
+			if (h >= cs->end[c] || h < pay || h >= stop)
+				continue;
+			if (cs->end[c] > pay + flen) {
+				o->lost_call = c;
+				/* What of the block was seen before it went out. */
+				stop = h;
+				break;
+			}
+			if (type == 1 || type == 9)
+				o->hb_gaps++;
+		}
+		if (type == 1 || type == 9) {
+			for (size_t i = pay; i < stop; i++) {
+				int cc = call_of(cs, i);
+
+				if (i >= cs->hole[cc])
+					continue;
+				if (o->hb_len < MAXHB)
+					o->hb[o->hb_len++] = d[i];
+			}
+		}
+		if (o->lost_call >= 0)
+			break;
+		if (pay + flen > len)
+			break; /* the stream ends inside this frame */
+		if (ends && tx && sid && o->nev < MAXEV) {
+			o->ev_kind[o->nev] = H2_EV_END;
+			o->ev_sid[o->nev] = sid;
+			/* Known with the frame's last byte; one with no payload, with its header. */
+			o->ev_off[o->nev++] = pay + flen;
+		}
+		at = pay + flen;
+	}
+	o->max_sid = max_sid;
+}
+
+/* Whether a call is frames from first to last, 16 at most: what gets a direction in step. */
+static bool is_chain(const u8 *d, size_t from, size_t to)
+{
+	size_t at = from;
+
+	for (int i = 0; i < 16; i++) {
+		u32 flen;
+
+		if (at + 9 > to || !plausible(d + at, &flen))
+			return false;
+		at += 9 + flen;
+		if (at == to)
+			return true;
+	}
+	return false;
+}
+
+/* ---------- the check ---------- */
+
+static struct out A, R;
+static u8 bound[1 << 16];
+
+/* H2_STAT=1 prints, at exit, how many stretches of each kind were compared. */
+static unsigned long st_first, st_preface, st_chain, st_again, st_unseen, st_gaveup;
+
+static void stat_print(void)
+{
+	fprintf(stderr,
+		"compared: from-first-byte=%lu joined-at-preface=%lu joined-at-frames=%lu "
+		"in-step-again=%lu with-unseen-buffer=%lu gave-up=%lu\n",
+		st_first, st_preface, st_chain, st_again, st_unseen, st_gaveup);
+}
+
+static void fail(const char *what, int call)
+{
+	fprintf(stderr, "MISMATCH %s (call %d)\n", what, call);
+	fprintf(stderr, "  blame: nev=%d lost_call=%d hb=%zu gaps=%u\n", A.nev, A.lost_call, A.hb_len,
+		A.hb_gaps);
+	fprintf(stderr, "  ref:   nev=%d lost_call=%d hb=%zu gaps=%u\n", R.nev, R.lost_call, R.hb_len,
+		R.hb_gaps);
+	abort();
+}
+
+/*
+ * blame's stretch from `from` is over, given up or not: compare. `hseq` is
+ * the header block parts blame has counted in it.
+ */
+static void check(const u8 *d, size_t len, size_t from, int tx, u32 max_sid, const struct calls *cs,
+		  u32 hseq)
+{
+	int before = 0;
+
+	A.hb_gaps = hseq - A.parts;
+	st_gaveup += A.lost_call >= 0;
+
+	walk(d, len, from, tx, max_sid, cs, &R);
+	if (A.seq_back)
+		fail("seq", 0);
+	if (A.lost_call != R.lost_call)
+		fail("gave-up", A.lost_call);
+	if (A.lost_call < 0) {
+		if (A.nev != R.nev)
+			fail("events", 0);
+	} else {
+		/* All of the calls before, and no more than the walker has. */
+		for (int i = 0; i < R.nev; i++)
+			before += R.ev_off[i] <= cs->start[A.lost_call];
+		if (A.nev < before || A.nev > R.nev)
+			fail("events-before-loss", A.lost_call);
+	}
+	for (int i = 0; i < A.nev; i++)
+		if (A.ev_kind[i] != R.ev_kind[i] || A.ev_sid[i] != R.ev_sid[i])
+			fail("event", i);
+	if (A.lost_call < 0) {
+		if (A.hb_len != R.hb_len || memcmp(A.hb, R.hb, A.hb_len) || A.hb_gaps != R.hb_gaps)
+			fail("header-bytes", 0);
+	} else if (A.hb_len > R.hb_len || memcmp(A.hb, R.hb, A.hb_len)) {
+		fail("header-bytes-before-loss", A.lost_call);
+	}
+}
+
+int LLVMFuzzerTestOneInput(const u8 *in, size_t n)
 {
 	static struct h2_run X;
+	static struct calls cs;
 	struct h2_run *x = &X;
+	size_t cuts[8];
+	int segcuts[3];
+	int tx, ncuts, nsegc, vec, unseen, join, hdr;
+	const u8 *data;
+	size_t len, pos = 0, from = 0, true_from = 0;
 	struct h2_dir dir;
-	u32 max_sid = 0;
-	size_t pos = 0;
+	u32 max_sid = 0, start_max = 0;
+	bool truth_ok;
 
-	memset(o, 0, sizeof(*o));
-	cur_out = o;
-	memset(&dir, 0, sizeof(dir));
-	dir.synced = 1;
+	static int stat = -1;
+	int kind = 0, stretches = 0;
+
+	if (stat < 0) {
+		stat = getenv("H2_STAT") != NULL;
+		if (stat)
+			atexit(stat_print);
+	}
+	if (n < 2)
+		return 0;
+	tx = in[0] & 1;
+	ncuts = (in[0] >> 1) & 7;
+	nsegc = (in[0] >> 4) & 3;
+	vec = (in[0] >> 6) & 1;
+	unseen = (in[0] >> 7) & 1 && !vec;
+	join = in[1] & 15;
+	hdr = 2 + ncuts + nsegc;
+	if (n < (size_t)hdr)
+		return 0;
+	data = in + hdr;
+	len = n - hdr;
+	if (len >= sizeof(bound))
+		return 0;
+	for (int i = 0; i < ncuts; i++)
+		cuts[i] = (size_t)in[2 + i] * len / 256;
+	for (int i = 1; i < ncuts; i++)
+		for (int j = i; j > 0 && cuts[j] < cuts[j - 1]; j--) {
+			size_t t = cuts[j];
+			cuts[j] = cuts[j - 1];
+			cuts[j - 1] = t;
+		}
+	for (int i = 0; i < nsegc; i++)
+		segcuts[i] = in[2 + ncuts + i];
+	for (int i = 1; i < nsegc; i++)
+		for (int j = i; j > 0 && segcuts[j] < segcuts[j - 1]; j--) {
+			int t = segcuts[j];
+			segcuts[j] = segcuts[j - 1];
+			segcuts[j - 1] = t;
+		}
+
+	/* The calls, and the buffers of each. */
+	memset(&cs, 0, sizeof(cs));
 	for (int c = 0; c <= ncuts; c++) {
-		size_t end = c < ncuts ? cuts[c] : len;
-		size_t clen;
-		u64 base[HTTP_SEGS] = { 0 }, slen[HTTP_SEGS] = { 0 };
-		struct iovec iov[HTTP_SEGS];
-		int ns = 0;
+		size_t end = c < ncuts ? cuts[c] : len, p = pos;
+		int k = cs.n, ns = 0;
 
-		if (end < pos)
-			continue;
-		clen = end - pos;
-		if (clen == 0)
+		if (end <= pos)
 			continue; /* a call that moves no bytes is not seen */
-		{
-			size_t p = pos;
-			for (int s = 0; s < nsegc && ns < HTTP_SEGS - 1; s++) {
-				size_t q = pos + (size_t)segcuts[s] * clen / 256;
-				if (q < p)
-					q = p;
-				base[ns] = (u64)(uintptr_t)(data + p);
-				slen[ns] = q - p;
-				ns++;
-				p = q;
-			}
-			base[ns] = (u64)(uintptr_t)(data + p);
-			slen[ns] = end - p;
+		cs.start[k] = pos;
+		cs.end[k] = end;
+		for (int s = 0; s < nsegc && ns < HTTP_SEGS - 1; s++) {
+			size_t q = pos + (size_t)segcuts[s] * (end - pos) / 256;
+
+			if (q <= p)
+				continue;
+			cs.base[k][ns] = (u64)(uintptr_t)(data + p);
+			cs.len[k][ns] = q - p;
 			ns++;
+			p = q;
+		}
+		cs.hole[k] = end;
+		if (end > p) {
+			cs.base[k][ns] = (u64)(uintptr_t)(data + p);
+			cs.len[k][ns] = end - p;
+			/* The last of several, not seen. */
+			if (unseen && ns) {
+				cs.base[k][ns] = 0;
+				cs.hole[k] = p;
+			}
+			ns++;
+		}
+		cs.nseg[k] = ns;
+		cs.n++;
+		pos = end;
+	}
+	if (!cs.n)
+		return 0;
+
+	/*
+	 * The frame boundaries of the stream, as far as it is frames: where a
+	 * direction may get in step. A client's stream begins with the preface
+	 * when the connection is joined from outside.
+	 */
+	memset(bound, 0, len + 1);
+	if (join && !tx && len >= 24 && !memcmp(data, "PRI ", 4))
+		true_from = 24;
+	{
+		static struct calls none;
+
+		none.n = 1;
+		none.end[0] = len;
+		none.hole[0] = len;
+		walk(data, len, true_from, tx, 0, &none, &R);
+		truth_ok = R.lost_call < 0;
+		/* The boundaries go by the lengths alone, past what a walk gives up at. */
+		for (size_t at = true_from; at <= len;) {
+			bound[at] = 1;
+			if (at + 9 > len)
+				break;
+			at += 9 + ((size_t)data[at] << 16 | (size_t)data[at + 1] << 8 | data[at + 2]);
+		}
+	}
+
+	memset(&dir, 0, sizeof(dir));
+	dir.synced = !join;
+	stretches = !join;
+	st_first += !join;
+	if (unseen)
+		for (int c = 0; c < cs.n; c++)
+			if (cs.hole[c] < cs.end[c]) {
+				st_unseen++;
+				break;
+			}
+	memset(&A, 0, sizeof(A));
+	A.lost_call = -1;
+	cur_out = &A;
+	for (int c = join ? join - 1 : 0; c < cs.n; c++) {
+		struct iovec iov[HTTP_SEGS];
+		size_t clen = cs.end[c] - cs.start[c];
+
+		if (!dir.synced) {
+			/* h2_sync */
+			u64 base = cs.base[c][0], blen = cs.len[c][0];
+			u32 word = 0;
+			bool chain;
+
+			if (blen >= 4 && base)
+				memcpy(&word, (void *)(uintptr_t)base, 4);
+			chain = base && blen == clen && is_chain(data, cs.start[c], cs.end[c]);
+			if (base && blen >= 4 && !tx && word == FOURCC('P', 'R', 'I', ' ')) {
+				memset(&dir, 0, sizeof(dir));
+				dir.skip = 24;
+				from = cs.start[c] + 24;
+				kind = 1;
+			} else if (base && blen >= 4 && blen == clen && h2_chain(base, blen)) {
+				if (!chain)
+					fail("in-step-on-what-is-not-frames", c);
+				memset(&dir, 0, sizeof(dir));
+				from = cs.start[c];
+				kind = 2;
+			} else {
+				if (chain && blen >= 4)
+					fail("did-not-get-in-step", c);
+				continue;
+			}
+			dir.synced = 1;
+			/* In step where the stream has no frame boundary. */
+			if (from > len || !bound[from < len ? from : len]) {
+				if (truth_ok && from <= len && getenv("H2_FALSE_SYNC"))
+					fail("false-sync", c);
+				return 0;
+			}
+			memset(&A, 0, sizeof(A));
+			A.lost_call = -1;
+			start_max = max_sid;
+			if (stretches++)
+				st_again++;
+			else if (kind == 1)
+				st_preface++;
+			else
+				st_chain++;
 		}
 		memset(x, 0x5a, sizeof(*x));
 		x->h = dir;
-		if (vectored) {
-			for (int i = 0; i < ns; i++) {
-				iov[i].iov_base = (void *)(uintptr_t)base[i];
-				iov[i].iov_len = slen[i];
+		if (vec) {
+			for (int i = 0; i < cs.nseg[c]; i++) {
+				iov[i].iov_base = (void *)(uintptr_t)cs.base[c][i];
+				iov[i].iov_len = cs.len[c][i];
 			}
 			x->iov = (u64)(uintptr_t)iov;
-			x->iovcnt = ns;
+			x->iovcnt = cs.nseg[c];
 			x->seg_base = 0;
 			x->seg_len = 0;
 			x->si = 0;
@@ -153,14 +548,14 @@ static void blame_run(const u8 *data, size_t len, int tx, const size_t *cuts, in
 		} else {
 			x->iov = 0;
 			x->iovcnt = 0;
-			x->seg_base = base[0];
-			x->seg_len = slen[0];
+			x->seg_base = cs.base[c][0];
+			x->seg_len = cs.len[c][0];
 			x->si = 1;
-			x->nseg = ns;
+			x->nseg = cs.nseg[c];
 		}
 		for (int i = 0; i < HTTP_SEGS; i++) {
-			x->sb[i] = base[i];
-			x->sl[i] = slen[i];
+			x->sb[i] = cs.base[c][i];
+			x->sl[i] = cs.len[c][i];
 		}
 		x->so = 0;
 		x->left = clen;
@@ -179,6 +574,7 @@ static void blame_run(const u8 *data, size_t len, int tx, const size_t *cuts, in
 		for (int round = 0; round < H2_ROUNDS; round++) {
 			void *ctx = x;
 			long done = 0;
+
 			if (x->steps >= H2_STEPS)
 				break;
 			for (u32 i = 0; i < H2_STEPS - x->steps; i++) {
@@ -190,166 +586,26 @@ static void blame_run(const u8 *data, size_t len, int tx, const size_t *cuts, in
 			if (x->lost)
 				break;
 			for (u32 i = 0; i < x->nev && i < H2_BATCH; i++)
-				if (o->nev < 4096) {
-					o->ev_kind[o->nev] = x->ev[i].kind;
-					o->ev_sid[o->nev] = x->ev[i].sid;
-					o->nev++;
+				if (A.nev < MAXEV) {
+					A.ev_kind[A.nev] = x->ev[i].kind;
+					A.ev_sid[A.nev] = x->ev[i].sid;
+					A.nev++;
 				}
 			x->nev = 0;
 			if (!x->left)
 				break;
 		}
 		if (x->left || x->lost) {
-			o->gave_up = 1;
-			return;
+			/* The stretch ends here; the next call may start another. */
+			A.lost_call = c;
+			check(data, len, from, tx, start_max, &cs, x->h.hseq);
+			dir.synced = 0;
+			continue;
 		}
 		dir = x->h;
 		max_sid = x->max_sid;
-		pos = end;
 	}
-}
-
-/* The walker: frames from the first byte, by RFC 9113. */
-static void ref_run(const u8 *d, size_t len, int tx, struct out *o)
-{
-	size_t at = 0;
-	u32 max_sid = 0, cont_sid = 0;
-	int cont_end = 0;
-
-	memset(o, 0, sizeof(*o));
-	while (at + 9 <= len) {
-		u32 flen = (u32)d[at] << 16 | (u32)d[at + 1] << 8 | d[at + 2];
-		u8 type = d[at + 3], flags = d[at + 4];
-		u32 sid = ((u32)d[at + 5] << 24 | (u32)d[at + 6] << 16 | (u32)d[at + 7] << 8 | d[at + 8]) &
-			  0x7fffffff;
-		int ends = 0;
-
-		if (cont_sid) {
-			if (type != 9 || sid != cont_sid) {
-				o->gave_up = 1;
-				return;
-			}
-			if (flags & 4) {
-				ends = cont_end;
-				cont_sid = 0;
-			}
-		} else if (type == 1) {
-			if (!tx && (sid & 1) && sid > max_sid) {
-				max_sid = sid;
-				o->ev_kind[o->nev] = 1;
-				o->ev_sid[o->nev++] = sid;
-			}
-			if (!(flags & 4)) {
-				cont_sid = sid;
-				cont_end = flags & 1;
-			} else {
-				ends = flags & 1;
-			}
-		} else if (type == 0) {
-			ends = flags & 1;
-		} else if (type == 3) {
-			o->ev_kind[o->nev] = 3;
-			o->ev_sid[o->nev++] = sid;
-		} else if (type == 9) {
-			o->gave_up = 1;
-			return;
-		}
-		if (type == 1 || type == 9) {
-			size_t n = at + 9 + flen <= len ? flen : len - at - 9;
-			if (o->hb_len + n <= MAXHB) {
-				memcpy(o->hb + o->hb_len, d + at + 9, n);
-				o->hb_len += n;
-			}
-		}
-		if (at + 9 + flen > len)
-			return; /* the stream ends inside this frame */
-		if (ends && tx && sid) {
-			o->ev_kind[o->nev] = 2;
-			o->ev_sid[o->nev++] = sid;
-		}
-		at += 9 + flen;
-		if (o->nev > 4000)
-			return;
-	}
-}
-
-static struct out A, A1, R;
-
-static void fail(const char *what, int i)
-{
-	fprintf(stderr, "MISMATCH %s at %d\n", what, i);
-	fprintf(stderr, "  blame: nev=%d gave_up=%d hb=%zu parts=%u seq_bad=%d\n", A.nev, A.gave_up,
-		A.hb_len, A.parts, A.seq_bad);
-	fprintf(stderr, "  ref:   nev=%d gave_up=%d hb=%zu\n", R.nev, R.gave_up, R.hb_len);
-	if (i < A.nev)
-		fprintf(stderr, "  blame ev %u/%u\n", A.ev_kind[i], A.ev_sid[i]);
-	if (i < R.nev)
-		fprintf(stderr, "  ref   ev %u/%u\n", R.ev_kind[i], R.ev_sid[i]);
-	abort();
-}
-
-static int same_prefix(const struct out *a, const struct out *b, int n)
-{
-	for (int i = 0; i < n; i++)
-		if (a->ev_kind[i] != b->ev_kind[i] || a->ev_sid[i] != b->ev_sid[i])
-			return i;
-	return -1;
-}
-
-int LLVMFuzzerTestOneInput(const u8 *in, size_t n)
-{
-	size_t cuts[8];
-	int segcuts[3];
-	int tx, ncuts, nsegc, vec, hdr, k;
-	const u8 *data;
-	size_t len;
-
-	if (n < 1)
-		return 0;
-	tx = in[0] & 1;
-	ncuts = (in[0] >> 1) & 7;
-	nsegc = (in[0] >> 4) & 3;
-	vec = (in[0] >> 6) & 1;
-	hdr = 1 + ncuts + nsegc;
-	if (n < (size_t)hdr)
-		return 0;
-	data = in + hdr;
-	len = n - hdr;
-	for (int i = 0; i < ncuts; i++)
-		cuts[i] = (size_t)in[1 + i] * len / 256;
-	for (int i = 1; i < ncuts; i++)
-		for (int j = i; j > 0 && cuts[j] < cuts[j - 1]; j--) {
-			size_t t = cuts[j];
-			cuts[j] = cuts[j - 1];
-			cuts[j - 1] = t;
-		}
-	for (int i = 0; i < nsegc; i++)
-		segcuts[i] = in[1 + ncuts + i];
-	for (int i = 1; i < nsegc; i++)
-		for (int j = i; j > 0 && segcuts[j] < segcuts[j - 1]; j--) {
-			int t = segcuts[j];
-			segcuts[j] = segcuts[j - 1];
-			segcuts[j - 1] = t;
-		}
-
-	blame_run(data, len, tx, cuts, ncuts, segcuts, nsegc, vec, &A);
-	ref_run(data, len, tx, &R);
-
-	if (A.seq_bad)
-		fail("seq", 0);
-	if (A.gave_up) {
-		if (!R.gave_up && len < 4096)
-			fail("blame-gave-up", 0);
-		/* What was acted on before is the start of the truth. */
-		if (A.nev > R.nev || (k = same_prefix(&A, &R, A.nev)) >= 0)
-			fail("prefix", A.nev > R.nev ? R.nev : k);
-		return 0;
-	}
-	if (R.gave_up)
-		fail("blame-missed-loss", 0);
-	if (A.nev != R.nev || (k = same_prefix(&A, &R, A.nev)) >= 0)
-		fail("events", A.nev != R.nev ? (A.nev < R.nev ? A.nev : R.nev) : k);
-	if (A.hb_len != R.hb_len || memcmp(A.hb, R.hb, A.hb_len))
-		fail("header-bytes", 0);
+	if (dir.synced)
+		check(data, len, from, tx, start_max, &cs, dir.hseq);
 	return 0;
 }
