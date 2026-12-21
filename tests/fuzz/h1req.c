@@ -371,6 +371,8 @@ static long ref_run(const u8 *data, size_t len, struct result *r)
 	s.on_header_value = on_value;
 	s.on_header_value_complete = on_value_done;
 	llhttp_init(&p, HTTP_REQUEST, &s);
+	/* As blame: a chunked message that also has a length is read as chunked. */
+	llhttp_set_lenient_chunked_length(&p, 1);
 	p.data = &f;
 	e = llhttp_execute(&p, (const char *)data, len);
 	if (e == HPE_PAUSED_UPGRADE)
@@ -480,6 +482,11 @@ int LLVMFuzzerTestOneInput(const u8 *in, size_t n)
 	/* A seed of seeds/<target>-giveup: blame must give it up. */
 	if (getenv("H1_EXPECT_GIVEUP") && !B.gave_up) {
 		fprintf(stderr, "MISMATCH blame did not give up\n");
+		abort();
+	}
+	/* A seed of seeds/<target>: blame must read it to its end. */
+	if (getenv("H1_EXPECT_READ") && B.gave_up) {
+		fprintf(stderr, "MISMATCH blame gave up\n");
 		abort();
 	}
 	err = ref_run(data, len, &R);

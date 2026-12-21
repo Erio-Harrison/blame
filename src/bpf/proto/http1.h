@@ -218,8 +218,11 @@ static __always_inline void http_headers_done(struct http_run *x)
 			http_message_done(x);
 			return;
 		}
-		/* Both a length and a coding: the message is given up. */
-		if ((h->flags & HF_LENGTH) && (h->flags & HF_ENCODING)) {
+		/*
+		 * With both a length and a coding, a chunked body is read as
+		 * chunked; with any other coding the message is given up.
+		 */
+		if ((h->flags & HF_LENGTH) && (h->flags & HF_ENCODING) && !(h->flags & HF_CHUNKED)) {
 			http_lost(x);
 			return;
 		}
@@ -238,10 +241,10 @@ static __always_inline void http_headers_done(struct http_run *x)
 		return;
 	}
 	/*
-	 * A request with both a length and a coding, or with a coding that is
-	 * not chunked, is given up.
+	 * A request with a coding that is not chunked is given up. A chunked
+	 * one is read as chunked, with a length or without.
 	 */
-	if ((h->flags & HF_ENCODING) && ((h->flags & HF_LENGTH) || !(h->flags & HF_CHUNKED))) {
+	if ((h->flags & HF_ENCODING) && !(h->flags & HF_CHUNKED)) {
 		http_lost(x);
 		return;
 	}
