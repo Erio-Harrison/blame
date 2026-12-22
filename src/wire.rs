@@ -905,7 +905,9 @@ pub const RUNQ_BUCKETS: u32 = 97;
 /// Waits at least this long (~33.5 s) land in the overflow bucket.
 pub const RUNQ_OVERFLOW_US: u64 = 1 << 25;
 
-/// Bucket for a wait of `delta_ns`, as the kernel side computes it.
+/// Bucket for a wait of `delta_ns`, as the kernel side computes it: what
+/// the tests put into a histogram of the kernel side's.
+#[cfg(test)]
 pub const fn runq_bucket(delta_ns: u64) -> u32 {
     let us = delta_ns / 1000;
     if us >= RUNQ_OVERFLOW_US {

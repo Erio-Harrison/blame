@@ -9,7 +9,7 @@ use libbpf_rs::skel::Skel as _;
 
 use crate::{
     bpf::{self, Skel},
-    hist::{Hist, fmt_opt, fmt_us, summary},
+    hist::{Hist, Summary, fmt_opt, fmt_us},
     identity::Resolver,
     stats::Counters,
 };
@@ -43,11 +43,11 @@ pub(super) fn aggregate(
 }
 
 /// Request latency per service, worst p99 first, then by request count.
-pub(super) fn render_services(rows: &[(String, Hist)], limit: usize) -> String {
+pub(super) fn render_services(rows: &[(String, Summary)], limit: usize) -> String {
     let mut shown: Vec<_> = rows
         .iter()
-        .filter(|(_, hist)| hist.iter().sum::<u64>() > 0)
-        .map(|(name, hist)| (name.as_str(), summary(hist)))
+        .filter(|(_, latency)| latency.samples > 0)
+        .map(|(name, latency)| (name.as_str(), latency))
         .collect();
     shown.sort_by(|a, b| {
         (b.1.p99_us.is_some(), b.1.p99_us, b.1.samples)
@@ -258,6 +258,10 @@ mod tests {
             ),
             ("empty.service".to_string(), hist(&[])),
         ];
+        let rows: Vec<(String, Summary)> = rows
+            .iter()
+            .map(|(name, hist)| (name.clone(), crate::hist::summary(hist)))
+            .collect();
         let out = render_services(&rows, 2);
         let order: Vec<&str> = out
             .lines()

@@ -239,7 +239,7 @@ impl View {
         Self {
             secs: (over_ns as f64 / 1e9).max(1e-3),
             over_ns,
-            latency: hist::summary(&all),
+            latency: super::service_latency(&all, rows.iter().map(|(_, _, stats)| stats)),
             slowest_ns: rows
                 .iter()
                 .map(|(_, _, stats)| stats.max_ns)
@@ -247,7 +247,14 @@ impl View {
                 .unwrap_or(0),
             services: services
                 .iter()
-                .map(|(name, hist)| (shown_service(name), hist::summary(hist)))
+                .filter(|(_, hist)| hist.iter().any(|count| *count > 0))
+                .map(|(name, hist)| {
+                    let of_it = rows
+                        .iter()
+                        .filter(|(service, _, _)| service == name)
+                        .map(|(_, _, stats)| stats);
+                    (shown_service(name), super::service_latency(hist, of_it))
+                })
                 .collect(),
             methods: rows
                 .into_iter()
@@ -851,7 +858,7 @@ fn draw_methods(frame: &mut Frame, area: Rect, state: &State, focused: bool) {
         .clamp(7, 20) as u16;
     let rows = view.methods.iter().map(|row| {
         let stats = &row.stats;
-        let latency = hist::summary(&stats.hist);
+        let latency = stats.latency();
         let errors = stats.errors + stats.reset_client + stats.reset_server;
         Row::new(vec![
             Cell::from(row.service.clone()),
@@ -919,7 +926,7 @@ fn draw_method(frame: &mut Frame, area: Rect, state: &State) {
         return;
     };
     let stats = &row.stats;
-    let latency = hist::summary(&stats.hist);
+    let latency = stats.latency();
     // Per request whose handler was followed, as in the text output.
     let mean = |sum: u64| match stats.timed {
         0 => "-".to_string(),

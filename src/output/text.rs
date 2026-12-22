@@ -94,7 +94,7 @@ impl Output for Text {
             ),
             None => writeln!(out, "\n--- slow (final) ---"),
         };
-        let _ = write!(out, "{}", render_services(summary.services, rows));
+        let _ = write!(out, "{}", render_services(&super::services(summary), rows));
         let _ = write!(
             out,
             "{}",

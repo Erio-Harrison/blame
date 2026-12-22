@@ -16,7 +16,6 @@ use serde_json::{Value, json};
 
 use super::{Config, Out, Output, Request, RunEnd, Start, Summary};
 use crate::{
-    hist::{Hist, summary},
     identity::UNATTRIBUTED,
     methods::{Method, OffThread, Row},
     places,
@@ -94,10 +93,8 @@ impl Output for Json {
     /// Services, methods and processes, then how complete they are.
     fn summary(&mut self, summary: &Summary<'_>, end: Option<&RunEnd>) {
         let window_s = summary.window_s;
-        for (name, hist) in summary.services {
-            if hist.iter().sum::<u64>() > 0 {
-                self.record(&service(window_s, summary.over_ns, known(name), hist));
-            }
+        for (name, latency) in super::services(summary) {
+            self.record(&service(window_s, summary.over_ns, known(&name), &latency));
         }
         for row in summary.methods {
             self.record(&method(window_s, summary.over_ns, known(&row.service), row));
@@ -364,9 +361,13 @@ fn scope(window_s: Option<u64>) -> (&'static str, Option<u64>) {
 }
 
 /// A service's request latencies, over a window or the whole run.
-pub fn service(window_s: Option<u64>, over_ns: u64, name: Option<&str>, hist: &Hist) -> Value {
+pub fn service(
+    window_s: Option<u64>,
+    over_ns: u64,
+    name: Option<&str>,
+    s: &crate::hist::Summary,
+) -> Value {
     let (scope, window_s) = scope(window_s);
-    let s = summary(hist);
     json!({
         "type": "service",
         "scope": scope,
@@ -385,7 +386,7 @@ pub fn service(window_s: Option<u64>, over_ns: u64, name: Option<&str>, hist: &H
 pub fn method(window_s: Option<u64>, over_ns: u64, service: Option<&str>, row: &Row) -> Value {
     let (scope, window_s) = scope(window_s);
     let s = &row.stats;
-    let latency = summary(&s.hist);
+    let latency = s.latency();
     let mean = |sum: u64| sum / s.timed.max(1);
     json!({
         "type": "method",
@@ -575,10 +576,10 @@ pub fn fields() -> Value {
                 "over_ns": "The time the record covers: the window as long as it was, or since the agent started. A window is longer than `window_s` when the agent was held up; rates are to be taken over this.",
                 "service": "As in `call.service`.",
                 "requests": "Requests answered.",
-                "p50_ns": "Median latency, read off a histogram (within a quarter of the value).",
+                "p50_ns": "Median latency, read off a histogram of the requests the agent was told of: within 1.6% of the value, and never above `max_ns`. When a tenth or more of the requests' records were lost on the way to the agent (`health.lost.ringbuf_full`), this and the fields below are read off the kernel side's histogram instead, which has every request but coarser: percentiles within a quarter of the value.",
                 "p99_ns": "null until at least 10,000 requests are in the summary.",
                 "p999_ns": "null until at least 100,000.",
-                "max_ns": "Upper edge of the highest occupied histogram bucket.",
+                "max_ns": "The longest request, to the microsecond. Read off the kernel side's histogram (see `p50_ns`): the upper edge of the highest occupied bucket, up to a quarter above the longest request.",
             },
             "method": {
                 "about": "Requests of one service and path, all of them, slow or not: for HTTP/2 the path (for gRPC, one method), for HTTP/1 the method and route.",
@@ -794,7 +795,7 @@ mod tests {
                 Some(10),
                 10_000_000_000,
                 Some("s"),
-                &[0; crate::wire::RUNQ_BUCKETS as usize],
+                &crate::hist::summary(&[0; crate::wire::RUNQ_BUCKETS as usize]),
             ),
             &mut written,
         );

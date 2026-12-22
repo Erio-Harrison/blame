@@ -12,11 +12,11 @@ use std::{collections::HashMap, rc::Rc};
 
 use crate::wire::{
     REQ_F_HANDLER_TIMED, REQ_F_HTTP2, REQ_F_LINE_TRUNCATED, REQ_F_RESET_CLIENT, REQ_F_RESET_SERVER,
-    RUNQ_BUCKETS, RequestEvent, runq_bucket,
+    RequestEvent,
 };
 
 use crate::{
-    hist::{Hist, fmt_opt, fmt_us, summary},
+    hist::{Fine, Summary, fmt_opt, fmt_us},
     proto::h2meta::Meta,
 };
 
@@ -127,8 +127,8 @@ pub struct Stats {
     pub reset_server: u64,
     /// Requests whose trace id is not known.
     pub no_trace: u64,
-    /// Latencies, in the kernel side's buckets.
-    pub hist: Hist,
+    /// Latencies, in buckets finer than the kernel side's.
+    pub hist: Fine,
     pub max_ns: u64,
     /// Requests whose handler was followed: the sums below are theirs.
     pub timed: u64,
@@ -172,7 +172,7 @@ impl Default for Stats {
             reset_client: 0,
             reset_server: 0,
             no_trace: 0,
-            hist: [0; RUNQ_BUCKETS as usize],
+            hist: Fine::default(),
             max_ns: 0,
             timed: 0,
             cpu_ns: 0,
@@ -200,6 +200,11 @@ impl Default for Stats {
 }
 
 impl Stats {
+    /// The latencies summed up; no percentile is above the longest.
+    pub fn latency(&self) -> Summary {
+        self.hist.summary(self.max_ns)
+    }
+
     fn add(&mut self, event: &RequestEvent, what: Option<&Meta>) {
         let latency = event.latency_ns();
         self.calls += 1;
@@ -227,7 +232,7 @@ impl Stats {
             event.http1_trace().is_some()
         };
         self.no_trace += u64::from(!trace);
-        self.hist[runq_bucket(latency) as usize] += 1;
+        self.hist.add(latency);
         self.max_ns = self.max_ns.max(latency);
         if event.observed_ns > 0 {
             let blocked_other =
@@ -276,9 +281,7 @@ impl Stats {
         self.reset_client += other.reset_client;
         self.reset_server += other.reset_server;
         self.no_trace += other.no_trace;
-        for (mine, theirs) in self.hist.iter_mut().zip(&other.hist) {
-            *mine += theirs;
-        }
+        self.hist.merge(&other.hist);
         self.max_ns = self.max_ns.max(other.max_ns);
         self.timed += other.timed;
         self.cpu_ns += other.cpu_ns;
@@ -405,7 +408,7 @@ pub fn rows(sums: &Sums, mut label: impl FnMut(u64) -> String) -> Vec<Row> {
 pub fn sort(rows: &mut [Row]) {
     rows.sort_by(|a, b| {
         let key = |row: &Row| {
-            let s = summary(&row.stats.hist);
+            let s = row.stats.latency();
             (s.p99_us.is_some(), s.p99_us, s.p50_us, row.stats.calls)
         };
         key(b)
@@ -465,7 +468,7 @@ pub fn render(rows: &[Row], limit: usize) -> String {
     );
     for row in shown {
         let s = &row.stats;
-        let latency = summary(&s.hist);
+        let latency = s.latency();
         let mean = |sum: u64| match s.timed {
             0 => "-".to_string(),
             timed => fmt_ns(sum / timed),

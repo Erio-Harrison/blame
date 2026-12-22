@@ -74,6 +74,51 @@ pub struct RunEnd {
     pub bpf_cost: String,
 }
 
+/// The latency of a service's requests, as well as it is known. The kernel
+/// side's histogram has every request but is coarse; the requests the agent
+/// was told of, summed by method (`stats`: those of the service's
+/// methods), are read finer and with the longest known exactly. Those are
+/// used unless many were lost on the way (`ringbuf_full`), when what is
+/// left may not be like the rest. The number of requests is the kernel
+/// side's either way.
+pub fn service_latency<'a>(
+    hist: &Hist,
+    stats: impl Iterator<Item = &'a crate::methods::Stats>,
+) -> crate::hist::Summary {
+    let coarse = crate::hist::summary(hist);
+    let mut fine = crate::hist::Fine::default();
+    let mut max_ns = 0;
+    for stats in stats {
+        fine.merge(&stats.hist);
+        max_ns = max_ns.max(stats.max_ns);
+    }
+    let told = fine.samples();
+    if told == 0 || told * 10 < coarse.samples * 9 {
+        return coarse;
+    }
+    crate::hist::Summary {
+        samples: coarse.samples,
+        ..fine.summary(max_ns)
+    }
+}
+
+/// The services of a summary that had requests, each with its latency.
+pub fn services(summary: &Summary<'_>) -> Vec<(String, crate::hist::Summary)> {
+    summary
+        .services
+        .iter()
+        .filter(|(_, hist)| hist.iter().any(|count| *count > 0))
+        .map(|(name, hist)| {
+            let of_it = summary
+                .methods
+                .iter()
+                .filter(|row| row.service == *name)
+                .map(|row| &row.stats);
+            (name.clone(), service_latency(hist, of_it))
+        })
+        .collect()
+}
+
 /// A way of showing what blame found. Called in the order things happen:
 /// `start` once, then processes, requests and the summaries of windows as
 /// they come, and the summary of the whole run (with its `RunEnd`) last.
