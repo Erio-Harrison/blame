@@ -1,5 +1,6 @@
-//! What blame found, shown: as lines for a person ([`text`]) or as JSON
-//! records for a program ([`json`]).
+//! What blame found, shown: as lines for a person ([`text`]), as JSON
+//! records for a program ([`json`]), or as a screen that is kept up to date
+//! ([`tui`]).
 //!
 //! The main loop says what happened, in the order it did, as the calls of
 //! [`Output`]; a way of showing it is one implementation of that. None of
@@ -9,6 +10,7 @@
 
 pub mod json;
 pub mod text;
+pub mod tui;
 
 use std::collections::BTreeMap;
 
@@ -89,9 +91,19 @@ pub trait Output {
     fn flush(&mut self);
 
     fn summary(&mut self, summary: &Summary<'_>, end: Option<&RunEnd>);
+
+    /// Whether `so_far` is to be told: summing the run up after every
+    /// window is work only an output that shows it is worth.
+    fn wants_so_far(&self) -> bool {
+        false
+    }
+
+    /// After the summary of a window: what the run summed up to so far.
+    fn so_far(&mut self, _summary: &Summary<'_>) {}
 }
 
 /// What an output is told once, of the options.
+#[derive(Clone, Copy)]
 pub struct Config {
     /// Boot time to wall-clock time, in nanoseconds.
     pub wall_offset: i128,
@@ -101,13 +113,21 @@ pub struct Config {
     pub wait_places: bool,
 }
 
+/// The ways there are.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    Text,
+    Json,
+    Tui,
+}
+
 /// The output asked for.
-pub fn new(json: bool, config: Config) -> Box<dyn Output> {
-    if json {
-        Box::new(json::Json::new(config))
-    } else {
-        Box::new(text::Text::new(config))
-    }
+pub fn new(mode: Mode, config: Config) -> anyhow::Result<Box<dyn Output>> {
+    Ok(match mode {
+        Mode::Text => Box::new(text::Text::new(config)),
+        Mode::Json => Box::new(json::Json::new(config)),
+        Mode::Tui => Box::new(tui::Tui::new(config)?),
+    })
 }
 
 /// Where an output writes: the standard output, a batch in one write. Line

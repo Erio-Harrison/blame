@@ -105,7 +105,7 @@ pub enum Method {
 }
 
 impl Method {
-    fn text(&self) -> &str {
+    pub fn text(&self) -> &str {
         match self {
             Self::Path(path) => path,
             Self::Other => "(other paths)",

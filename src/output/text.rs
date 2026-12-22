@@ -187,7 +187,7 @@ fn breakdown(event: &RequestEvent) -> Breakdown {
     }
 }
 
-fn line_text(event: &RequestEvent) -> String {
+pub(super) fn line_text(event: &RequestEvent) -> String {
     let mut text: String = String::from_utf8_lossy(event.line_bytes())
         .chars()
         .map(|c| if c.is_control() { '?' } else { c })
@@ -366,7 +366,7 @@ fn fsvc_text(total_ns: u64, lock_ns: u64) -> String {
 }
 
 /// Text from the wire, safe to print on one line.
-fn printable(text: &str) -> String {
+pub(super) fn printable(text: &str) -> String {
     text.chars()
         .map(|c| {
             if c.is_control() || c == ' ' || c == '"' {

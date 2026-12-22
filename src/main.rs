@@ -79,8 +79,9 @@ pub struct Opt {
     duration: Option<u64>,
 
     /// Seconds between per-service summaries. 0 prints one only on exit.
-    #[clap(long, default_value_t = 10, value_name = "SECS")]
-    interval: u64,
+    /// Default: 10, or 2 with `--tui`.
+    #[clap(long, value_name = "SECS")]
+    interval: Option<u64>,
 
     /// Services to show per summary; the rest are left out.
     #[clap(long, default_value_t = 20, value_name = "N")]
@@ -91,6 +92,13 @@ pub struct Opt {
     /// what was lost. `--json-fields` says what the fields mean.
     #[clap(long)]
     json: bool,
+
+    /// A screen kept up to date instead of lines: the methods and where
+    /// their time went, the slow requests as they end, and one of them in
+    /// full. Needs a terminal; the summary of the run is printed when it
+    /// ends (`q`).
+    #[clap(long, conflicts_with = "json")]
+    tui: bool,
 
     /// Print what every field of the `--json` records means, and exit.
     #[clap(long)]
@@ -199,18 +207,24 @@ async fn run(opt: Opt) -> Result<()> {
 
     let started = Instant::now();
     let mut usage = UsageTracker::new()?;
+    let interval = opt.interval.unwrap_or(if opt.tui { 2 } else { 10 });
+    let mode = match (opt.json, opt.tui) {
+        (true, _) => output::Mode::Json,
+        (_, true) => output::Mode::Tui,
+        _ => output::Mode::Text,
+    };
     let mut out = output::new(
-        opt.json,
+        mode,
         output::Config {
             wall_offset: boot_to_wall_offset_ns()?,
             rows: opt.rows,
             wait_places: opt.wait_places,
         },
-    );
+    )?;
     let out = out.as_mut();
     out.start(&Start {
         slow_ns: slow_ns(&opt),
-        window_s: opt.interval,
+        window_s: interval,
         list_max: list_max(&opt),
         traced: attached.traced_at_start,
         traced_by_pid: !opt.pids.is_empty(),
@@ -227,7 +241,7 @@ async fn run(opt: Opt) -> Result<()> {
             .map_or(Duration::from_secs(10 * 365 * 86_400), Duration::from_secs),
     );
     tokio::pin!(timer);
-    let mut ticker = tokio::time::interval(Duration::from_secs(opt.interval.max(1)));
+    let mut ticker = tokio::time::interval(Duration::from_secs(interval.max(1)));
     ticker.tick().await; // completes immediately
     let mut drain = tokio::time::interval(DRAIN_EVERY);
     let mut look = tokio::time::interval(INSPECT_EVERY);
@@ -258,7 +272,7 @@ async fn run(opt: Opt) -> Result<()> {
                 consumed.context("ring buffer consumer failed")?;
                 take_requests(&inbox, &mut resolver, &opt, skel, &mut places, out);
             }
-            _ = ticker.tick(), if opt.interval > 0 => {
+            _ = ticker.tick(), if interval > 0 => {
                 let current = read_groups(skel)?;
                 let window = current
                     .iter()
@@ -279,7 +293,7 @@ async fn run(opt: Opt) -> Result<()> {
                 let (slow, listed) = (inbox.borrow().slow, inbox.borrow().listed);
                 out.summary(
                     &Summary {
-                        window_s: Some(opt.interval),
+                        window_s: Some(interval),
                         services: &services,
                         methods: &methods::rows(&by_method, |cgroup| resolver.label(cgroup)),
                         cpu: &cpu,
@@ -290,6 +304,22 @@ async fn run(opt: Opt) -> Result<()> {
                     },
                     None,
                 );
+                if out.wants_so_far() {
+                    let services = aggregate(&previous, &mut resolver);
+                    let rows = methods::rows(inbox.borrow().methods.total(), |cgroup| {
+                        resolver.label(cgroup)
+                    });
+                    out.so_far(&Summary {
+                        window_s: None,
+                        services: &services,
+                        methods: &rows,
+                        cpu: &previous_cpu,
+                        over_ns: elapsed_ns(started),
+                        counters: &counters,
+                        slow,
+                        listed,
+                    });
+                }
             }
         }
     }

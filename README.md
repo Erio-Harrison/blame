@@ -40,8 +40,16 @@ sudo ./target/release/blame --above 100             # HTTP/1.1 requests and gRPC
 sudo ./target/release/blame --json --duration 30    # the same as JSON, one record a line:
                                                     # the slowest calls, summaries by method, what was lost
 sudo ./target/release/blame --above 100 --where     # and where in its code each request waited
+sudo ./target/release/blame --tui                   # a screen kept up to date instead of lines
 ./target/release/blame --json-fields                # what the JSON fields mean
 ```
+
+`--tui` shows the same on a screen that is kept up to date, in three tabs
+(`1` `2` `3`): the methods with where their time went, the slow requests as
+they end and the selected one in full; a method's figures in full; the
+services and what each process waited for a CPU. `w` switches the tables
+between the last window (2 s unless `--interval` says otherwise) and the run
+so far, `p` pauses, `q` ends the run and leaves its summary as lines.
 
 blame needs Linux 5.17 or newer (6.0 on arm64).
 Processes built with Go 1.18–1.27, or with tokio 1.48–1.54 and a symbol table,
