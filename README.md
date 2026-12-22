@@ -7,6 +7,8 @@ service or a lock, by thread, goroutine or tokio task. Worked examples with
 their figures are in `examples/` (`thread-server`, `torch-inference`,
 `pay-demo`).
 
+![blame --tui on the four services of the pay demo: the methods with where their time went, the slow requests as they end, one of them with where in its code it waited, a method's figures in full, and the processes](docs/tui.gif)
+
 The kernel side is C (`src/bpf/`), compiled with clang and loaded by
 libbpf through [libbpf-rs](https://github.com/libbpf/libbpf-rs); the user-space side is Rust.
 
