@@ -699,7 +699,14 @@ enum counter {
 	 */
 	TIMER_LATE = 43,
 	TIMER_LATE_NS = 44,
-	COUNTER_MAX = 45,
+	/*
+	 * Responses written by a thread that had not read the request, whose
+	 * time since it last had nothing to do was more than the request had
+	 * lasted: what could only be from before the request was left out, the
+	 * waits first, and what the request is given may not be what was its.
+	 */
+	REQ_RETRO_CLIPPED = 45,
+	COUNTER_MAX = 46,
 };
 
 struct runq_hist {

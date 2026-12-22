@@ -20,6 +20,7 @@
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <sys/uio.h>
 #include "llhttp.h"
 
 typedef uint8_t u8;
@@ -34,6 +35,7 @@ static long bpf_probe_read_user(void *dst, u32 n, const void *src)
 	memcpy(dst, src, n);
 	return 0;
 }
+#define bpf_probe_read_kernel bpf_probe_read_user
 #include "../../src/bpf/proto/http1.h"
 
 #define MAXREQ 4096
@@ -64,7 +66,7 @@ static int rec, hole, hole_bad;
 
 static bool body_state(u8 st)
 {
-	return st == HS_BODY || st == HS_CHUNK_DATA || st == HS_BODY_EOF;
+	return st == HS_BODY || st == HS_CHUNK_DATA || st == HS_BODY_EOF || st == HS_PROXY_SKIP;
 }
 
 /* The end of a call's last buffer, from `hole` on, as one more buffer not seen. */
@@ -89,6 +91,43 @@ static void put_hole(struct http_run *x, size_t end)
 		hole_bad |= !in_body[i];
 }
 
+/*
+ * A run with `vec` set gives each call as an iovec of buffers of that many
+ * bytes: the first as segments, the others fetched as the parser gets to
+ * them, the way a writev of more buffers than segments is read.
+ */
+#define MAXVEC 8192
+static struct iovec VEC[MAXVEC];
+static int vec;
+
+static void put_vec(struct http_run *x, const u8 *p, size_t n)
+{
+	size_t k = 0, taken = 0;
+
+	for (size_t off = 0; off < n; off += vec) {
+		VEC[k].iov_base = (void *)(p + off);
+		VEC[k].iov_len = n - off < (size_t)vec ? n - off : (size_t)vec;
+		k++;
+	}
+	x->nseg = 0;
+	for (size_t i = 0; i < k && i < HTTP_SEGS - 1; i++) {
+		x->seg_base[i] = (u64)(uintptr_t)VEC[i].iov_base;
+		x->seg_len[i] = VEC[i].iov_len;
+		taken += VEC[i].iov_len;
+		x->nseg = i + 1;
+	}
+	if (k > HTTP_SEGS - 1) {
+		x->iov = (u64)(uintptr_t)VEC;
+		x->iovcnt = k;
+		x->iov_seg = x->nseg;
+		x->iov_next = x->nseg;
+		x->iov_left = n - taken;
+		x->seg_base[x->nseg] = 0;
+		x->seg_len[x->nseg] = 0;
+		x->nseg++;
+	}
+}
+
 static void blame_run(const u8 *data, size_t len, const size_t *cuts, int ncuts,
 		      const int *segcuts, int nseg_cuts, struct result *r)
 {
@@ -101,6 +140,7 @@ static void blame_run(const u8 *data, size_t len, const size_t *cuts, int ncuts,
 
 	memset(r, 0, sizeof(*r));
 	memset(&rx, 0, sizeof(rx));
+	rx.first = 1; /* a connection followed from its accept (conn_new) */
 	memset(rx_line, 0, sizeof(rx_line));
 	for (int c = 0; c <= ncuts && !r->gave_up; c++) {
 		size_t end = c < ncuts ? cuts[c] : len;
@@ -128,6 +168,8 @@ static void blame_run(const u8 *data, size_t len, const size_t *cuts, int ncuts,
 		x->buf_si = ~0u;
 		x->buf_len = 0;
 		x->head_mask = 0;
+		x->iov_seg = HTTP_SEGS;
+		x->iov_left = 0;
 		/* split the call into up to 4 segments (an iovec) */
 		{
 			size_t p = pos;
@@ -147,6 +189,8 @@ static void blame_run(const u8 *data, size_t len, const size_t *cuts, int ncuts,
 			ns++;
 			x->nseg = ns;
 		}
+		if (vec && end > pos)
+			put_vec(x, data + pos, end - pos);
 		put_hole(x, end);
 		if (x->h.st == HS_LINE)
 			memcpy(x->cur_line, rx_line, REQ_LINE_LEN);
@@ -186,7 +230,8 @@ static void blame_run(const u8 *data, size_t len, const size_t *cuts, int ncuts,
 			}
 		}
 		for (int i = 0; i < HTTP_SEGS; i++) {
-			if (x->si >= x->nseg || x->si >= HTTP_SEGS || x->so < x->seg_len[x->si & 3])
+			if (x->si >= x->nseg || x->si >= HTTP_SEGS || x->so < x->seg_len[x->si & 3] ||
+			    (x->si == x->iov_seg && x->iov_left))
 				break;
 			x->si++;
 			x->so = 0;
@@ -347,6 +392,55 @@ static int on_value_done(llhttp_t *p)
 	return 0;
 }
 
+/*
+ * The reference rule for a PROXY protocol header before the first request:
+ * how many bytes of the stream it takes (all of them when the stream ends
+ * inside it), 0 if there is none. Blank lines before a message are passed
+ * over as everywhere, so version 2's two CRLF count as such.
+ *   v1: "PROXY " and the rest of a line of at most 107 bytes with its LF
+ *   v2: NUL CR LF "QUIT" LF, a byte whose high half is 2, a byte, a 16-bit
+ *       big-endian length, and that many bytes
+ */
+static size_t ref_proxy(const u8 *d, size_t len, int *bad)
+{
+	static const u8 sig[] = { 0, '\r', '\n', 'Q', 'U', 'I', 'T', '\n' };
+	size_t p = 0;
+
+	*bad = 0;
+	while (p < len && (d[p] == '\r' || d[p] == '\n'))
+		p++;
+	if (p == len)
+		return 0;
+	if (d[p] == 0) {
+		size_t need;
+
+		for (size_t i = 0; i < sizeof(sig); i++) {
+			if (p + i >= len)
+				return len;
+			if (d[p + i] != sig[i])
+				return *bad = 1, 0;
+		}
+		if (p + 8 >= len)
+			return len;
+		if (d[p + 8] >> 4 != 2)
+			return *bad = 1, 0;
+		if (p + 11 >= len)
+			return len;
+		need = p + 12 + ((size_t)d[p + 10] << 8 | d[p + 11]);
+		return need < len ? need : len;
+	}
+	if (len - p < 4 || memcmp(d + p, "PROX", 4))
+		return 0;
+	for (size_t i = 4;; i++) {
+		if (p + i >= len)
+			return len;
+		if ((i == 4 && d[p + i] != 'Y') || (i == 5 && d[p + i] != ' ') || i >= 107)
+			return *bad = 1, 0;
+		if (d[p + i] == '\n')
+			return p + i + 1;
+	}
+}
+
 /* Returns the offset of llhttp's error, or -1. */
 static long ref_run(const u8 *data, size_t len, struct result *r)
 {
@@ -374,7 +468,13 @@ static long ref_run(const u8 *data, size_t len, struct result *r)
 	/* As blame: a chunked message that also has a length is read as chunked. */
 	llhttp_set_lenient_chunked_length(&p, 1);
 	p.data = &f;
-	e = llhttp_execute(&p, (const char *)data, len);
+	{
+		int bad;
+		size_t skip = ref_proxy(data, len, &bad);
+
+		/* A header that is none is no HTTP either: llhttp says so at its first byte. */
+		e = llhttp_execute(&p, (const char *)data + skip, len - skip);
+	}
 	if (e == HPE_PAUSED_UPGRADE)
 		return -2; /* the rest is not HTTP */
 	ref_errno = e;
@@ -386,7 +486,7 @@ static long ref_run(const u8 *data, size_t len, struct result *r)
 
 /* ---------- the check ---------- */
 
-static struct result B, B1, R, U;
+static struct result B, B1, R, U, V;
 
 static void report(const char *what, int i, const u8 *data, size_t len)
 {
@@ -479,6 +579,24 @@ int LLVMFuzzerTestOneInput(const u8 *in, size_t n)
 		}
 	}
 	hole = 0;
+	/* The same calls as iovecs of a few bytes each: nothing changes. */
+	vec = len ? 1 + data[len - 1] % 41 : 1;
+	if (len && !B.gave_up && len / vec < MAXVEC && 2 * len + 16 <= HTTP_STEPS) {
+		blame_run(data, len, cuts, ncuts, segcuts, 0, &V);
+		if (V.gave_up)
+			report("vectored-given-up", 0, data, len);
+		if (V.nreq != B.nreq)
+			report("vectored-count", 0, data, len);
+		for (int i = 0; i < B.nreq && i < REQ_QUEUE; i++) {
+			if (B.has_line[i] != V.has_line[i] ||
+			    (B.has_line[i] && strcmp(B.line[i], V.line[i])))
+				report("vectored-line", i, data, len);
+			if (B.has_trace[i] != V.has_trace[i] ||
+			    (B.has_trace[i] && memcmp(B.trace[i], V.trace[i], 16)))
+				report("vectored-trace", i, data, len);
+		}
+	}
+	vec = 0;
 	/* A seed of seeds/<target>-giveup: blame must give it up. */
 	if (getenv("H1_EXPECT_GIVEUP") && !B.gave_up) {
 		fprintf(stderr, "MISMATCH blame did not give up\n");

@@ -36,6 +36,14 @@ struct {
 	__type(value, struct h2_run);
 } REQ_SCRATCH_H2 SEC(".maps");
 
+/* What h2_chain_iov() walks a vectored call with: kept off the stack, where the loop's every pass would be verified apart. */
+struct {
+	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, u32);
+	__type(value, struct h2_walk);
+} REQ_SCRATCH_H2_WALK SEC(".maps");
+
 /* Per-CPU scratch for a task sample (too large for the stack). */
 struct {
 	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);

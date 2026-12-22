@@ -29,6 +29,8 @@
 #ifndef BLAME_HTTP2_H
 #define BLAME_HTTP2_H
 
+#include "iov.h"
+
 /* Frames and vector segments looked at per call; more than that loses the connection. */
 #define H2_STEPS 4096
 /*
@@ -91,6 +93,8 @@ struct h2_run {
 	 */
 	u64 iov;
 	u64 iovcnt;
+	/* The array is a copy in kernel memory, not the caller's (proto/iov.h). */
+	u64 iov_kern;
 	u64 seg_base;
 	u64 seg_len;
 	u64 sb[HTTP_SEGS];
@@ -281,8 +285,7 @@ static long h2_step(u32 i, void *ctx)
 		/* The next segment of a vectored call. */
 		if (!x->iov ? !v.iov_base :
 			      x->si >= x->iovcnt ||
-				      bpf_probe_read_user(&v, sizeof(v),
-							  (void *)(x->iov + x->si * sizeof(v)))) {
+				      iov_entry(&v, x->iov, x->si, x->iov_kern)) {
 			/* Bytes that cannot be seen: fine inside a payload. */
 			if (h->skip >= x->left && !h->hlen) {
 				/* A header block that cannot be seen is a part lost. */
@@ -391,6 +394,103 @@ static __always_inline bool h2_chain(u64 base, u64 len)
 			return true;
 	}
 	return false;
+}
+
+/* Buffers of a vectored call h2_chain_iov() goes through, and steps it takes. */
+#define H2_CHAIN_IOVS 64
+#define H2_CHAIN_STEPS (2 * (H2_CHAIN_IOVS + H2_CHAIN))
+
+/*
+ * The same of a vectored call (a writev, a sendmsg), whose frames lie
+ * across its buffers: `total` bytes in the buffers of `iov`. A server that
+ * queues frames and writes them in one call (nginx, Netty) never writes
+ * any other way, and its direction would never get in step.
+ */
+struct h2_walk {
+	u64 iov;
+	u64 iovcnt;
+	u64 iov_kern;
+	/* The buffer being walked, the next to fetch, the bytes of the call left. */
+	u64 base;
+	u64 avail;
+	u64 next;
+	u64 left;
+	/* A frame header in pieces: its first eight bytes, and how many are there. */
+	u64 first8;
+	u32 have;
+	/* Bytes of a frame's payload still to pass over. */
+	u32 skip;
+	u32 frames;
+	u32 bad;
+};
+
+/* bpf_loop callback: a buffer fetched, or a piece of a header or payload taken. */
+static long h2_walk_step(u32 i, void *ctx)
+{
+	struct h2_walk *w = *(struct h2_walk **)ctx;
+	u64 k;
+
+	if (!w)
+		return 1;
+	if (!w->left)
+		return 1;
+	if (!w->avail) {
+		struct iovec v;
+
+		if (w->next >= w->iovcnt || w->next >= H2_CHAIN_IOVS ||
+		    iov_entry(&v, w->iov, w->next, w->iov_kern)) {
+			w->bad = 1;
+			return 1;
+		}
+		w->next++;
+		w->base = (u64)v.iov_base;
+		w->avail = v.iov_len < w->left ? v.iov_len : w->left;
+		return 0;
+	}
+	if (w->skip) {
+		k = w->skip < w->avail ? w->skip : w->avail;
+		w->skip -= k;
+	} else {
+		u8 piece[16] = {};
+		u8 hdr[9];
+
+		k = 9 - w->have < w->avail ? 9 - w->have : w->avail;
+		if (k < 1 || k > 9 || bpf_probe_read_user(piece, k & 15, (void *)w->base)) {
+			w->bad = 1;
+			return 1;
+		}
+#pragma unroll
+		for (int j = 0; j < 9; j++) {
+			u32 len = 0;
+
+			if (j >= k)
+				break;
+			if (w->have < 8) {
+				w->first8 = w->first8 << 8 | piece[j];
+				w->have++;
+				continue;
+			}
+			w->have = 0;
+			hdr[0] = w->first8 >> 56;
+			hdr[1] = w->first8 >> 48;
+			hdr[2] = w->first8 >> 40;
+			hdr[3] = w->first8 >> 32;
+			hdr[4] = w->first8 >> 24;
+			hdr[5] = w->first8 >> 16;
+			hdr[6] = w->first8 >> 8;
+			hdr[7] = w->first8;
+			hdr[8] = piece[j];
+			if (w->frames++ >= H2_CHAIN || !h2_plausible(hdr, &len)) {
+				w->bad = 1;
+				return 1;
+			}
+			w->skip = len;
+		}
+	}
+	w->base += k;
+	w->avail -= k;
+	w->left -= k;
+	return 0;
 }
 
 #endif

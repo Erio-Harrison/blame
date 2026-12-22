@@ -13,12 +13,28 @@
 #ifndef BLAME_HTTP1_H
 #define BLAME_HTTP1_H
 
-/* Segments of one call that are looked at: three iovecs and "the rest". */
+#include "iov.h"
+
+/*
+ * Segments of one call that are held at a time: three iovecs and "the rest",
+ * whose iovecs are fetched one after the other as the parser gets to them.
+ */
 #define HTTP_SEGS 4
+/*
+ * Buffers of one rustls write kept (tls/rustls.h); a power of two. hyper
+ * hands over up to 64 at a time.
+ */
+#define RS_CHUNKS 64
 /* Bytes fetched from user memory at a time; a power of two. */
 #define HTTP_BUF 256
-/* Parser steps per call. A step is one scanned byte or one skipped body. */
-#define HTTP_STEPS 4096
+/*
+ * Parser steps per call. A step is one scanned byte, one skipped stretch of a
+ * body, or up to HTTP_BUF bytes passed over that nothing is read from (a
+ * header value that is not looked at, the query string of a request line).
+ * A call whose data is not through by then is a desync: that is some 16 KB
+ * of header names and chunk sizes, with their values and data not counted.
+ */
+#define HTTP_STEPS 16384
 /* Requests that can await a response on one connection; a power of two. */
 #define REQ_QUEUE 16
 /* Messages of one call that are acted on; more than that is a desync. */
@@ -42,7 +58,20 @@ enum http_state {
 	HS_UNSYNC,
 	/* The connection switched protocols: nothing more is parsed on it. */
 	HS_OPAQUE,
+	/*
+	 * A PROXY protocol header, which a load balancer puts before the first
+	 * request of a connection: version 1's line; version 2's fixed part
+	 * after its first NUL; the addresses and TLVs its length counts.
+	 */
+	HS_PROXY_LINE,
+	HS_PROXY_HEAD,
+	HS_PROXY_SKIP,
 };
+
+/* The longest PROXY protocol version 1 line, with its CRLF. */
+#define PROXY_LINE_MAX 107
+/* Version 2's signature from its first NUL on; before it are two CRLF, read as blank lines. */
+static const char PROXY_V2_SIG[8] = "\0\r\nQUIT\n";
 
 #define HF_LENGTH 1
 #define HF_CHUNKED 2
@@ -98,7 +127,12 @@ struct http_dir {
 	/* The trace id of a traceparent value being read; any digit not zero. */
 	u8 trace[16];
 	u8 trace_nonzero;
-	u8 _pad[7];
+	/*
+	 * Nothing has been read in this direction since the connection was
+	 * accepted: a PROXY protocol header can only come here.
+	 */
+	u8 first;
+	u8 _pad[6];
 };
 
 /* One call's worth of parsing; lives in a per-CPU scratch slot. */
@@ -109,6 +143,20 @@ struct http_run {
 	u32 nseg;
 	u32 si;
 	u64 so;
+	/*
+	 * A vectored call with more iovecs than segments: the array, how many
+	 * it has, the next to fetch, the bytes of the call still in them, and
+	 * the segment they are fetched into one by one (HTTP_SEGS: none).
+	 * iov_unread: one of them could not be fetched.
+	 */
+	u64 iov;
+	u64 iovcnt;
+	u64 iov_next;
+	u64 iov_left;
+	u32 iov_seg;
+	u32 iov_unread;
+	/* The array is a copy in kernel memory, not the caller's. */
+	u64 iov_kern;
 	u64 buf_so;
 	u64 buf_len;
 	u32 buf_si;
@@ -147,13 +195,57 @@ struct http_run {
 
 #define FOURCC(a, b, c, d) ((u32)(a) | ((u32)(b) << 8) | ((u32)(c) << 16) | ((u32)(d) << 24))
 
+/*
+ * Whether a start line's first four bytes begin a method: those of the IANA
+ * HTTP method registry (HTTP itself, WebDAV and its extensions, QUERY) and
+ * PURGE, which caches take. "PRI " is not one: it begins HTTP/2. A method a
+ * program made up for itself is not known here, and its requests are not seen.
+ */
 static __always_inline bool http_method(u32 w)
 {
-	return w == FOURCC('G', 'E', 'T', ' ') || w == FOURCC('P', 'O', 'S', 'T') ||
-	       w == FOURCC('P', 'U', 'T', ' ') || w == FOURCC('H', 'E', 'A', 'D') ||
-	       w == FOURCC('D', 'E', 'L', 'E') || w == FOURCC('O', 'P', 'T', 'I') ||
-	       w == FOURCC('P', 'A', 'T', 'C') || w == FOURCC('C', 'O', 'N', 'N') ||
-	       w == FOURCC('T', 'R', 'A', 'C');
+	switch (w) {
+	case FOURCC('G', 'E', 'T', ' '):
+	case FOURCC('P', 'O', 'S', 'T'):
+	case FOURCC('P', 'U', 'T', ' '):
+	case FOURCC('H', 'E', 'A', 'D'):
+	case FOURCC('D', 'E', 'L', 'E'):
+	case FOURCC('O', 'P', 'T', 'I'):
+	case FOURCC('P', 'A', 'T', 'C'):
+	case FOURCC('C', 'O', 'N', 'N'):
+	case FOURCC('T', 'R', 'A', 'C'):
+	case FOURCC('Q', 'U', 'E', 'R'):
+	case FOURCC('P', 'U', 'R', 'G'):
+	/* PROPFIND, PROPPATCH */
+	case FOURCC('P', 'R', 'O', 'P'):
+	case FOURCC('M', 'K', 'C', 'O'):
+	case FOURCC('C', 'O', 'P', 'Y'):
+	case FOURCC('M', 'O', 'V', 'E'):
+	case FOURCC('L', 'O', 'C', 'K'):
+	case FOURCC('U', 'N', 'L', 'O'):
+	case FOURCC('R', 'E', 'P', 'O'):
+	case FOURCC('S', 'E', 'A', 'R'):
+	case FOURCC('A', 'C', 'L', ' '):
+	case FOURCC('B', 'I', 'N', 'D'):
+	case FOURCC('U', 'N', 'B', 'I'):
+	case FOURCC('R', 'E', 'B', 'I'):
+	case FOURCC('L', 'I', 'N', 'K'):
+	case FOURCC('U', 'N', 'L', 'I'):
+	case FOURCC('M', 'E', 'R', 'G'):
+	case FOURCC('L', 'A', 'B', 'E'):
+	case FOURCC('U', 'P', 'D', 'A'):
+	case FOURCC('O', 'R', 'D', 'E'):
+	/* CHECKIN, CHECKOUT */
+	case FOURCC('C', 'H', 'E', 'C'):
+	case FOURCC('U', 'N', 'C', 'H'):
+	case FOURCC('V', 'E', 'R', 'S'):
+	case FOURCC('B', 'A', 'S', 'E'):
+	case FOURCC('M', 'K', 'A', 'C'):
+	case FOURCC('M', 'K', 'C', 'A'):
+	case FOURCC('M', 'K', 'R', 'E'):
+	case FOURCC('M', 'K', 'W', 'O'):
+		return true;
+	}
+	return false;
 }
 
 static __always_inline u8 http_lower(u8 ch)
@@ -183,6 +275,7 @@ static __always_inline void http_reset(struct http_dir *h)
 static __always_inline void http_lost(struct http_run *x)
 {
 	x->h.st = HS_UNSYNC;
+	x->h.first = 0;
 	x->desync++;
 }
 
@@ -289,6 +382,14 @@ static __always_inline void http_line_byte(struct http_run *x, u8 ch)
 	if (h->lpos < 4)
 		h->m4 |= (u32)ch << (8 * h->lpos);
 	if (h->lpos == 3) {
+		u8 first = h->first;
+
+		h->first = 0;
+		if (first && !x->is_resp && h->m4 == FOURCC('P', 'R', 'O', 'X')) {
+			h->st = HS_PROXY_LINE;
+			h->lpos = 4;
+			return;
+		}
 		/* The fourth byte says whether this is HTTP/1 at all. */
 		if (x->is_resp ? h->m4 != FOURCC('H', 'T', 'T', 'P') : !http_method(h->m4)) {
 			http_lost(x);
@@ -438,6 +539,12 @@ static __always_inline void http_byte(struct http_run *x, u8 ch)
 		/* Blank lines between messages are allowed. */
 		if (ch == '\r' || ch == '\n')
 			return;
+		if (ch == 0 && h->first && !x->is_resp) {
+			h->first = 0;
+			h->st = HS_PROXY_HEAD;
+			h->npos = 1;
+			return;
+		}
 		h->st = HS_LINE;
 		h->lpos = 0;
 		h->lsp = 0;
@@ -449,6 +556,35 @@ static __always_inline void http_byte(struct http_run *x, u8 ch)
 		return;
 	case HS_LINE:
 		http_line_byte(x, ch);
+		return;
+	case HS_PROXY_LINE:
+		/* "PROXY " and the rest of its line: the request comes after it. */
+		if ((h->lpos == 4 && ch != 'Y') || (h->lpos == 5 && ch != ' ') ||
+		    h->lpos >= PROXY_LINE_MAX) {
+			http_lost(x);
+			return;
+		}
+		h->lpos++;
+		if (ch == '\n')
+			http_reset(h);
+		return;
+	case HS_PROXY_HEAD:
+		/* npos: bytes from the signature's NUL on. 8: version and command, 9: family, 10 and 11: length. */
+		if (h->npos < 8 ? ch != (u8)PROXY_V2_SIG[h->npos & 7] : h->npos == 8 && (ch >> 4) != 2) {
+			http_lost(x);
+			return;
+		}
+		if (h->npos == 10)
+			h->num = (u64)ch << 8;
+		if (h->npos == 11) {
+			h->remain = h->num | ch;
+			if (h->remain)
+				h->st = HS_PROXY_SKIP;
+			else
+				http_reset(h);
+			return;
+		}
+		h->npos++;
 		return;
 	case HS_HNAME:
 		if (h->npos == 0 && ch == '\r') {
@@ -663,6 +799,27 @@ static long http_step(u32 i, void *ctx)
 		return 1;
 	left = x->seg_len[si & (HTTP_SEGS - 1)] - x->so;
 	if (left == 0) {
+		if (si == x->iov_seg && x->iov_left) {
+			/* The next iovec of the call takes the segment's place. */
+			struct iovec v;
+
+			if (x->iov_next >= x->iovcnt ||
+			    iov_entry(&v, x->iov, x->iov_next, x->iov_kern)) {
+				/* What is left is counted but cannot be looked at. */
+				x->seg_base[si & (HTTP_SEGS - 1)] = 0;
+				x->seg_len[si & (HTTP_SEGS - 1)] = x->iov_left;
+				x->iov_left = 0;
+				x->iov_unread = 1;
+			} else {
+				x->iov_next++;
+				x->seg_base[si & (HTTP_SEGS - 1)] = (u64)v.iov_base;
+				x->seg_len[si & (HTTP_SEGS - 1)] = v.iov_len < x->iov_left ? v.iov_len : x->iov_left;
+				x->iov_left -= x->seg_len[si & (HTTP_SEGS - 1)];
+			}
+			x->so = 0;
+			x->buf_si = ~0u;
+			return 0;
+		}
 		x->si++;
 		x->so = 0;
 		return 0;
@@ -672,7 +829,7 @@ static long http_step(u32 i, void *ctx)
 		x->si = x->nseg;
 		return 1;
 	}
-	if (h->st == HS_BODY || h->st == HS_CHUNK_DATA) {
+	if (h->st == HS_BODY || h->st == HS_CHUNK_DATA || h->st == HS_PROXY_SKIP) {
 		u64 k = h->remain < left ? h->remain : left;
 
 		x->so += k;
@@ -680,6 +837,8 @@ static long http_step(u32 i, void *ctx)
 		if (h->remain == 0) {
 			if (h->st == HS_BODY) {
 				http_message_done(x);
+			} else if (h->st == HS_PROXY_SKIP) {
+				http_reset(h);
 			} else {
 				h->st = HS_CHUNK_END;
 				h->npos = 0;
@@ -707,6 +866,24 @@ static long http_step(u32 i, void *ctx)
 		x->buf_si = si;
 		x->buf_so = x->so;
 		x->buf_len = n;
+	}
+	/*
+	 * Bytes nothing is read from are passed over up to the end of their
+	 * line, as far as they are fetched: a header value that is not looked
+	 * at (a cookie of kilobytes), a request line past its path.
+	 */
+	if ((h->st == HS_HVAL && !h->hk) || (h->st == HS_LINE && !x->is_resp && h->lsp == 2 && h->lpos >= 4)) {
+		u32 at = x->so - x->buf_so, n = 0;
+
+		for (int j = 0; j < HTTP_BUF; j++) {
+			if (at + n >= x->buf_len || x->buf[(at + n) & (HTTP_BUF - 1)] == '\n')
+				break;
+			n++;
+		}
+		if (n) {
+			x->so += n;
+			return 0;
+		}
 	}
 	http_byte(x, x->buf[(x->so - x->buf_so) & (HTTP_BUF - 1)]);
 	x->so++;

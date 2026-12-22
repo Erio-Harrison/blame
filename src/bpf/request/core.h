@@ -42,6 +42,8 @@ static __always_inline u64 req_start(struct conn *c, struct carrier *cr, u64 now
 
 static __always_inline void req_abort(u64 id)
 {
+	if (!req_running)
+		return;
 	if (!bpf_map_delete_elem(&REQ_TABLE, &id))
 		bump(REQ_ABORTED);
 }
@@ -326,7 +328,7 @@ static __always_inline void req_end(u64 id, u64 end_ns, u16 status, u8 flags,
 {
 	struct req_state *req = bpf_map_lookup_elem(&REQ_TABLE, &id);
 
-	if (!req)
+	if (!req || !req_running)
 		return;
 	req->end_ns = end_ns;
 	req->end_status = status;

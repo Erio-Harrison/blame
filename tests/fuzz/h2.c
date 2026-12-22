@@ -77,6 +77,7 @@ static long bpf_probe_read_user(void *dst, u32 n, const void *src)
 	memcpy(dst, src, n);
 	return 0;
 }
+#define bpf_probe_read_kernel bpf_probe_read_user
 static u64 bpf_ringbuf_query(void *m, u64 f) { (void)m; (void)f; return 0; }
 
 #define MAXHB (1 << 16)
@@ -356,6 +357,29 @@ static void check(const u8 *d, size_t len, size_t from, int tx, u32 max_sid, con
 	}
 }
 
+/*
+ * h2_chain_iov() (request/http2.h) of `n` bytes at `p` given as buffers of
+ * `piece` bytes: what a vectored call's bytes are walked with.
+ */
+static bool chain_iov(const u8 *p, size_t n, size_t piece)
+{
+	static struct iovec v[H2_CHAIN_IOVS + 1];
+	struct h2_walk w = {}, *wp = &w;
+	size_t k = 0;
+
+	for (size_t off = 0; off < n && k < H2_CHAIN_IOVS + 1; off += piece, k++) {
+		v[k].iov_base = (void *)(p + off);
+		v[k].iov_len = n - off < piece ? n - off : piece;
+	}
+	w.iov = (u64)(uintptr_t)v;
+	w.iovcnt = k;
+	w.left = n;
+	for (u32 i = 0; i < H2_CHAIN_STEPS; i++)
+		if (h2_walk_step(i, &wp))
+			break;
+	return !w.bad && !w.left && !w.have && !w.skip && w.frames;
+}
+
 int LLVMFuzzerTestOneInput(const u8 *in, size_t n)
 {
 	static struct h2_run X;
@@ -490,6 +514,13 @@ int LLVMFuzzerTestOneInput(const u8 *in, size_t n)
 		struct iovec iov[HTTP_SEGS];
 		size_t clen = cs.end[c] - cs.start[c];
 
+		/* A call's bytes in up to 17 buffers are frames end to end, or not, as in one. */
+		if (clen >= 9 && clen == cs.len[c][0] && cs.base[c][0]) {
+			size_t piece = clen / (1 + (in[1] >> 4)) + 1;
+
+			if (chain_iov(data + cs.start[c], clen, piece) != h2_chain(cs.base[c][0], clen))
+				fail("vectored-chain-differs", c);
+		}
 		if (!dir.synced) {
 			/* h2_sync */
 			u64 base = cs.base[c][0], blen = cs.len[c][0];

@@ -1,0 +1,10 @@
+0PPROXY TCP4 192.0.2.10 192.0.2.20 51234 443
+GET /a/1 HTTP/1.1
+Host: x
+traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01
+
+POST /b HTTP/1.1
+Content-Length: 3
+
+abcGET /c HTTP/1.1
+

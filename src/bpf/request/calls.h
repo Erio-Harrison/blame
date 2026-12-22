@@ -53,11 +53,16 @@ static __always_inline void on_data(struct sock *sk, struct carrier *cr, bool rx
 		if (!c)
 			return;
 	}
-	if (!tls && rx && tls_hello(sk, c, cr, d))
+	if (!tls && rx && tls_hello(sk, c, cr, d)) {
+		ready_taken(c);
 		return;
+	}
 	/* Ciphertext is not looked at: a TLS connection's socket calls only in directions kernel TLS has the keys of. */
-	if (c->tls != tls && !(c->tls == 2 && !tls && (c->ktls & (rx ? KTLS_RX : KTLS_TX))))
+	if (c->tls != tls && !(c->tls == 2 && !tls && (c->ktls & (rx ? KTLS_RX : KTLS_TX)))) {
+		if (rx && !tls)
+			ready_taken(c);
 		return;
+	}
 	settle_cpu(cr, now);
 	/* What was settled is the request's now: its unit's open stretch starts again here. */
 	unit_doing(cr, now, BIND_RUNNING);
@@ -69,7 +74,8 @@ static __always_inline void on_data(struct sock *sk, struct carrier *cr, bool rx
 	} else if (c->proto != PROTO_HTTP1 && h2_call(c, key, cr, rx, d, now)) {
 		/* HTTP/2. */
 	} else {
-		if (d->truncated)
+		/* Segments with no address to read them at; those of an iovec array are fetched (http_parse). */
+		if (d->truncated && !d->iov)
 			bump(REQ_IOV_TRUNCATED);
 		if (rx)
 			on_client_read(c, key, cr, d, now);
@@ -88,6 +94,8 @@ enum {
 	NR_SENDTO,
 	NR_SENDMSG,
 	NR_SENDFILE,
+	/* Into a socket, or out of one (carrier.sc_a3 set: a read). */
+	NR_SPLICE,
 	NR_CONNECT,
 };
 
@@ -116,7 +124,7 @@ static __always_inline int call_enter(struct trace_event_raw_sys_enter *ctx, u8 
 	if (nr == NR_RECVFROM)
 		cr->sc_a3 = ctx->args[3];
 	/* A downstream call starts when its write does, not when that returns. */
-	if (nr >= NR_WRITE && nr <= NR_SENDFILE)
+	if (nr >= NR_WRITE && nr <= NR_SPLICE)
 		cr->sc_ns = bpf_ktime_get_boot_ns();
 	return 0;
 }
@@ -200,6 +208,10 @@ static __always_inline void call_iovecs(struct call_data *d, u64 iov, u64 count,
 /* What the socket calls tell the probes of TLS libraries (tls/). */
 static __always_inline void go_tls_saw_socket(u64 sk);
 static __always_inline void tls_mark(struct sock *sk);
+static __noinline int rs_tx_park(struct carrier *cr);
+static __noinline int rs_tx_unpark(struct carrier *cr, u64 sk);
+static __noinline int rs_tx_unsent(struct carrier *cr, long ret, u64 sk);
+extern s64 rs_parked_n;
 
 static __always_inline bool nr_is_write(u8 nr)
 {
@@ -221,26 +233,29 @@ static __always_inline bool unit_eq(const struct unit_key *a, const struct unit_
 static __always_inline bool rs_tx_take(struct carrier *cr, u64 sk, struct call_data *d)
 {
 	u64 key = sk;
-	u8 n = cr->rs_tx;
 	struct conn *c;
 
-	cr->rs_tx = 0;
-	if (!sk || !unit_eq(&cr->rs_tx_unit, &cr->unit)) {
-		bump(TLS_NO_SOCKET);
+	/* Another unit's: it waits for that one's write, if a task's. */
+	if (sk && !unit_eq(&cr->rs_tx_unit, &cr->unit)) {
+		rs_tx_park(cr);
 		return false;
 	}
+	if (!sk || (cr->rs_tx_wait && cr->rs_tx_p.sk != sk)) {
+		/* Not its write: it was for the call after, unless that found its socket full. */
+		if (!cr->rs_tx_wait) {
+			cr->rs_tx = 0;
+			bump(TLS_NO_SOCKET);
+		}
+		return false;
+	}
+	cr->rs_tx = 0;
+	cr->rs_tx_wait = 0;
 	tls_mark((struct sock *)sk);
 	c = bpf_map_lookup_elem(&REQ_CONNS, &key);
 	if (!c || c->tls != 1)
 		return false;
-#pragma unroll
-	for (int i = 0; i < HTTP_SEGS; i++) {
-		d->base[i] = cr->rs_tx_base[i];
-		d->len[i] = cr->rs_tx_len[i];
-	}
-	d->nseg = n > HTTP_SEGS ? HTTP_SEGS : n;
-	d->truncated = n && !d->base[(d->nseg - 1) & (HTTP_SEGS - 1)];
-	d->total = cr->rs_tx_total;
+	/* All of it was worked out where it was handed over: one way through here. */
+	*d = cr->rs_tx_d;
 	return true;
 }
 
@@ -273,21 +288,20 @@ static __always_inline int call_exit(struct trace_event_raw_sys_exit *ctx, u8 nr
 {
 	struct carrier *cr = carrier_of_current(false);
 	struct call_data d = {};
-	bool plain = false;
+	bool plain = false, rd;
 	struct sock *sk;
 	long ret = ctx->ret;
 
 	if (!cr || cr->sc_nr != nr)
 		return 0;
 	cr->sc_nr = 0;
+	rd = nr <= NR_RECVMSG || (nr == NR_SPLICE && cr->sc_a3);
 	if (ret == -EAGAIN)
 		call_would_block(cr);
 	if (ret <= 0) {
-		/* A write the socket did not take: what rustls handed over is not seen. */
-		if (cr->rs_tx && nr_is_write(nr) && fd_to_sk((int)cr->sc_fd)) {
-			cr->rs_tx = 0;
-			bump(TLS_NO_SOCKET);
-		}
+		/* A write the socket did not take: what rustls handed over waits, or is not seen. */
+		if (cr->rs_tx && nr_is_write(nr))
+			rs_tx_unsent(cr, ret, (u64)fd_to_sk((int)cr->sc_fd));
 		return 0;
 	}
 	sk = fd_to_sk((int)cr->sc_fd);
@@ -299,11 +313,14 @@ static __always_inline int call_exit(struct trace_event_raw_sys_exit *ctx, u8 nr
 		cr->tls_sk = (u64)sk;
 	else if (cr->rt.flags & PROC_F_GO_TLS)
 		go_tls_saw_socket((u64)sk);
-	if (nr <= NR_RECVMSG) {
+	if (rd) {
 		cr->rs_rd_sk = (u64)sk;
 		cr->rs_rd_unit = cr->unit;
 		path_read(cr, (u64)sk);
 	}
+	/* rustls: what the unit could not send before, on whichever thread (tls/rustls.h). */
+	if (rs_parked_n > 0 && !cr->rs_tx && nr_is_write(nr))
+		rs_tx_unpark(cr, (u64)sk);
 	/* rustls: the plaintext it was handed goes out in this write, or is not seen. */
 	if (cr->rs_tx && rs_tx_take(cr, nr_is_write(nr) ? (u64)sk : 0, &d))
 		plain = true;
@@ -339,8 +356,9 @@ static __always_inline int call_exit(struct trace_event_raw_sys_exit *ctx, u8 nr
 		call_iovecs(&d, (u64)msg.msg_iov, msg.msg_iovlen, ret);
 		break;
 	}
+	case NR_SPLICE:
 	case NR_SENDFILE:
-		/* The bytes come from a file: counted, not seen. */
+		/* The bytes come from a file or go by a pipe: counted, not seen. */
 		d.nseg = 1;
 		d.len[0] = ret;
 		break;
@@ -348,13 +366,13 @@ static __always_inline int call_exit(struct trace_event_raw_sys_exit *ctx, u8 nr
 	if (!plain)
 		d.total = ret;
 	/* An HTTP/2 client's connection (request/h2c.h): where its frames are. */
-	if (nr <= NR_RECVMSG && (cr->rt.flags & PROC_F_PARK) && d.nseg == 1 && d.base[0] && d.len[0] == ret)
+	if (rd && (cr->rt.flags & PROC_F_PARK) && d.nseg == 1 && d.base[0] && d.len[0] == ret)
 		h2c_read((u64)sk, d.base[0], (u32)ret);
-	else if (nr <= NR_RECVMSG && (cr->rt.flags & PROC_F_H2C))
+	else if (rd && (cr->rt.flags & PROC_F_H2C))
 		h2c_unread((u64)sk);
-	else if (nr > NR_RECVMSG && (cr->rt.flags & PROC_F_H2C) && d.nseg && d.base[0])
+	else if (!rd && (cr->rt.flags & PROC_F_H2C) && d.nseg && d.base[0])
 		h2c_wrote((u64)sk, d.base[0], d.len[0]);
-	on_data(sk, cr, nr <= NR_RECVMSG, &d, plain);
+	on_data(sk, cr, rd, &d, plain);
 	return 0;
 }
 
@@ -418,6 +436,36 @@ SOCKET_CALL(writev, NR_WRITEV)
 SOCKET_CALL(sendto, NR_SENDTO)
 SOCKET_CALL(sendmsg, NR_SENDMSG)
 SOCKET_CALL(sendfile64, NR_SENDFILE)
+
+/*
+ * splice moves bytes between a socket and a pipe without the program seeing
+ * them: into a socket as sendfile does (a proxy passing a body on, HAProxy
+ * and Go's io.Copy between connections among them), out of one as a read
+ * whose bytes are counted, not seen.
+ */
+SEC("tracepoint/syscalls/sys_enter_splice")
+int req_enter_splice(struct trace_event_raw_sys_enter *ctx)
+{
+	struct carrier *cr;
+
+	call_enter(ctx, NR_SPLICE);
+	cr = carrier_of_current(false);
+	if (!cr || cr->sc_nr != NR_SPLICE)
+		return 0;
+	/* splice(fd_in, off_in, fd_out, off_out, len, flags): one of the two is a pipe. */
+	cr->sc_a3 = 1;
+	if (fd_to_sk((int)ctx->args[2])) {
+		cr->sc_fd = ctx->args[2];
+		cr->sc_a3 = 0;
+	}
+	return 0;
+}
+
+SEC("tracepoint/syscalls/sys_exit_splice")
+int req_exit_splice(struct trace_event_raw_sys_exit *ctx)
+{
+	return call_exit(ctx, NR_SPLICE);
+}
 
 /*
  * Only the return value is needed, so an accept that was already blocked
@@ -525,8 +573,20 @@ int BPF_PROG(req_tcp_close, struct sock *sk)
 			conn_closed(c);
 		/* A response without a length ends with the connection. */
 		if (c->tx.st == HS_BODY_EOF && c->popped != c->pushed) {
-			req_finish(c->queue[c->popped & (REQ_QUEUE - 1)], c->last_tx_ns, c->tx.status,
-				   REQ_F_ENDED_BY_CLOSE, NULL, 0);
+			u64 id = c->queue[c->popped & (REQ_QUEUE - 1)];
+			struct carrier *cr = carrier_of_current(false);
+
+			/*
+			 * The unit that closes is as a rule the one that answered. It
+			 * has given the request its time up to the last write
+			 * (on_client_write), which was the request's end: what it did
+			 * since is no request's, and it is bound to none from here.
+			 */
+			if (cr && cr->req_id == id) {
+				acc_clear(&cr->acc);
+				unbind(cr);
+			}
+			req_finish(id, c->last_tx_ns, c->tx.status, REQ_F_ENDED_BY_CLOSE, NULL, 0);
 			c->popped++;
 		}
 		conn_abort_pending(c);

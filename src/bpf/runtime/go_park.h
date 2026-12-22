@@ -168,7 +168,8 @@ int up_go_ready(struct pt_regs *ctx)
 {
 	struct carrier *cr = carrier_of_current(false);
 	struct unit_key wakee, waker = {};
-	u64 gp, goid, by;
+	struct unit_path *p;
+	u64 gp, goid, by, now;
 
 	if (!cr)
 		return 0;
@@ -183,8 +184,11 @@ int up_go_ready(struct pt_regs *ctx)
 	by = go_curg_goid(ctx, &cr->rt);
 	if (by)
 		waker = goroutine(cr->unit.tgid, by);
+	now = bpf_ktime_get_boot_ns();
 	/* Timers and the like: no unit woke it, and no socket. */
-	path_wake(&wakee, by ? &waker : NULL, NULL, bpf_ktime_get_boot_ns());
+	p = path_wake(&wakee, by ? &waker : NULL, NULL, now);
+	if (by && cr->unit.kind == UNIT_GOROUTINE && cr->unit.id == by)
+		path_woken_for(p, cr, &wakee);
 	return 0;
 }
 

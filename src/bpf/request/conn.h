@@ -93,6 +93,7 @@ static __always_inline struct conn *conn_new(struct sock *sk, u8 cls)
 	if (cls && !req_attaching) {
 		c->cls = cls;
 		c->fresh = 1;
+		c->rx.first = 1;
 		c->rx.st = HS_START;
 		c->tx.st = HS_START;
 	} else if (cls) {
@@ -115,6 +116,39 @@ static __always_inline struct conn *conn_new(struct sock *sk, u8 cls)
 		return NULL;
 	}
 	return bpf_map_lookup_elem(&REQ_CONNS, &key);
+}
+
+/*
+ * A read of ciphertext: what it took has been readable since ready_ns, and
+ * is the request's the library gives out next. A handshake's records are
+ * read the same way and given out to nobody, so the first request's wait
+ * starts at its own arrival and not at the handshake's.
+ */
+static __always_inline void ready_taken(struct conn *c)
+{
+	if (c->cls != CONN_CLIENT || !c->ready_ns)
+		return;
+	c->ready_last = c->ready_ns;
+	c->ready_ns = 0;
+}
+
+/*
+ * Since when the bytes a read is giving out were there, once: a TLS
+ * library's plaintext is what the last read of ciphertext took, and what
+ * arrived since is the next read's.
+ */
+static __always_inline u64 ready_take(struct conn *c)
+{
+	u64 ready;
+
+	if (c->tls == 1) {
+		ready = c->ready_last;
+		c->ready_last = 0;
+	} else {
+		ready = c->ready_ns;
+		c->ready_ns = 0;
+	}
+	return ready;
 }
 
 #endif

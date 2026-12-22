@@ -44,6 +44,17 @@ const RING_BYTES: u32 = 8 << 20;
 /// The parser runs in `bpf_loop`, which arrived in this kernel version.
 const KERNEL_MIN: (u32, u32) = (5, 17);
 
+impl Attached {
+    /// From here on the kernel side ends no request: those that would end
+    /// stay in flight. Called before the run is summed up, so that the
+    /// records still in the buffer are the last and the counts read after
+    /// them are of the same requests.
+    pub(super) fn stop_requests(&self) {
+        // SAFETY: points into the object's mapped data (see `rt_gen`).
+        unsafe { self.req_running.write_volatile(0) };
+    }
+}
+
 pub(super) struct Attached {
     /// Declared first so the programs are detached before the object closes.
     pub(super) _links: Vec<Link>,
@@ -56,6 +67,8 @@ pub(super) struct Attached {
     /// The kernel side's `rt_gen`, in the object's memory-mapped data. The
     /// skeleton is never freed (see `bpf::open`), so the pointer stays valid.
     pub(super) rt_gen: *mut u32,
+    /// The kernel side's `req_running`, likewise.
+    req_running: *mut u32,
     /// What was found in the processes traced from the start.
     pub(super) notes: Vec<ProcessNote>,
     pub(super) table_bytes: u64,
@@ -402,7 +415,7 @@ pub(super) fn attach(opt: &Opt) -> Result<Attached> {
     // being put on, after the look above and before the one that sees new
     // threads was there, is asleep unknown to them like the ones before it.
     follow_sleepers(&skel);
-    let (rt_gen, req_attaching) = skel
+    let (rt_gen, req_attaching, req_running) = skel
         .maps
         .data_data
         .as_deref_mut()
@@ -410,6 +423,7 @@ pub(super) fn attach(opt: &Opt) -> Result<Attached> {
             (
                 std::ptr::from_mut(&mut data.rt_gen),
                 std::ptr::from_mut(&mut data.req_attaching),
+                std::ptr::from_mut(&mut data.req_running),
             )
         })
         .context("the eBPF object has no writable data")?;
@@ -423,6 +437,7 @@ pub(super) fn attach(opt: &Opt) -> Result<Attached> {
     unsafe { rt_gen.write_volatile(rt_gen.read_volatile().wrapping_add(1)) };
     Ok(Attached {
         rt_gen,
+        req_running,
         notes,
         _links: links,
         probes: RefCell::new(probes),

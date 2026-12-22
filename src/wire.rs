@@ -638,8 +638,9 @@ pub enum Counter {
     ReqResponseUnmatched = 13,
     /// Time reported for a request that had already finished.
     ReqLateTime = 14,
-    /// A vectored call had more segments than are read; the rest count as
-    /// body bytes.
+    /// A vectored call had segments that could not be read (TLS records
+    /// beyond those kept, an iovec that could not be fetched); they count
+    /// as body bytes.
     ReqIovTruncated = 15,
     /// Per-thread state could not be allocated; the thread is not followed.
     ReqCarrierFailed = 16,
@@ -739,10 +740,15 @@ pub enum Counter {
     TimerLate = 43,
     /// By how much, in all.
     TimerLateNs = 44,
+    /// Responses written by a thread that had not read the request, whose
+    /// time since it last had nothing to do was more than the request had
+    /// lasted: what could only be from before the request was left out, the
+    /// waits first, and what the request is given may not be what was its.
+    ReqRetroClipped = 45,
 }
 
 /// Number of slots in the counter array.
-pub const COUNTER_MAX: u32 = 45;
+pub const COUNTER_MAX: u32 = 46;
 
 impl Counter {
     pub const ALL: [Self; COUNTER_MAX as usize] = [
@@ -791,6 +797,7 @@ impl Counter {
         Self::WaitUnwindCut,
         Self::TimerLate,
         Self::TimerLateNs,
+        Self::ReqRetroClipped,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -840,6 +847,7 @@ impl Counter {
             Self::WaitUnwindCut => "wait_unwind_cut",
             Self::TimerLate => "timer_late",
             Self::TimerLateNs => "timer_late_ns",
+            Self::ReqRetroClipped => "req_retro_clipped",
         }
     }
 
@@ -892,7 +900,8 @@ impl Counter {
             | Self::TlsUnread
             | Self::H2cUnsynced
             | Self::H2cUnplaced
-            | Self::WaitStackFailed => true,
+            | Self::WaitStackFailed
+            | Self::ReqRetroClipped => true,
         }
     }
 }
@@ -1049,6 +1058,13 @@ impl RequestEvent {
 
     pub fn latency_ns(&self) -> u64 {
         self.end_boot_ns.saturating_sub(self.hdr.ts_boot_ns)
+    }
+
+    /// Whether time was attributed to the request: by a unit bound to it
+    /// while it ran, or claimed when the response was written. A request
+    /// printed with its time is one counted in its method's means.
+    pub fn timed(&self) -> bool {
+        self.observed_ns + self.retro_ns > 0
     }
 
     /// Why the request's own goroutine or task was on no thread, by

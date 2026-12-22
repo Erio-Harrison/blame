@@ -278,11 +278,25 @@ static __always_inline void unbind(struct carrier *cr)
 	cr->source = SRC_NONE;
 }
 
+/*
+ * The request an unbound thread was handed work of (carrier.relay_req), if
+ * it is still in flight: a thread it wakes is handed that work in turn.
+ */
+static __always_inline u64 relay_of(struct carrier *waker)
+{
+	u64 id = waker->relay_req;
+
+	if (id && !bpf_map_lookup_elem(&REQ_TABLE, &id))
+		waker->relay_req = id = 0;
+	return id;
+}
+
 /* The unit read the request itself. What it did before was not for it. */
 static __always_inline void bind_observed(struct carrier *cr, u64 req_id, u64 sk)
 {
 	unbind(cr);
 	acc_clear(&cr->pend);
+	cr->relay_req = 0;
 	cr->req_id = req_id;
 	cr->req_sk = sk;
 	cr->source = SRC_OBSERVED;
@@ -635,6 +649,8 @@ static __always_inline void taken_settle(struct carrier *cr, u64 now)
 	}
 }
 
+static __noinline int rs_tx_park(struct carrier *cr);
+
 /*
  * A probe in the runtime says the thread runs `unit` from now on: what it
  * did until now was the previous unit's, and the new unit's binding is
@@ -649,8 +665,12 @@ static __always_inline void unit_set(struct carrier *cr, const struct unit_key *
 		return;
 	taken_settle(cr, now);
 	settle_cpu(cr, now);
-	if (unit->kind != cr->unit.kind || unit->id != cr->unit.id)
+	if (unit->kind != cr->unit.kind || unit->id != cr->unit.id) {
 		unit_off(cr, now, PARK_QUEUE);
+		/* What it gave rustls to send and has not written goes with it (tls/rustls.h). */
+		if (cr->rs_tx)
+			rs_tx_park(cr);
+	}
 	/*
 	 * The request the thread was working for is gone: so is the binding
 	 * that led to it, unless the unit has been handed another since (a

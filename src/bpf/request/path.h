@@ -95,6 +95,15 @@ struct unit_path {
 	 * it may go on on another thread before it acts on what it read.
 	 */
 	u64 rd_sk;
+	/*
+	 * The request the unit that woke it worked for (0: none, or no unit woke
+	 * it), until it leaves its thread to wait again: what it does meanwhile
+	 * on a connection the process calls out on is that request's call
+	 * (works_for). for_next: woken so while it ran, which is for its next
+	 * run.
+	 */
+	u64 for_req;
+	u64 for_next;
 };
 
 /*
@@ -200,6 +209,72 @@ static __always_inline struct unit_path *path_of(const struct unit_key *unit, bo
 	__builtin_memset(fresh, 0, sizeof(*fresh));
 	bpf_map_update_elem(&UNIT_PATH, unit, fresh, BPF_NOEXIST);
 	return bpf_map_lookup_elem(&UNIT_PATH, unit);
+}
+
+/*
+ * The request a unit works for. Its own, where it is bound to one it read or
+ * was pointed out as the handler of. Else, a goroutine or a task, the one it
+ * was woken for: the goroutine of net/http's transport that writes a
+ * connection's requests is woken by each handler in turn, as is the task of
+ * hyper's client that owns the connection. A unit a request spawned is that
+ * request's unless it was woken for another since (the transport's goroutines
+ * were spawned by the request that dialled).
+ * Not a thread, by what woke it (carrier.relay_req): threads wake each other
+ * for more than handing work on (a lock passed along, an interpreter's lock),
+ * and one in twenty calls of a server that hands them to I/O threads went to
+ * a request that had not made it.
+ * A function of its own: the paths that call it have no stack to spare.
+ */
+static __noinline u64 works_for(struct carrier *cr)
+{
+	u64 id;
+
+	if (!cr)
+		return 0;
+	if (cr->req_id && cr->source != SRC_SPAWN)
+		return cr->req_id;
+	id = 0;
+	if (unit_moves(&cr->unit)) {
+		struct unit_path *p = path_of(&cr->unit, false);
+
+		id = p ? p->for_req : 0;
+	}
+	return id ? id : cr->req_id;
+}
+
+/*
+ * `p`'s unit was woken by the unit on `cr`'s thread: whose work it does when
+ * it runs next. The latest such wake says, also one that comes after the
+ * runtime's own (for a socket, a timer), which says nothing; one that finds
+ * it running is for its run after this one.
+ */
+static __always_inline void path_woken_for(struct unit_path *p, struct carrier *cr, const struct unit_key *wakee)
+{
+	struct binding *b;
+	u64 id;
+
+	if (!p || p->gc_park)
+		return;
+	id = works_for(cr);
+	if (!id)
+		return;
+	/*
+	 * It wakes that request's own unit: the work is handed back, and what
+	 * it does next is not that request's (the next job off a channel,
+	 * taken without leaving its thread).
+	 */
+	b = cr->req_id ? NULL : bpf_map_lookup_elem(&UNIT_BINDING, wakee);
+	if (b && b->req_id == id && b->source != SRC_SPAWN) {
+		struct unit_path *w = path_of(&cr->unit, false);
+
+		if (w)
+			w->for_req = w->for_next = 0;
+		return;
+	}
+	if (p->park_ns)
+		p->for_req = id;
+	else
+		p->for_next = id;
 }
 
 /* Add the stretch [from, to): the oldest is dropped when full. */
@@ -377,6 +452,8 @@ static __always_inline void path_park(const struct unit_key *unit, u64 now, u64 
 	for (int i = 0; i < PATH_GCS; i++)
 		p->gfrom[i] = p->gto[i] = 0;
 	p->n = 0;
+	p->for_req = p->for_next;
+	p->for_next = 0;
 	p->park_ns = now;
 	p->woken_ns = 0;
 	p->parked_sk = sk;

@@ -52,6 +52,27 @@ static __always_inline bool h2_stream_plausible(u64 sk, u32 sid)
 }
 
 /*
+ * Whether the `total` bytes of a vectored call are frames from the first
+ * byte to the last, as h2_chain() says of one buffer.
+ */
+static __noinline bool h2_chain_iov(u64 iov, u64 iovcnt, u64 total, u64 kern)
+{
+	u32 zero = 0;
+	struct h2_walk *w = bpf_map_lookup_elem(&REQ_SCRATCH_H2_WALK, &zero);
+
+	if (!w)
+		return false;
+	__builtin_memset(w, 0, sizeof(*w));
+	w->iov = iov;
+	w->iovcnt = iovcnt;
+	w->iov_kern = kern;
+	w->left = total;
+	bpf_loop(H2_CHAIN_STEPS, h2_walk_step, &w, 0);
+	/* To the last byte, and that the end of a frame. */
+	return !w->bad && !w->left && !w->have && !w->skip && w->frames;
+}
+
+/*
  * Get one direction in step with the frames, if this call shows how: the
  * client's connection preface, or bytes that are frames from first to last.
  */
@@ -67,7 +88,8 @@ static __always_inline bool h2_sync(struct h2_dir *dir, bool rx, struct call_dat
 		__builtin_memset(dir, 0, sizeof(*dir));
 		/* "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n", then frames. */
 		dir->skip = 24;
-	} else if (len == d->total && h2_chain(base, len)) {
+	} else if (len == d->total ? h2_chain(base, len) :
+				     d->iov && h2_chain_iov(d->iov, d->iovcnt, d->total, d->iov_kern)) {
 		__builtin_memset(dir, 0, sizeof(*dir));
 	} else {
 		return false;
@@ -166,6 +188,20 @@ static long h2_round(u32 i, void *ctx)
 }
 
 /*
+ * A read: since when its bytes were there (ready_take). A write is given
+ * what the next read will be, which it has no use for: the verifier follows
+ * one state through h2_call for both, and not one for each.
+ */
+static __noinline u64 h2_ready(struct conn *c, bool rx)
+{
+	u64 ready = c->tls == 1 ? c->ready_last : c->ready_ns;
+
+	if (rx)
+		ready_take(c);
+	return ready;
+}
+
+/*
  * A call on a client-facing connection that speaks HTTP/2, or may. False if
  * it does not: the call is then HTTP/1's to look at.
  *
@@ -207,6 +243,7 @@ static __always_inline bool h2_call(struct conn *c, u64 sk, struct carrier *cr, 
 	x->h = *dir;
 	x->iov = d->iov;
 	x->iovcnt = d->iovcnt;
+	x->iov_kern = d->iov_kern;
 	x->seg_base = d->iov ? 0 : d->base[0];
 	x->seg_len = d->iov ? 0 : d->len[0];
 	x->so = 0;
@@ -232,9 +269,7 @@ static __always_inline bool h2_call(struct conn *c, u64 sk, struct carrier *cr, 
 	x->tgid = c->tgid;
 	x->tid = pass.tid;
 	pass.x = x;
-	pass.ready = c->ready_ns;
-	if (rx)
-		c->ready_ns = 0;
+	pass.ready = h2_ready(c, rx);
 	bpf_loop(H2_ROUNDS, h2_round, &pass, 0);
 	if (x->exported)
 		c->h2_told = 1;

@@ -34,6 +34,23 @@ static __always_inline struct http_run *http_parse(struct conn *c, struct call_d
 		x->seg_base[i] = d->base[i];
 		x->seg_len[i] = d->len[i];
 	}
+	/*
+	 * More iovecs than segments (call_iovecs): the last segment is the
+	 * bytes of the others, which are fetched into it as the parser comes
+	 * to them (http_step).
+	 */
+	x->iov_seg = HTTP_SEGS;
+	x->iov_left = 0;
+	x->iov_unread = 0;
+	x->iov_kern = d->iov_kern;
+	if (d->iov && d->truncated && x->nseg && !x->seg_base[(x->nseg - 1) & (HTTP_SEGS - 1)]) {
+		x->iov = d->iov;
+		x->iovcnt = d->iovcnt;
+		x->iov_seg = x->nseg - 1;
+		x->iov_next = x->nseg - 1;
+		x->iov_left = x->seg_len[(x->nseg - 1) & (HTTP_SEGS - 1)];
+		x->seg_len[(x->nseg - 1) & (HTTP_SEGS - 1)] = 0;
+	}
 	/* Which of the responses still to finish answer a HEAD. */
 	x->head_mask = (c->head_mask >> (c->popped & (REQ_QUEUE - 1))) |
 		       (c->head_mask << (REQ_QUEUE - (c->popped & (REQ_QUEUE - 1))));
@@ -64,7 +81,8 @@ static __always_inline struct http_run *http_parse(struct conn *c, struct call_d
 	/* The last step may have used up a segment without moving past it. */
 	for (int i = 0; i < HTTP_SEGS; i++) {
 		if (x->si >= x->nseg || x->si >= HTTP_SEGS ||
-		    x->so < x->seg_len[x->si & (HTTP_SEGS - 1)])
+		    x->so < x->seg_len[x->si & (HTTP_SEGS - 1)] ||
+		    (x->si == x->iov_seg && x->iov_left))
 			break;
 		x->si++;
 		x->so = 0;
@@ -74,6 +92,8 @@ static __always_inline struct http_run *http_parse(struct conn *c, struct call_d
 		http_lost(x);
 	if (x->desync)
 		bump(REQ_PARSE_DESYNC);
+	if (x->iov_unread)
+		bump(REQ_IOV_TRUNCATED);
 
 	if (resp) {
 		c->tx = x->h;
@@ -92,10 +112,9 @@ static __always_inline void on_client_read(struct conn *c, u64 sk, struct carrie
 	u32 carried = c->rx.st == HS_LINE && c->rx.lpos >= 4;
 	bool carried_queued = !c->skip;
 	u32 pushed_before = c->pushed;
-	u64 ready = c->ready_ns;
+	u64 ready = ready_take(c);
 	struct http_run *x;
 
-	c->ready_ns = 0;
 	x = http_parse(c, d, false);
 	if (!x)
 		return;
@@ -200,6 +219,67 @@ static __always_inline void on_client_read(struct conn *c, u64 sk, struct carrie
 	}
 }
 
+/*
+ * What an unbound thread did since it last had nothing to do, about to be
+ * given to the request whose response it writes: no more of it than the
+ * request has lasted can be the request's. The rest is from before (a
+ * thread that waits for work by a timer, or is woken by one that cannot be
+ * told to work for a request, was idle then), and is taken out: of the
+ * waits first, which is what an idle thread does, then of the rest. Which
+ * of its time that was is not known, so this is counted.
+ */
+static __noinline void retro_clip(u64 req_id, struct seg_acc *pend, u64 now)
+{
+	struct req_state *req;
+	u64 total, lasted, over, cut;
+
+	if (!pend || acc_empty(pend))
+		return;
+	req = bpf_map_lookup_elem(&REQ_TABLE, &req_id);
+	if (!req)
+		return;
+	total = acc_total(pend);
+	lasted = now > req->start_ns ? now - req->start_ns : 0;
+	if (total <= lasted)
+		return;
+	over = total - lasted;
+	bump(REQ_RETRO_CLIPPED);
+#define RETRO_CUT(seg)                                       \
+	cut = pend->ns[seg] < over ? pend->ns[seg] : over;   \
+	pend->ns[seg] -= cut;                                \
+	over -= cut;
+	RETRO_CUT(SEG_BLK_OTHER)
+	RETRO_CUT(SEG_BLK_DOWN)
+	RETRO_CUT(SEG_BLK_CLIENT)
+	RETRO_CUT(SEG_BLK_IO)
+	RETRO_CUT(SEG_BLK_FSVC)
+	RETRO_CUT(SEG_BLK_FSVC_LOCK)
+	RETRO_CUT(SEG_BLK_MEM)
+	RETRO_CUT(SEG_RUNQ)
+	RETRO_CUT(SEG_IRQ)
+	RETRO_CUT(SEG_CPU)
+#undef RETRO_CUT
+	if (pend->reclaim_ns > pend->ns[SEG_CPU])
+		pend->reclaim_ns = pend->ns[SEG_CPU];
+}
+
+/*
+ * A response without a length ends with the connection, and its request with
+ * the last write before that: which one was the last is known only at the
+ * close (req_tcp_close), when it is over. What its unit did for it up to
+ * this write is added now, as if this were its end; the unit stays bound.
+ * A function of its own: the paths that write have no stack to spare.
+ */
+static __noinline int eof_body_written(struct conn *c, struct carrier *cr)
+{
+	if (!c || !cr)
+		return 0;
+	if (c->tx.st == HS_BODY_EOF && cr->req_id && c->popped != c->pushed &&
+	    cr->req_id == c->queue[c->popped & (REQ_QUEUE - 1)])
+		req_add(cr->req_id, &cr->acc, cr->source);
+	return 0;
+}
+
 static __always_inline void on_client_write(struct conn *c, struct carrier *cr,
 					    struct call_data *d, u64 now)
 {
@@ -214,8 +294,10 @@ static __always_inline void on_client_write(struct conn *c, struct carrier *cr,
 		if (cr->req_id && cr->req_id != head)
 			unbind(cr);
 		/* Not bound: what it did since its last response was for this one. */
-		if (!cr->req_id)
+		if (!cr->req_id) {
+			retro_clip(head, &cr->pend, now);
 			req_add(head, &cr->pend, SRC_RETRO);
+		}
 	}
 
 	x = http_parse(c, d, true);
@@ -247,6 +329,7 @@ static __always_inline void on_client_write(struct conn *c, struct carrier *cr,
 			   tid);
 		c->popped++;
 	}
+	eof_body_written(c, cr);
 	if (x->upgraded) {
 		/* Anything pipelined behind the upgrade is not HTTP after all. */
 		bump(REQ_UPGRADED);
@@ -266,19 +349,22 @@ static __always_inline void on_client_write(struct conn *c, struct carrier *cr,
 static __always_inline void on_down_write(struct sock *sk, struct conn *c, struct carrier *cr,
 					  u64 start)
 {
+	/* Whose call it is: the writer's request, or the one it writes for. */
+	u64 owner = works_for(cr);
+
 	if (c->sent_ns) {
 		struct tcp_sock *tp = (struct tcp_sock *)sk;
 		u32 unread = BPF_CORE_READ(tp, rcv_nxt) - BPF_CORE_READ(tp, copied_seq);
 
 		if (!c->read_ns || unread) {
-			if (c->owner_req != cr->req_id && !c->mixed) {
+			if (c->owner_req != owner && !c->mixed) {
 				c->mixed = 1;
 				bump(REQ_DOWN_MIXED);
 			}
 			return;
 		}
 	}
-	c->owner_req = cr->req_id;
+	c->owner_req = owner;
 	c->sent_ns = start;
 	c->answer_ns = 0;
 	c->arrived_ns = 0;
@@ -318,11 +404,20 @@ static __always_inline void on_down_read(struct conn *c, struct carrier *cr, u64
 		c->read_ns = now;
 		return;
 	}
+	/*
+	 * A call more than one request wrote of: not timed, and never said to
+	 * be over. Which of the answers a read brings is not known, so neither
+	 * is when the last of them has come: a write after this read may come
+	 * before another request's answer, and would be timed to that.
+	 */
 	if (c->mixed)
 		return;
 	req = bpf_map_lookup_elem(&REQ_TABLE, &c->owner_req);
-	if (!req)
+	if (!req) {
+		/* Its request is over (it answered before it read this): the call is no one's, and over too. */
+		c->read_ns = now;
 		return;
+	}
 	/* What was read had arrived; an arrival not seen counts as this moment. */
 	arrived = c->arrived_ns > c->sent_ns && c->arrived_ns < now ? c->arrived_ns : now;
 	if (!c->read_ns) {

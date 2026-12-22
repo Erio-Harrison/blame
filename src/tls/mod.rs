@@ -227,6 +227,7 @@ pub fn attach(skel: &Skel, pid: u32, found: &Found) -> Result<Option<Attached>> 
             at(&progs.up_rs_tls_rx, false, &exe, *offset, "rustls")?;
         }
         for offset in &rustls.sent {
+            at(&progs.up_rs_tls_tx_ret, true, &exe, *offset, "rustls")?;
             at(&progs.up_rs_tls_tx, false, &exe, *offset, "rustls")?;
         }
     }

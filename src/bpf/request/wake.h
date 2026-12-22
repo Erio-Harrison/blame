@@ -361,6 +361,16 @@ static __always_inline void classify_sleep(struct carrier *cr, u64 asleep)
 			}
 		}
 	}
+	/*
+	 * Its request ended while it slept: another thread answered it, the
+	 * one it had handed the request to. What it did for the request before
+	 * was added when it went to sleep; this sleep ran past the request's
+	 * end and is no request's, and the thread is idle, not late with time.
+	 */
+	if (cr->req_id && !unit_moves(&cr->unit) && !bpf_map_lookup_elem(&REQ_TABLE, &cr->req_id)) {
+		acc_clear(&cr->acc);
+		unbind(cr);
+	}
 	if (cr->req_id) {
 		if (wake == WAKE_DOWN && owner == cr->req_id)
 			cr->acc.ns[SEG_BLK_DOWN] += asleep;
@@ -380,10 +390,11 @@ static __always_inline void classify_sleep(struct carrier *cr, u64 asleep)
 			cr->acc.ns[SEG_BLK_OTHER] += asleep;
 		return;
 	}
-	if (cr->waker_req || wake == WAKE_CLIENT || wake == WAKE_LISTEN)
+	if (cr->waker_req || wake == WAKE_CLIENT || wake == WAKE_LISTEN) {
 		/* Handed work by a thread serving a request, or new work arrived: idle. */
 		acc_clear(&cr->pend);
-	else if (wake == WAKE_DOWN)
+		cr->relay_req = cr->waker_req;
+	} else if (wake == WAKE_DOWN)
 		cr->pend.ns[SEG_BLK_DOWN] += asleep;
 	else
 		cr->pend.ns[SEG_BLK_OTHER] += asleep;
@@ -500,7 +511,14 @@ int BPF_PROG(req_waking, struct task_struct *p)
 		struct carrier *waker = bpf_task_storage_get(&REQ_CARRIER, current, 0, 0);
 
 		if (waker)
-			cr->waker_req = waker->req_id;
+			cr->waker_req = waker->req_id ? waker->req_id : relay_of(waker);
+		/*
+		 * It wakes the thread whose request it was handed work of: the
+		 * work is handed back, and what it does next is not that
+		 * request's (the next job off its queue, taken without a sleep).
+		 */
+		if (waker && !waker->req_id && waker->relay_req && waker->relay_req == cr->req_id)
+			waker->relay_req = 0;
 		/*
 		 * What the waker waited for while this thread slept, itself
 		 * or the unit it runs, is what this thread waited for too (a

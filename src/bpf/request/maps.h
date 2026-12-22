@@ -27,6 +27,13 @@ volatile u32 rt_gen = 1;
 volatile u32 req_attaching = 1;
 
 /*
+ * Zero once user space sums the run up: a request that would end from
+ * there on stays in flight, so that what user space reads last (the records
+ * of the requests that ended, then the counts) is of the same requests.
+ */
+volatile u32 req_running = 1;
+
+/*
  * A bit per pid (its low 16 bits) that may be a traced process: set with its
  * entry in REQ_PROCS, never cleared. Lets the scheduler hook pass over the
  * threads of every other process without a lookup.
@@ -195,6 +202,12 @@ struct conn {
 	u64 queue[REQ_QUEUE];
 	/* Client socket: readable since, with nothing read yet; 0 = not known. */
 	u64 ready_ns;
+	/*
+	 * TLS: readable since, for the bytes the kernel has handed over as
+	 * ciphertext and the library has not given out yet. The handshake's own
+	 * arrival is not the first request's (ready_taken).
+	 */
+	u64 ready_last;
 	u64 last_tx_ns;
 	/* Downstream socket: the request the last call was made for. */
 	u64 owner_req;
@@ -310,6 +323,39 @@ struct req_state {
 	u16 end_status;
 	u8 end_flags;
 	u8 end_answered;
+};
+
+/* The bytes one socket call moved, as the protocol code is given them. */
+struct call_data {
+	u64 base[HTTP_SEGS];
+	u64 len[HTTP_SEGS];
+	u32 nseg;
+	/* A vectored call had more segments than `base` holds. */
+	u32 truncated;
+	/* The vector itself, for a parser that walks all of it; 0 = one buffer. */
+	u64 iov;
+	u64 iovcnt;
+	/* The vector is a copy in kernel memory (rs_tx_take), not the caller's. */
+	u64 iov_kern;
+	/* Bytes transferred. */
+	u64 total;
+};
+
+/*
+ * Plaintext rustls took and no write has sent yet (tls/rustls.h): `n`
+ * buffers of `total` bytes, each a pointer and a length as an iovec has
+ * them. In the carrier of the thread that handed it over; by unit
+ * (RS_PARKED) while the socket is full and its task may go on elsewhere.
+ */
+struct rs_parked {
+	u64 vec[2 * RS_CHUNKS];
+	u64 total;
+	/* The socket that was full, which it is for; 0: not known, the unit's next write. */
+	u64 sk;
+	/* rustls's object of the connection, to tell two of a thread's apart. */
+	u64 conn;
+	u8 n;
+	u8 _pad[7];
 };
 
 /*
@@ -460,6 +506,14 @@ struct carrier {
 	struct seg_acc acc;
 	/* Time while unbound, waiting to be claimed. */
 	struct seg_acc pend;
+	/*
+	 * Not bound, and woken on purpose by a thread that worked for this
+	 * request, itself bound to it or woken so in turn: the request the
+	 * thread was handed work of, which it hands on to whom it wakes (a
+	 * dispatcher between the thread that reads and the one that answers).
+	 * 0: woken by something else since, or bound.
+	 */
+	u64 relay_req;
 	/* Its last wait for a CPU: from when it was runnable to when it ran. */
 	u64 rq_from;
 	u64 rq_to;
@@ -512,15 +566,22 @@ struct carrier {
 	/*
 	 * rustls (tls/rustls.h): plaintext handed to the library to send whose
 	 * socket is the next socket call's, if that is a write of the same unit:
-	 * rs_tx buffers (0 = none), the last of them bytes not seen if its base
-	 * is 0, rs_tx_total bytes in all. Copied when handed over: rustls's list
-	 * of them is gone by the write.
+	 * rs_tx buffers (0 = none) in rs_tx_p, of everything rustls took since
+	 * the unit's last write; bytes past the buffers kept are counted, not
+	 * seen. Copied when handed over: rustls's list of them is gone by the
+	 * write. rs_tx_d: the same as the write's data will be given to the
+	 * protocol code, made up once rustls has said how much it took of what
+	 * it was offered (rs_tx_shape); until then rs_tx_n more buffers of
+	 * rs_tx_want bytes are on offer behind them (want 0 = none).
 	 */
 	u8 rs_tx;
-	u8 _pad6[6];
-	u64 rs_tx_base[HTTP_SEGS];
-	u64 rs_tx_len[HTTP_SEGS];
-	u64 rs_tx_total;
+	u8 rs_tx_n;
+	/* The socket was full: they wait for a write, whatever the thread's next socket call is. */
+	u8 rs_tx_wait;
+	u8 _pad6[5];
+	u64 rs_tx_want;
+	struct rs_parked rs_tx_p;
+	struct call_data rs_tx_d;
 	struct unit_key rs_tx_unit;
 	/* The socket the thread last read from, and the unit that read it. */
 	u64 rs_rd_sk;
@@ -778,19 +839,5 @@ u64 req_next_id;
 
 /* The fd table holds this for every socket. */
 extern const void socket_file_ops __ksym;
-
-/* The bytes one socket call moved, as the protocol code is given them. */
-struct call_data {
-	u64 base[HTTP_SEGS];
-	u64 len[HTTP_SEGS];
-	u32 nseg;
-	/* A vectored call had more segments than `base` holds. */
-	u32 truncated;
-	/* The vector itself, for a parser that walks all of it; 0 = one buffer. */
-	u64 iov;
-	u64 iovcnt;
-	/* Bytes transferred. */
-	u64 total;
-};
 
 #endif

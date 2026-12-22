@@ -15,6 +15,7 @@
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <sys/uio.h>
 #include "llhttp.h"
 
 typedef uint8_t u8;
@@ -29,6 +30,7 @@ static long bpf_probe_read_user(void *dst, u32 n, const void *src)
 	memcpy(dst, src, n);
 	return 0;
 }
+#define bpf_probe_read_kernel bpf_probe_read_user
 #include "../../src/bpf/proto/http1.h"
 
 #define MAXR 4096
@@ -77,6 +79,43 @@ static void put_hole(struct http_run *x, size_t end)
 		hole_bad |= !in_body[i];
 }
 
+/*
+ * A run with `vec` set gives each call as an iovec of buffers of that many
+ * bytes: the first as segments, the others fetched as the parser gets to
+ * them, the way a writev of more buffers than segments is read.
+ */
+#define MAXVEC 8192
+static struct iovec VEC[MAXVEC];
+static int vec;
+
+static void put_vec(struct http_run *x, const u8 *p, size_t n)
+{
+	size_t k = 0, taken = 0;
+
+	for (size_t off = 0; off < n; off += vec) {
+		VEC[k].iov_base = (void *)(p + off);
+		VEC[k].iov_len = n - off < (size_t)vec ? n - off : (size_t)vec;
+		k++;
+	}
+	x->nseg = 0;
+	for (size_t i = 0; i < k && i < HTTP_SEGS - 1; i++) {
+		x->seg_base[i] = (u64)(uintptr_t)VEC[i].iov_base;
+		x->seg_len[i] = VEC[i].iov_len;
+		taken += VEC[i].iov_len;
+		x->nseg = i + 1;
+	}
+	if (k > HTTP_SEGS - 1) {
+		x->iov = (u64)(uintptr_t)VEC;
+		x->iovcnt = k;
+		x->iov_seg = x->nseg;
+		x->iov_next = x->nseg;
+		x->iov_left = n - taken;
+		x->seg_base[x->nseg] = 0;
+		x->seg_len[x->nseg] = 0;
+		x->nseg++;
+	}
+}
+
 static void blame_run(const u8 *data, size_t len, const size_t *cuts, int ncuts, struct result *r)
 {
 	static struct http_run X;
@@ -107,9 +146,13 @@ static void blame_run(const u8 *data, size_t len, const size_t *cuts, int ncuts,
 		x->buf_si = ~0u;
 		x->buf_len = 0;
 		x->head_mask = 0;
+		x->iov_seg = HTTP_SEGS;
+		x->iov_left = 0;
 		x->nseg = 1;
 		x->seg_base[0] = (u64)(uintptr_t)(data + pos);
 		x->seg_len[0] = end - pos;
+		if (vec && end > pos)
+			put_vec(x, data + pos, end - pos);
 		put_hole(x, end);
 		if (x->h.st == HS_UNSYNC && x->seg_len[0] >= 4) {
 			u32 word;
@@ -133,7 +176,8 @@ static void blame_run(const u8 *data, size_t len, const size_t *cuts, int ncuts,
 			}
 		}
 		for (int i = 0; i < HTTP_SEGS; i++) {
-			if (x->si >= x->nseg || x->si >= HTTP_SEGS || x->so < x->seg_len[x->si & 3])
+			if (x->si >= x->nseg || x->si >= HTTP_SEGS || x->so < x->seg_len[x->si & 3] ||
+			    (x->si == x->iov_seg && x->iov_left))
 				break;
 			x->si++;
 			x->so = 0;
@@ -214,7 +258,7 @@ static long ref_run(const u8 *data, size_t len, struct result *r)
 	return -1;
 }
 
-static struct result B, B1, R, U;
+static struct result B, B1, R, U, V;
 
 static void report(const char *what, int i, const u8 *data, size_t len)
 {
@@ -287,6 +331,19 @@ int LLVMFuzzerTestOneInput(const u8 *in, size_t n)
 		}
 	}
 	hole = 0;
+	/* The same calls as iovecs of a few bytes each: nothing changes. */
+	vec = len ? 1 + data[len - 1] % 41 : 1;
+	if (len && !B.gave_up && len / vec < MAXVEC && 2 * len + 16 <= HTTP_STEPS) {
+		blame_run(data, len, cuts, ncuts, &V);
+		if (V.gave_up || V.opaque != B.opaque)
+			report("vectored-given-up", 0, data, len);
+		if (V.n != B.n)
+			report("vectored-count", 0, data, len);
+		for (int i = 0; i < B.n && i < REQ_QUEUE; i++)
+			if (B.status[i] != V.status[i])
+				report("vectored-status", i, data, len);
+	}
+	vec = 0;
 	/* A seed of seeds/<target>-giveup: blame must give it up. */
 	if (getenv("H1_EXPECT_GIVEUP") && !B.gave_up) {
 		fprintf(stderr, "MISMATCH blame did not give up\n");
