@@ -154,6 +154,65 @@ fn wake_probes(elf: &Elf) -> (Vec<Probe>, &'static str) {
     }
 }
 
+/// Where a copy of a task's waker is made: `runtime::task::waker::clone_waker`,
+/// the waker's own function for it (every instance, where a tokio version
+/// has it generic over the kind of task).
+fn waker_clones(elf: &Elf) -> Vec<Probe> {
+    elf.functions(&["5tokio", "4task", "5waker", "11clone_waker"])
+        .into_iter()
+        .filter_map(|addr| elf.file_offset(addr))
+        .map(|offset| Probe {
+            at: ProbeAt::TokioWakerClone,
+            offset,
+        })
+        .collect()
+}
+
+/// Where the time driver says when a task's timer is due and when it is no
+/// longer the task's (`bpf/runtime/tokio_tasks.h`): `Handle::reregister` and
+/// `Handle::clear_entry`, in `runtime::time` (tokio 1.22 and later; before
+/// that the module is `time::driver` and `reregister` has other arguments).
+/// Both or neither: a build can inline either (fat LTO does), and one says
+/// nothing alone.
+fn timer_probes(elf: &Elf) -> Vec<Probe> {
+    let one = |at: ProbeAt, parts: &[&[u8]]| -> Option<Probe> {
+        let found = elf.functions_where(|name| {
+            parts.iter().all(|part| find(name, part).is_some())
+                && (name.starts_with(b"_RNv") || !name.starts_with(b"_R"))
+                && find(name, b"closure").is_none()
+                && find(name, b"drop_in_place").is_none()
+        });
+        match found.as_slice() {
+            [addr] => elf.file_offset(*addr).map(|offset| Probe { at, offset }),
+            _ => None,
+        }
+    };
+    let set = one(
+        ProbeAt::TokioTimerSet,
+        &[
+            b"5tokio",
+            b"7runtime",
+            b"4time",
+            b"6Handle",
+            b"10reregister",
+        ],
+    );
+    let clear = one(
+        ProbeAt::TokioTimerClear,
+        &[
+            b"5tokio",
+            b"7runtime",
+            b"4time",
+            b"6Handle",
+            b"11clear_entry",
+        ],
+    );
+    match (set, clear) {
+        (Some(set), Some(clear)) => vec![set, clear],
+        _ => Vec::new(),
+    }
+}
+
 /// A name spelled the same in both manglings: length-prefixed parts.
 fn path(parts: &[&[u8]]) -> Vec<Vec<u8>> {
     parts.iter().map(|part| part.to_vec()).collect()
@@ -491,6 +550,12 @@ pub(super) fn inspect(elf: &Elf) -> Option<Inspected> {
                         format!("; why tasks wait followed (by what woke them, on {which})"),
                     )
                 };
+                // Where a task waits (`--where`): only where why it waits is
+                // followed, whose time it is the place of.
+                if park_flag != 0 {
+                    probes.extend(waker_clones(elf));
+                    probes.extend(timer_probes(elf));
+                }
                 probes.extend(wakes);
                 let spawn_note = if multi_thread_spawns(elf) {
                     format!("; spawned tasks followed{blocking_note}")

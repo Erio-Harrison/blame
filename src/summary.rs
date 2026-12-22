@@ -185,8 +185,9 @@ pub(super) fn kernel_line(counters: &Counters) -> String {
 
 /// Kernel-side cost of the request programs, from the kernel's own run time
 /// statistics: per kind of hook, per finished request, and as a share of all
-/// CPU time.
-pub(super) fn print_bpf_cost(skel: &Skel, elapsed: Duration, finished: u64) -> Result<()> {
+/// CPU time. As lines of the final summary.
+pub(super) fn bpf_cost(skel: &Skel, elapsed: Duration, finished: u64) -> Result<String> {
+    let mut out = String::new();
     // (label, calls, ns); the socket calls are counted at their exit programs.
     let mut groups: Vec<(&str, u64, u128)> =
         ["switch", "waking", "readable", "socket_calls", "other"]
@@ -221,18 +222,18 @@ pub(super) fn print_bpf_cost(skel: &Skel, elapsed: Duration, finished: u64) -> R
         total_ns += u128::from(ns);
     }
     for (label, calls, ns) in &groups {
-        println!(
-            "  bpf     hook={label} calls={calls} avg_ns={}",
+        out += &format!(
+            "  bpf     hook={label} calls={calls} avg_ns={}\n",
             ns / u128::from((*calls).max(1))
         );
     }
     let cpus = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) }.max(1) as f64;
     let share_pct = total_ns as f64 / (elapsed.as_secs_f64() * cpus * 1e9) * 100.0;
-    println!(
-        "  bpf     ns_per_request={} share_pct={share_pct:.3}",
+    out += &format!(
+        "  bpf     ns_per_request={} share_pct={share_pct:.3}\n",
         total_ns / u128::from(finished.max(1))
     );
-    Ok(())
+    Ok(out)
 }
 
 #[cfg(test)]

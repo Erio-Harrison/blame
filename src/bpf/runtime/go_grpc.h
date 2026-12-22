@@ -273,8 +273,17 @@ int up_go_execute(struct pt_regs *ctx)
 		return 0;
 	unit = goroutine(cr->unit.tgid, goid);
 	now = bpf_ktime_get_boot_ns();
-	if (cr->rt.flags & PROC_F_PARK)
+	if (cr->rt.flags & PROC_F_PARK) {
+		/*
+		 * Where it parked, before its wait is split by reason, and up to
+		 * when it was made runnable (request/waits.h); by no probe: by
+		 * this thread, now (go_run_path).
+		 */
+		struct unit_path *p = path_of(&unit, false);
+
+		wait_back(&unit, now, p && p->woken_ns ? p->woken_ns : now, true);
 		go_run_path(cr, &unit, now);
+	}
 	unit_set(cr, &unit, now);
 	/* Its memory names the goroutine a few instructions from here (units.h). */
 	cr->go_execute_pc = reg_pc(ctx);

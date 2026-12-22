@@ -123,6 +123,8 @@ __noinline int req_handler_settle(u64 id)
 	    acc_total(&req->helper) <= b->hcov0)
 		return 0;
 	own = park_own(req, b, end_ns - left);
+	/* All of it goes to where it has been waiting since, below. */
+	req->at_due_ns = own;
 #pragma unroll
 	for (int k = 0; k < TL_KINDS; k++) {
 		u64 d = req->helper_wait[k] > req->helper_wait0[k] ?
@@ -140,6 +142,7 @@ __noinline int req_handler_settle(u64 id)
 			__sync_fetch_and_add(&req->park[why], own);
 	}
 	req->handler_waiting = 1;
+	wait_settle(req);
 	return 0;
 }
 
@@ -291,6 +294,9 @@ __noinline int req_end_of(u64 id)
 			event->helper_irq_ns = req->helper.ns[SEG_IRQ];
 			event->reclaim_ns = req->acc.reclaim_ns;
 			event->helper_reclaim_ns = req->helper.reclaim_ns;
+			__builtin_memcpy(event->waited_at, req->at, sizeof(event->waited_at));
+			event->waited_elsewhere_ns = req->at_other_ns;
+			event->waited_to_run_ns = req->at_run_ns;
 			event->helpers = (u32)req->helpers;
 			event->_pad3 = 0;
 			event->before_handler_ns = before;

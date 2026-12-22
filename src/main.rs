@@ -19,29 +19,29 @@ mod fsvc;
 mod hist;
 mod identity;
 mod inbox;
-mod json;
 mod methods;
+mod output;
+mod places;
 mod proc_cpu;
 mod process;
 mod procfs;
 mod proto;
-mod render;
 mod runtime;
 mod stats;
 mod summary;
 mod tls;
+mod unwind;
 mod wire;
 
 use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
-    io::Write,
     path::{Path, PathBuf},
     rc::Rc,
     time::{Duration, Instant},
 };
 
-use crate::wire::{Counter, REQ_F_HTTP2, RUNQ_BUCKETS, RequestEvent};
+use crate::wire::{Counter, REQ_F_HTTP2, RUNQ_BUCKETS};
 use anyhow::{Context as _, Result};
 use clap::Parser;
 use tokio::signal::unix::{SignalKind, signal};
@@ -50,16 +50,17 @@ use crate::{
     bpf::{Events, Skel},
     clock::boot_to_wall_offset_ns,
     hist::{Hist, delta},
-    identity::{Resolver, UNATTRIBUTED},
-    proto::h2meta::Meta,
-    stats::{Counters, UsageTracker, human_bytes},
+    identity::Resolver,
+    stats::{Counters, UsageTracker},
 };
 
 use attach::attach;
 use inbox::{Inbox, Slowest, place_stream_ids, receive};
-use process::{follow_openmp_functions, inspect_new_processes, raise_open_files_limit};
-use render::{fmt_ns, render_request};
-use summary::{aggregate, kernel_line, print_bpf_cost, read_groups, render_services, request_line};
+use output::{Output, Request, RunEnd, Start, Summary};
+use process::{
+    ProcessNote, follow_openmp_functions, inspect_new_processes, raise_open_files_limit,
+};
+use summary::{aggregate, bpf_cost, read_groups};
 
 #[derive(Debug, Parser)]
 #[clap(about = "Where the time of a service's requests went, from eBPF")]
@@ -132,6 +133,20 @@ pub struct Opt {
     #[clap(long)]
     tls: bool,
 
+    /// Say where in its code a request's goroutine or tokio task waited: the
+    /// function and line it was at when it left its thread, the library
+    /// call it waited in, and for how long (`waited at` in a listed request,
+    /// `time.waited_at` with `--json`). The stack is taken where the
+    /// goroutine parks (Go), or where the task's waker is copied for what
+    /// will wake it (tokio: one more probe, on every such copy in the
+    /// process). Go's stack is walked by frame pointers; a Rust program's on
+    /// x86-64, which keeps none unless built to, by the unwind rules in its
+    /// binary (`.eh_frame`).
+    /// Names come from the binary's symbols, lines from its debug
+    /// information if it has any.
+    #[clap(long = "where")]
+    wait_places: bool,
+
     /// BTF file to relocate the programs against instead of the running
     /// kernel's, for kernels built without BTF (e.g. one from BTFHub).
     #[clap(long, value_name = "PATH")]
@@ -167,7 +182,7 @@ const DRAIN_EVERY: Duration = Duration::from_millis(200);
 
 async fn run(opt: Opt) -> Result<()> {
     if opt.json_fields {
-        println!("{:#}", json::fields());
+        println!("{:#}", output::json::fields());
         return Ok(());
     }
     raise_open_files_limit();
@@ -179,37 +194,29 @@ async fn run(opt: Opt) -> Result<()> {
         receive(&mut sink.borrow_mut(), record);
     })?;
     let mut resolver = Resolver::new();
+    let mut places = places::Places::new();
     resolver.refresh();
-    let wall_offset = boot_to_wall_offset_ns()?;
 
     let started = Instant::now();
     let mut usage = UsageTracker::new()?;
-    let slow_ns = (opt.above.max(0.0) * 1e6) as u64;
-    if opt.json {
-        println!(
-            "{}",
-            json::start(
-                slow_ns,
-                opt.interval,
-                list_max(&opt),
-                attached.traced_at_start
-            )
-        );
-    } else {
-        println!(
-            "blame: attached (requests >= {}, {} traced at start, tables {})",
-            fmt_ns(slow_ns),
-            if opt.pids.is_empty() {
-                format!("{} listening processes", attached.traced_at_start)
-            } else {
-                format!("{} listed processes", attached.traced_at_start)
-            },
-            human_bytes(attached.table_bytes),
-        );
-    }
-    for note in &attached.notes {
-        note.print(&opt);
-    }
+    let mut out = output::new(
+        opt.json,
+        output::Config {
+            wall_offset: boot_to_wall_offset_ns()?,
+            rows: opt.rows,
+            wait_places: opt.wait_places,
+        },
+    );
+    let out = out.as_mut();
+    out.start(&Start {
+        slow_ns: slow_ns(&opt),
+        window_s: opt.interval,
+        list_max: list_max(&opt),
+        traced: attached.traced_at_start,
+        traced_by_pid: !opt.pids.is_empty(),
+        table_bytes: attached.table_bytes,
+    });
+    tell(out, &attached.notes);
 
     let mut sigterm = signal(SignalKind::terminate()).context("installing SIGTERM handler")?;
     // Created once: a fresh listener per loop pass misses a Ctrl-C that
@@ -238,18 +245,18 @@ async fn run(opt: Opt) -> Result<()> {
             _ = sigterm.recv() => break,
             _ = &mut timer => break,
             _ = look.tick() => {
-                inspect_new_processes(&attached, &opt);
+                tell(out, &inspect_new_processes(&attached, &opt));
                 process::warn_of_children(Path::new("/proc"), &opt.pids, &mut children_warned);
             }
             _ = drain.tick() => {
                 follow_openmp_functions(&attached);
                 events.drain()?;
-                print_requests(&inbox, &mut resolver, &opt, wall_offset, skel);
+                take_requests(&inbox, &mut resolver, &opt, skel, &mut places, out);
             }
             // The kernel side asks for this when the buffer is filling up.
             consumed = events.wait() => {
                 consumed.context("ring buffer consumer failed")?;
-                print_requests(&inbox, &mut resolver, &opt, wall_offset, skel);
+                take_requests(&inbox, &mut resolver, &opt, skel, &mut places, out);
             }
             _ = ticker.tick(), if opt.interval > 0 => {
                 let current = read_groups(skel)?;
@@ -270,146 +277,72 @@ async fn run(opt: Opt) -> Result<()> {
                 let over_ns = elapsed_ns(window_started);
                 window_started = Instant::now();
                 let (slow, listed) = (inbox.borrow().slow, inbox.borrow().listed);
-                let summary = Summary {
-                    window_s: Some(opt.interval),
-                    services: &services,
-                    by_method: &by_method,
-                    cpu: &cpu,
-                    over_ns,
-                    counters: &counters,
-                    slow,
-                    listed,
-                };
-                print_summaries(&summary, None, &mut resolver, &opt, skel)?;
+                out.summary(
+                    &Summary {
+                        window_s: Some(opt.interval),
+                        services: &services,
+                        methods: &methods::rows(&by_method, |cgroup| resolver.label(cgroup)),
+                        cpu: &cpu,
+                        over_ns,
+                        counters: &counters,
+                        slow,
+                        listed,
+                    },
+                    None,
+                );
             }
         }
     }
 
     let elapsed = started.elapsed();
     events.drain()?;
-    print_requests(&inbox, &mut resolver, &opt, wall_offset, skel);
-    print_slowest(&inbox, &mut resolver, &opt, wall_offset);
-    let (slow, shown) = (inbox.borrow().slow, inbox.borrow().listed);
+    take_requests(&inbox, &mut resolver, &opt, skel, &mut places, out);
+    list_slowest(&inbox, &mut resolver, out);
+    let (slow, listed) = (inbox.borrow().slow, inbox.borrow().listed);
     let counters = Counters::read(skel)?;
     let cpu = cpu_tracker.read(skel)?;
     let over_ns = elapsed_ns(started);
     let services = aggregate(&read_groups(skel)?, &mut resolver);
     let usage = usage.sample()?;
     let inbox = inbox.borrow();
-    let summary = Summary {
-        window_s: None,
-        services: &services,
-        by_method: inbox.methods.total(),
-        cpu: &cpu,
-        over_ns,
-        counters: &counters,
-        slow,
-        listed: shown,
-    };
     let end = RunEnd {
-        elapsed,
         cpu_percent: usage.cpu_percent,
         rss_bytes: usage.rss_bytes,
         rejected: inbox.rejected,
+        bpf_cost: bpf_cost(skel, elapsed, counters.get(Counter::ReqFinished))?,
     };
-    print_summaries(&summary, Some(&end), &mut resolver, &opt, skel)
-}
-
-/// What the summaries of a window or of the whole run cover.
-struct Summary<'a> {
-    /// The window's length; `None`: the whole run.
-    window_s: Option<u64>,
-    services: &'a [(String, Hist)],
-    by_method: &'a methods::Sums,
-    cpu: &'a std::collections::BTreeMap<u32, proc_cpu::ProcCpu>,
-    /// The time `cpu` covers.
-    over_ns: u64,
-    counters: &'a Counters,
-    /// Slow requests so far, and how many of them were written.
-    slow: u64,
-    listed: u64,
-}
-
-/// What only the summary of the whole run says: how long it ran, and what
-/// the agent itself used and rejected.
-struct RunEnd {
-    elapsed: Duration,
-    cpu_percent: f64,
-    rss_bytes: u64,
-    rejected: u64,
-}
-
-/// The summaries of a window, or (with `end`) of the whole run, in the
-/// format asked for. The one place both are written, so that what one of
-/// them shows the other does too.
-fn print_summaries(
-    summary: &Summary<'_>,
-    end: Option<&RunEnd>,
-    resolver: &mut Resolver,
-    opt: &Opt,
-    skel: &Skel,
-) -> Result<()> {
-    let Summary {
-        window_s,
-        services,
-        by_method,
-        cpu,
-        over_ns,
-        counters,
-        slow,
-        listed,
-    } = *summary;
-    if opt.json {
-        let agent = end.map(|end| (end.cpu_percent, end.rss_bytes));
-        print_json_summaries(
-            window_s,
-            services,
-            by_method,
-            resolver,
-            (cpu, over_ns),
-            json::health(window_s, counters, slow, listed, agent),
-        );
-        return Ok(());
-    }
-    match window_s {
-        Some(secs) => println!("--- slow (window {secs}s) ---"),
-        None => println!("\n--- slow (final) ---"),
-    }
-    print!("{}", render_services(services, opt.rows));
-    print!("{}", render_methods(by_method, resolver, opt));
-    print!("{}", render_cpu(cpu, over_ns, opt));
-    if end.is_some() {
-        println!("  {}", request_line(counters, listed));
-        if slow > listed {
-            println!("  listed  the {listed} slowest of {slow} slow requests (--list)");
-        }
-    }
-    println!("  {}", kernel_line(counters));
-    if let Some(end) = end {
-        if end.rejected > 0 {
-            println!("  agent   rejected_records={} (!)", end.rejected);
-        }
-        print_bpf_cost(skel, end.elapsed, counters.get(Counter::ReqFinished))?;
-        println!(
-            "  self    cpu={:.2}%  rss={}",
-            end.cpu_percent,
-            human_bytes(end.rss_bytes)
-        );
-    }
+    out.summary(
+        &Summary {
+            window_s: None,
+            services: &services,
+            methods: &methods::rows(inbox.methods.total(), |cgroup| resolver.label(cgroup)),
+            cpu: &cpu,
+            over_ns,
+            counters: &counters,
+            slow,
+            listed,
+        },
+        Some(&end),
+    );
     Ok(())
 }
 
-/// What each process's threads waited for a CPU, as a table.
-fn render_cpu(
-    cpu: &std::collections::BTreeMap<u32, proc_cpu::ProcCpu>,
-    over_ns: u64,
-    opt: &Opt,
-) -> String {
-    proc_cpu::render(cpu, over_ns, opt.rows)
+/// Say what was found out about processes: what blame does not know of
+/// them as warnings, the rest as the output has it.
+fn tell(out: &mut dyn Output, notes: &[ProcessNote]) {
+    for note in notes {
+        note.warn();
+        out.process(note);
+    }
 }
 
 fn elapsed_ns(since: Instant) -> u64 {
     u64::try_from(since.elapsed().as_nanos()).unwrap_or(u64::MAX)
+}
+
+/// Requests that took at least this long are slow (`--above`).
+fn slow_ns(opt: &Opt) -> u64 {
+    (opt.above.max(0.0) * 1e6) as u64
 }
 
 /// How many slow requests are listed at most; `None`: all, as they end.
@@ -421,106 +354,34 @@ fn list_max(opt: &Opt) -> Option<u64> {
     }
 }
 
-/// Where the requests of one batch are written: one write to the standard
-/// output for the batch, not one for each. Line by line, a server answering
-/// tens of thousands of calls a second fills the ring buffer faster than the
-/// agent empties it when every call is listed (`--list 0`).
-fn batch_out() -> std::io::BufWriter<std::io::StdoutLock<'static>> {
-    std::io::BufWriter::with_capacity(256 * 1024, std::io::stdout().lock())
-}
-
-/// Write one slow request in the format asked for.
-fn print_request(
-    out: &mut impl Write,
-    event: &RequestEvent,
-    what: Option<&Meta>,
-    resolver: &mut Resolver,
-    opt: &Opt,
-    wall_offset: i128,
-) {
-    let label = resolver.label(event.hdr.cgroup_id);
-    if opt.json {
-        let service = (label != UNATTRIBUTED).then_some(label.as_str());
-        let _ = writeln!(out, "{}", json::call(event, what, service, wall_offset));
-    } else {
-        let _ = write!(out, "{}", render_request(event, what, &label, wall_offset));
-    }
-}
-
-/// With `--list N`: write the N slowest requests of the run, slowest first.
-fn print_slowest(inbox: &RefCell<Inbox>, resolver: &mut Resolver, opt: &Opt, wall_offset: i128) {
+/// With `--list N`: list the N slowest requests of the run, slowest first.
+fn list_slowest(inbox: &RefCell<Inbox>, resolver: &mut Resolver, out: &mut dyn Output) {
     let mut inbox = inbox.borrow_mut();
     let kept = std::mem::take(&mut inbox.slowest).into_sorted_vec();
     inbox.listed += kept.len() as u64;
-    let mut out = batch_out();
     for one in &kept {
-        print_request(
-            &mut out,
-            &one.event,
-            one.what.as_ref(),
-            resolver,
-            opt,
-            wall_offset,
-        );
+        out.request(&Request {
+            event: &one.event,
+            what: one.what.as_ref(),
+            waited: &one.waited,
+            service: &resolver.label(one.event.hdr.cgroup_id),
+        });
     }
-    let _ = out.flush();
-}
-
-/// The summaries of a window, or of the whole run, as records: services,
-/// methods, then how complete they are.
-fn print_json_summaries(
-    window_s: Option<u64>,
-    services: &[(String, Hist)],
-    by_method: &methods::Sums,
-    resolver: &mut Resolver,
-    (cpu, over_ns): (&std::collections::BTreeMap<u32, proc_cpu::ProcCpu>, u64),
-    health: serde_json::Value,
-) {
-    let known = |name: &str| (name != UNATTRIBUTED).then(|| name.to_string());
-    for (name, hist) in services {
-        if hist.iter().sum::<u64>() > 0 {
-            println!("{}", json::service(window_s, known(name).as_deref(), hist));
-        }
-    }
-    let rows = methods::rows(by_method, |cgroup| resolver.label(cgroup));
-    for row in &rows {
-        println!(
-            "{}",
-            json::method(window_s, known(&row.service).as_deref(), row)
-        );
-    }
-    for (pid, cpu) in cpu {
-        if cpu.any() {
-            println!("{}", json::process_cpu(window_s, *pid, over_ns, cpu));
-        }
-    }
-    println!("{health}");
-}
-
-/// HTTP/2 requests by service and method, as a table.
-fn render_methods(sums: &methods::Sums, resolver: &mut Resolver, opt: &Opt) -> String {
-    let rows = methods::rows(sums, |cgroup| {
-        let label = resolver.label(cgroup);
-        if label == UNATTRIBUTED {
-            "-".to_string()
-        } else {
-            label
-        }
-    });
-    methods::render(&rows, opt.rows)
+    out.flush();
 }
 
 /// Take in the requests that arrived since the last call: sum them up, and
 /// list the slow ones (or keep the slowest for the end).
-fn print_requests(
+fn take_requests(
     inbox: &RefCell<Inbox>,
     resolver: &mut Resolver,
     opt: &Opt,
-    wall_offset: i128,
     skel: &Skel,
+    places: &mut places::Places,
+    out: &mut dyn Output,
 ) {
     let mut inbox = inbox.borrow_mut();
-    place_stream_ids(&mut inbox, skel, opt.json);
+    tell(out, &place_stream_ids(&mut inbox, skel));
     let Inbox {
         cgroups,
         requests,
@@ -535,8 +396,7 @@ fn print_requests(
     for event in cgroups.drain(..) {
         resolver.learn(&event);
     }
-    let slow_ns = (opt.above.max(0.0) * 1e6) as u64;
-    let mut out = batch_out();
+    let slow_ns = slow_ns(opt);
     for event in requests.drain(..) {
         let http2 = event.flags & REQ_F_HTTP2 != 0;
         let what = http2
@@ -549,12 +409,19 @@ fn print_requests(
             continue;
         }
         *slow += 1;
+        // Named now: by the end of the run the process may be gone.
+        let waited = if opt.wait_places {
+            places.of(skel, &event)
+        } else {
+            Vec::new()
+        };
         if let Some(max) = list_max {
             slowest.push(Slowest {
                 latency_ns: event.latency_ns(),
                 order: *slow,
                 event,
                 what,
+                waited,
             });
             if slowest.len() as u64 > max {
                 slowest.pop();
@@ -562,9 +429,14 @@ fn print_requests(
             continue;
         }
         *listed += 1;
-        print_request(&mut out, &event, what.as_ref(), resolver, opt, wall_offset);
+        out.request(&Request {
+            event: &event,
+            what: what.as_ref(),
+            waited: &waited,
+            service: &resolver.label(event.hdr.cgroup_id),
+        });
     }
-    let _ = out.flush();
+    out.flush();
     meta.forget_closed();
 }
 
@@ -655,6 +527,9 @@ mod test_event {
             flags: 0,
             line_len: line.len() as u8,
             line: bytes,
+            waited_at: Default::default(),
+            waited_elsewhere_ns: 0,
+            waited_to_run_ns: 0,
         }
     }
 }

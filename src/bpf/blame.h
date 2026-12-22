@@ -252,6 +252,45 @@ enum attr_source {
  * hdr.ts_boot_ns is the start; hdr.pid/tid/cgroup_id are of the thread that
  * read it.
  */
+/* The places a request's unit waited at that are kept (request_event.waited_at). */
+#define WAIT_PLACES 8
+/* The other stacks kept of a wait that has several (request/waits.h: wait_from.also). */
+#define WAIT_ALSO 3
+
+struct wait_at {
+	/* Its stack's id in WAIT_STACKS, plus one; 0: no place here. */
+	u32 stack;
+	/* What else the task had its waker copied for in that poll, the same way; 0: none. */
+	u32 also[WAIT_ALSO];
+	/*
+	 * Where the function the stack was taken at the entry of returns to:
+	 * its caller, which the stack lacks (a frame pointer walk from a
+	 * function's entry starts at its caller's caller).
+	 */
+	u64 caller;
+	u64 ns;
+	/*
+	 * tokio: what woke it from the longest of its waits there, which was
+	 * that long (WOKEN_*; 0: not seen), and for a wake by another task
+	 * or a thread of no driver, that thread's stack at the wake, an id as
+	 * `stack`: where in its code it did what the task waited for.
+	 */
+	u64 by_ns;
+	u32 by_stack;
+	u8 by;
+	u8 _pad[3];
+};
+
+/* wait_at.by: the time driver fired a timer, the I/O driver found a socket ready, a task, a task of the blocking pool, another thread. */
+enum {
+	WOKEN_TIMER = 1,
+	WOKEN_NET = 2,
+	WOKEN_TASK = 3,
+	WOKEN_BLOCKING = 4,
+	WOKEN_OTHER = 5,
+	WOKEN_ITSELF = 6,
+};
+
 struct request_event {
 	struct event_header hdr;
 	u64 req_id;
@@ -395,6 +434,23 @@ struct request_event {
 	 */
 	u64 reclaim_ns;
 	u64 helper_reclaim_ns;
+	/*
+	 * With --where, Go and tokio with PROC_F_PARK: where in the program
+	 * the request's own goroutine or task was when it left its thread to
+	 * wait, and how long it was off for that (request/waits.h): the
+	 * places of the time in parked_ns and the fields after it, of the
+	 * waits that have one. No more than WAIT_PLACES of them; what was
+	 * waited at others, or at one whose stack could not be kept, is
+	 * waited_elsewhere_ns.
+	 */
+	struct wait_at waited_at[WAIT_PLACES];
+	u64 waited_elsewhere_ns;
+	/*
+	 * Of the same waits, what came after the unit was woken, until it was
+	 * run again: it waited for a thread of its runtime then, not at the
+	 * place. In none of the two above.
+	 */
+	u64 waited_to_run_ns;
 };
 
 /* h2_headers_event.bits */
@@ -622,7 +678,28 @@ enum counter {
 	H2C_UNPLACED = 38,
 	/* Client connections followed so (request/h2c.h). */
 	H2C_FOLLOWED = 39,
-	COUNTER_MAX = 40,
+	/*
+	 * With --where: waits of a request's unit whose stack could not be
+	 * kept (the table of stacks was full, or two stacks fell on one
+	 * entry). Their time is in request_event.waited_elsewhere_ns.
+	 */
+	WAIT_STACK_FAILED = 40,
+	/*
+	 * With --where: stacks walked by a binary's unwind rules (waits.h),
+	 * and those of them that stopped before they were out of the binary's
+	 * code (no rule for an address, memory that could not be read, deeper
+	 * than is kept): kept as far as they go.
+	 */
+	WAIT_UNWOUND = 41,
+	WAIT_UNWIND_CUT = 42,
+	/*
+	 * With --where, tokio: timers a request's task waited for that fired
+	 * late, and by how much in all (runtime/tokio_tasks.h): its wait up
+	 * to when the timer was due is the timer's, the rest its runtime's.
+	 */
+	TIMER_LATE = 43,
+	TIMER_LATE_NS = 44,
+	COUNTER_MAX = 45,
 };
 
 struct runq_hist {
@@ -649,7 +726,7 @@ ASSERT_OFFSET(struct proc_cfg, grpc_id_off, 18);
 ASSERT_OFFSET(struct proc_cfg, rs_entries_ptr, 20);
 ASSERT_OFFSET(struct proc_cfg, rs_entries_len, 22);
 ASSERT_OFFSET(struct proc_cfg, go_bin, 24);
-ASSERT_LAYOUT(struct request_event, 576);
+ASSERT_LAYOUT(struct request_event, 976);
 ASSERT_OFFSET(struct request_event, req_id, 40);
 ASSERT_OFFSET(struct request_event, first_unit, 64);
 ASSERT_OFFSET(struct request_event, cpu_ns, 96);
@@ -675,6 +752,9 @@ ASSERT_OFFSET(struct request_event, parked_waker_sleep_ns, 528);
 ASSERT_OFFSET(struct request_event, parked_waker_client_ns, 536);
 ASSERT_OFFSET(struct request_event, irq_ns, 544);
 ASSERT_OFFSET(struct request_event, reclaim_ns, 560);
+ASSERT_OFFSET(struct request_event, waited_at, 576);
+ASSERT_OFFSET(struct request_event, waited_elsewhere_ns, 960);
+ASSERT_OFFSET(struct request_event, waited_to_run_ns, 968);
 ASSERT_LAYOUT(struct h2_headers_event, 320);
 ASSERT_OFFSET(struct h2_headers_event, data, 64);
 ASSERT_LAYOUT(struct conn_closed_event, 48);

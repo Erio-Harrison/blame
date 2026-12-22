@@ -39,6 +39,7 @@ sudo ./target/release/blame --above 100             # HTTP/1.1 requests and gRPC
                                                     # and where the time went
 sudo ./target/release/blame --json --duration 30    # the same as JSON, one record a line:
                                                     # the slowest calls, summaries by method, what was lost
+sudo ./target/release/blame --above 100 --where     # and where in its code each request waited
 ./target/release/blame --json-fields                # what the JSON fields mean
 ```
 
@@ -183,6 +184,31 @@ gRPC's CMake build and the `grpcio` wheels bring), and OpenSSL used over
 buffers in memory rather than the socket: gRPC's C++ core, also when built on
 the system's libssl, and Python's asyncio, whose calls are counted as
 `tls_no_socket`.
+With `--where`, a listed request also says where in its code its goroutine
+or task waited (`waited at`; `time.waited_at` with `--json`): the function
+and line of the program it was at when it left its thread, the library call
+it waited in (`database/sql.(*DB).conn`, `sync.(*Mutex).Lock`,
+`<tokio::time::sleep::Sleep as Future>::poll`; for a `select!` or a `join!`
+each of its branches), and for how long, up to when it was woken, or, waiting
+for a tokio timer, up to when the timer was due. With tokio also what woke it
+(`woken by`): a timer, the network, itself (`yield_now`), or another task and
+the line where that one sent on the channel, gave the lock back or called
+notify. What it then
+waited for its runtime to fire the timer and to run it again is shown apart (`to be run
+again once woken`): with the runtime's threads all busy or blocked that is
+long, and says nothing of the place. Together the same time that is shown by reason. The
+stack is taken where the goroutine parks (Go, by frame pointers, which Go
+keeps), or where the task's waker is copied for what will wake it (tokio; one
+more probe, on every such copy). A Rust program on x86-64 keeps no frame
+pointers unless built with `-C force-frame-pointers=yes`: its stack is walked
+by the unwind rules the compiler wrote into the binary (`.eh_frame`, there
+whether or not it has debug information), through the binary's own code, up
+to 64 frames. Functions are
+named from the binary's symbols and lines from its debug information (a Rust
+release build has none unless asked for, and then says the function only; a
+stripped Go binary is not named). For the request's own goroutine or task,
+not the ones it spawned, and not for a wait inside a system call that blocks
+the thread.
 Not covered yet: TLS other than the above, io_uring, a time breakdown for
 HTTP/2 servers other than grpc-go and tonic (they get latency, method, status
 and trace id), and runtimes other than Go and tokio (they are seen thread by

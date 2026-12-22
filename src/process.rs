@@ -16,7 +16,6 @@ use libbpf_rs::{Link, MapCore as _, MapFlags};
 use super::{
     Opt,
     attach::{Attached, follow_sleepers},
-    json,
 };
 use crate::{
     bpf::Skel,
@@ -24,15 +23,15 @@ use crate::{
 };
 
 /// What was found out about one traced process, for the user.
-pub(super) struct ProcessNote {
-    pub(super) pid: u32,
+pub struct ProcessNote {
+    pub pid: u32,
     /// What its requests' time is attributed by.
-    units: &'static str,
+    pub units: &'static str,
     /// Probes that find the handler of each HTTP/2 stream are attached.
-    http2_handlers_followed: bool,
-    note: Option<String>,
+    pub http2_handlers_followed: bool,
+    pub note: Option<String>,
     /// Versions blame does not know (`Inspected::unsupported`).
-    unsupported: Vec<String>,
+    pub unsupported: Vec<String>,
 }
 
 impl ProcessNote {
@@ -50,26 +49,25 @@ impl ProcessNote {
         }
     }
 
-    /// Tell the user: a line, or a record. Plain threaded processes with
-    /// nothing to say are only mentioned as records.
-    pub(super) fn print(&self, opt: &Opt) {
-        // On stderr in both modes: easy to miss among the records otherwise.
+    /// A tokio process whose tasks were found to keep their HTTP/2 stream
+    /// id at `a` and `b` (`inbox::place_stream_ids`).
+    pub(super) fn stream_handlers(pid: u32, a: u16, b: u16) -> Self {
+        Self {
+            pid,
+            units: "task",
+            http2_handlers_followed: true,
+            note: Some(format!(
+                "stream handlers found (stream id at {a} and {b} in the task)"
+            )),
+            unsupported: Vec::new(),
+        }
+    }
+
+    /// Say what blame does not know of the process, on stderr whatever the
+    /// output: easy to miss among the records otherwise.
+    pub(super) fn warn(&self) {
         for warning in &self.unsupported {
             eprintln!("blame: warning: pid {}: {warning}", self.pid);
-        }
-        if opt.json {
-            println!(
-                "{}",
-                json::process(
-                    self.pid,
-                    self.units,
-                    self.http2_handlers_followed,
-                    self.note.as_deref(),
-                    &self.unsupported
-                )
-            );
-        } else if let Some(note) = &self.note {
-            println!("blame: pid {}: {note}", self.pid);
         }
     }
 }
@@ -77,7 +75,7 @@ impl ProcessNote {
 /// Attach the probes a process's attribution relies on: all of them, or
 /// none. The binary is reached through `/proc/<pid>/exe`, which works in
 /// whatever mount namespace it lives.
-fn attach_probes(skel: &Skel, pid: u32, probes: &[Probe]) -> Result<Vec<Link>> {
+fn attach_probes(skel: &Skel, opt: &Opt, pid: u32, probes: &[Probe]) -> Result<Vec<Link>> {
     let binary = format!("/proc/{pid}/exe");
     let mut links = Vec::new();
     for probe in probes {
@@ -120,6 +118,21 @@ fn attach_probes(skel: &Skel, pid: u32, probes: &[Probe]) -> Result<Vec<Link>> {
                 at(&progs.up_tokio_poll_blocking_ret, true)?;
             }
             ProbeAt::TokioWake => at(&progs.up_tokio_wake, false)?,
+            ProbeAt::TokioWakerClone => {
+                if opt.wait_places {
+                    at(&progs.up_tokio_waker_clone, false)?;
+                }
+            }
+            ProbeAt::TokioTimerSet => {
+                if opt.wait_places {
+                    at(&progs.up_tokio_timer_set, false)?;
+                }
+            }
+            ProbeAt::TokioTimerClear => {
+                if opt.wait_places {
+                    at(&progs.up_tokio_timer_clear, false)?;
+                }
+            }
             ProbeAt::TokioIoTurn => {
                 at(&progs.up_tokio_io_turn, false)?;
                 at(&progs.up_tokio_io_turn_ret, true)?;
@@ -389,6 +402,8 @@ pub(super) struct Probes {
     off: Option<mpsc::Sender<Vec<Link>>>,
     go_bins: HashMap<FileId, GoBin>,
     go_bins_numbered: u32,
+    /// With `--where`: the unwind rules of the binaries of tokio processes.
+    unwinds: crate::unwind::Unwinds,
 }
 
 impl Probes {
@@ -492,6 +507,7 @@ impl Probes {
                 let _ = fns.delete(&key);
             }
         }
+        self.unwinds.gone(skel, pid);
         self.take_off(held.links);
         for file in held.go_bins {
             self.go_tables_unused(skel, file);
@@ -566,7 +582,20 @@ fn inspect_and_attach_runtime(skel: &Skel, opt: &Opt, pid: u32, probes: &mut Pro
     // request's, or every park for one of another kind.
     let mut held = Held::default();
     probes.go_tables(skel, pid, &mut found, &mut held);
-    match attach_probes(skel, pid, &found.probes) {
+    // Likewise the rules a tokio process's stacks are walked by (`--where`;
+    // x86-64, where Rust keeps no frame pointers unless asked). Without
+    // them the kernel's own walk, by frame pointers, is what there is.
+    if cfg!(target_arch = "x86_64")
+        && opt.wait_places
+        && found
+            .probes
+            .iter()
+            .any(|probe| probe.at == ProbeAt::TokioWakerClone)
+        && let Err(err) = probes.unwinds.give(skel, Path::new("/proc"), pid)
+    {
+        eprintln!("blame: pid {pid}: stacks are walked by frame pointers only: {err:#}");
+    }
+    match attach_probes(skel, opt, pid, &found.probes) {
         Ok(links) => {
             held.links = links;
             probes.hold(pid, held);
@@ -652,8 +681,10 @@ fn inspect(opt: &Opt, pid: u32) -> Inspected {
 
 /// Processes the kernel side started tracing on its own (they accepted a
 /// connection) have not been looked at: do that, and tell the kernel side.
-pub(super) fn inspect_new_processes(attached: &Attached, opt: &Opt) {
+/// What was found out about each, for the user.
+pub(super) fn inspect_new_processes(attached: &Attached, opt: &Opt) -> Vec<ProcessNote> {
     let procs = &attached.skel.maps.REQ_PROCS;
+    let mut notes = Vec::new();
     let mut changed = false;
     let mut probes = attached.probes.borrow_mut();
     probes.release_gone(&attached.skel);
@@ -679,7 +710,7 @@ pub(super) fn inspect_new_processes(attached: &Attached, opt: &Opt) {
             .is_ok()
         {
             changed = true;
-            ProcessNote::of(pid, &found).print(opt);
+            notes.push(ProcessNote::of(pid, &found));
         }
     }
     if changed {
@@ -693,6 +724,7 @@ pub(super) fn inspect_new_processes(attached: &Attached, opt: &Opt) {
                 .write_volatile(attached.rt_gen.read_volatile().wrapping_add(1))
         };
     }
+    notes
 }
 
 /// The processes the threads of `pid` have started that are still there,

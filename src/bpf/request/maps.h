@@ -11,6 +11,8 @@
 const volatile u64 req_slow_ns = 0;
 /* Trace only the processes user space listed, not every one that accepts. */
 const volatile u8 req_only_listed = 0;
+/* --where: note where a request's goroutine or task waits (waits.h). */
+const volatile u8 req_where = 0;
 
 /* User space raises this whenever it changes REQ_PROCS. */
 volatile u32 rt_gen = 1;
@@ -258,6 +260,13 @@ struct req_state {
 	struct seg_acc acc;
 	/* Time its unit spent off every thread, by why (enum park). */
 	u64 park[PARK_MAX];
+	/* And by where it was when it left (waits.h); what has no place there. */
+	struct wait_at at[WAIT_PLACES];
+	u64 at_other_ns;
+	/* Of its waits, what came after the wake: at no place. */
+	u64 at_run_ns;
+	/* A wait still to be put there (core.h: req_handler_settle; waits.h: wait_settle). */
+	u64 at_due_ns;
 	/* Time of the units it spawned (SRC_SPAWN), kept apart. */
 	struct seg_acc helper;
 	u64 helpers;
@@ -370,6 +379,19 @@ struct carrier {
 	u8 _pad2[3];
 	/* Go: where runtime.execute starts in this process, as its probe saw it (0: not yet). */
 	u64 go_execute_pc;
+	/* tokio, with --where: when the poll the thread is in began (request/waits.h: wait_from.poll). */
+	u64 poll_ns;
+	/*
+	 * The time the round of firing timers this thread is in is for, in the
+	 * time driver's ticks (runtime/tokio_tasks.h: up_tokio_timers).
+	 */
+	u64 timer_now;
+	/*
+	 * tokio, with --where: the task whose poll the thread last left: woken
+	 * by it before it polls another, the task asked for that itself
+	 * (runtime/tokio_tasks.h: up_tokio_wake).
+	 */
+	u64 left_task;
 	/*
 	 * Go: the runtime's m of this thread, once one was found that names
 	 * the thread (runtime/go.h), and the thread's number as its process

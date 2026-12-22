@@ -1,19 +1,153 @@
-//! One request for a person (`render_request`).
+//! The default output: lines for a person. Each slow request as it ends
+//! (`render_request`), and tables by service, by method and by process
+//! every window and at the end.
+
+use std::io::Write as _;
 
 use crate::wire::{
     PARKED, REQ_F_ENDED_BY_CLOSE, REQ_F_HANDLER_TIMED, REQ_F_HTTP2, REQ_F_LINE_TRUNCATED,
     REQ_F_RESET_CLIENT, REQ_F_RESET_SERVER, RequestEvent, UNIT_GOROUTINE, UNIT_TOKIO_TASK,
 };
 
-use super::methods::OffThread;
+use super::{Config, Out, Output, Request, RunEnd, Start, Summary};
 use crate::{
     clock::format_wall_clock,
     hist::{fmt_opt, fmt_us},
     identity::UNATTRIBUTED,
+    methods::{self, OffThread, Row},
+    places, proc_cpu,
+    process::ProcessNote,
     proto::h2meta::Meta,
+    stats::human_bytes,
+    summary::{kernel_line, render_services, request_line},
 };
 
-pub(super) fn fmt_ns(ns: u64) -> String {
+pub struct Text {
+    config: Config,
+    out: Out,
+}
+
+impl Text {
+    pub fn new(config: Config) -> Self {
+        Self {
+            config,
+            out: super::out(),
+        }
+    }
+}
+
+impl Output for Text {
+    fn start(&mut self, start: &Start) {
+        let _ = writeln!(
+            self.out,
+            "blame: attached (requests >= {}, {} traced at start, tables {})",
+            fmt_ns(start.slow_ns),
+            if start.traced_by_pid {
+                format!("{} listed processes", start.traced)
+            } else {
+                format!("{} listening processes", start.traced)
+            },
+            human_bytes(start.table_bytes),
+        );
+        let _ = self.out.flush();
+    }
+
+    /// Plain threaded processes with nothing to say are not mentioned.
+    fn process(&mut self, note: &ProcessNote) {
+        if let Some(text) = &note.note {
+            let _ = writeln!(self.out, "blame: pid {}: {text}", note.pid);
+            let _ = self.out.flush();
+        }
+    }
+
+    fn request(&mut self, request: &Request<'_>) {
+        let event = request.event;
+        let _ = write!(
+            self.out,
+            "{}{}",
+            render_request(
+                event,
+                request.what,
+                request.service,
+                self.config.wall_offset
+            ),
+            places::render(
+                request.waited,
+                event.waited_elsewhere_ns,
+                event.waited_to_run_ns
+            ),
+        );
+    }
+
+    fn flush(&mut self) {
+        let _ = self.out.flush();
+    }
+
+    fn summary(&mut self, summary: &Summary<'_>, end: Option<&RunEnd>) {
+        let rows = self.config.rows;
+        let out = &mut self.out;
+        let _ = match summary.window_s {
+            Some(secs) => writeln!(out, "--- slow (window {secs}s) ---"),
+            None => writeln!(out, "\n--- slow (final) ---"),
+        };
+        let _ = write!(out, "{}", render_services(summary.services, rows));
+        let _ = write!(
+            out,
+            "{}",
+            methods::render(&by_method(summary.methods), rows)
+        );
+        let _ = write!(
+            out,
+            "{}",
+            proc_cpu::render(summary.cpu, summary.over_ns, rows)
+        );
+        let (slow, listed) = (summary.slow, summary.listed);
+        if end.is_some() {
+            let _ = writeln!(out, "  {}", request_line(summary.counters, listed));
+            if slow > listed {
+                let _ = writeln!(
+                    out,
+                    "  listed  the {listed} slowest of {slow} slow requests (--list)"
+                );
+            }
+        }
+        let _ = writeln!(out, "  {}", kernel_line(summary.counters));
+        if let Some(end) = end {
+            if end.rejected > 0 {
+                let _ = writeln!(out, "  agent   rejected_records={} (!)", end.rejected);
+            }
+            let _ = write!(out, "{}", end.bpf_cost);
+            let _ = writeln!(
+                out,
+                "  self    cpu={:.2}%  rss={}",
+                end.cpu_percent,
+                human_bytes(end.rss_bytes)
+            );
+        }
+        let _ = out.flush();
+    }
+}
+
+/// The rows by method with a service that is not known shown as `-`, in
+/// the order they then have.
+fn by_method(rows: &[Row]) -> Vec<Row> {
+    let mut rows: Vec<Row> = rows
+        .iter()
+        .cloned()
+        .map(|row| Row {
+            service: if row.service == UNATTRIBUTED {
+                "-".to_string()
+            } else {
+                row.service
+            },
+            ..row
+        })
+        .collect();
+    methods::sort(&mut rows);
+    rows
+}
+
+pub fn fmt_ns(ns: u64) -> String {
     fmt_us(ns / 1000)
 }
 
@@ -68,7 +202,7 @@ fn line_text(event: &RequestEvent) -> String {
 }
 
 /// A request for a person: what and how slow, then where the time went.
-pub(super) fn render_request(
+pub fn render_request(
     event: &RequestEvent,
     what: Option<&Meta>,
     label: &str,

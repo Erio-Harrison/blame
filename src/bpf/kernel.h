@@ -41,6 +41,7 @@ enum bpf_map_type {
 	BPF_MAP_TYPE_ARRAY = 2,
 	BPF_MAP_TYPE_PERCPU_HASH = 5,
 	BPF_MAP_TYPE_PERCPU_ARRAY = 6,
+	BPF_MAP_TYPE_STACK_TRACE = 7,
 	BPF_MAP_TYPE_LRU_HASH = 9,
 	BPF_MAP_TYPE_RINGBUF = 27,
 	BPF_MAP_TYPE_TASK_STORAGE = 29,
@@ -57,6 +58,8 @@ enum {
 	BPF_RB_NO_WAKEUP = 1,
 	BPF_RB_FORCE_WAKEUP = 2,
 	BPF_RB_AVAIL_DATA = 0,
+	BPF_F_USER_STACK = 256,
+	BPF_F_FAST_STACK_CMP = 512,
 };
 
 #define IPPROTO_TCP 6
@@ -267,6 +270,22 @@ struct signal_struct {
 	} live;
 };
 
+/*
+ * A function with a return probe that has been entered and not left: the
+ * kernel put its trampoline's address where the function returns to, and
+ * keeps here where that was (`stack`) and what was there.
+ */
+struct return_instance {
+	unsigned long stack;
+	unsigned long orig_ret_vaddr;
+	struct return_instance *next;
+};
+
+struct uprobe_task {
+	/* The innermost first. */
+	struct return_instance *return_instances;
+};
+
 struct task_struct {
 	struct thread_info thread_info;
 	struct thread_struct thread;
@@ -288,6 +307,8 @@ struct task_struct {
 	/* Stalled on memory: reclaim, throttling, refault. Only with CONFIG_PSI. */
 	unsigned int in_memstall : 1;
 	struct css_set *cgroups;
+	/* Its uprobes; NULL until it hits one. */
+	struct uprobe_task *utask;
 };
 
 /* A task's cgroup v2 id: task->cgroups->dfl_cgrp->kn->id, as bpf_get_current_cgroup_id(). */

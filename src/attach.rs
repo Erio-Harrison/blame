@@ -227,6 +227,7 @@ fn load_programs(opt: &Opt, fsvc: bool) -> Result<Skel> {
     // are slow enough to list is decided there.
     rodata.req_slow_ns = 0;
     rodata.req_only_listed = u8::from(!opt.pids.is_empty());
+    rodata.req_where = u8::from(opt.wait_places);
     // As the kernel side: every server, or the ones named.
     crate::tls::shared::set_everywhere(opt.pids.is_empty());
     open.maps
@@ -238,6 +239,13 @@ fn load_programs(opt: &Opt, fsvc: bool) -> Result<Skel> {
     }
     if let Some(entries) = opt.max_requests {
         open.maps.REQ_TABLE.set_max_entries(entries)?;
+    }
+    // Room for unwind rules only where they are walked by (`unwind.rs`).
+    if opt.wait_places && cfg!(target_arch = "x86_64") {
+        open.maps
+            .UNWIND_ROWS
+            .set_max_entries(crate::unwind::ROWS_MAX)
+            .context("sizing the table of unwind rules")?;
     }
     // One entry per traced process and CPU it uses: room for 256 processes
     // on every CPU. Entries of processes that are gone are removed as they

@@ -38,6 +38,17 @@ static __always_inline u64 reg_fp(struct pt_regs *regs)
 	return BPF_CORE_READ((struct pt_regs___x86 *)regs, bp);
 }
 
+/*
+ * At a function's entry, where it returns to: on arm64 the link register.
+ * On x86-64 it is the word the stack pointer is at, not a register: 0.
+ */
+static __always_inline u64 reg_link(struct pt_regs *regs)
+{
+	if (bpf_core_field_exists(regs->regs))
+		return BPF_CORE_READ(regs, regs[30]);
+	return 0;
+}
+
 /* The thread pointer of `task`, which must be current: where its thread-locals are from. */
 static __always_inline u64 task_thread_pointer(struct task_struct *task)
 {

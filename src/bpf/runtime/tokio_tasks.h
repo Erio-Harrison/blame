@@ -116,7 +116,15 @@ static __always_inline int tokio_poll_enter(u64 header, bool blocking)
 		struct unit_path *p = path_run(&unit, now, &woken);
 
 		cr->utl_last = p ? tl_latest(p) : 0;
+		/*
+		 * What it waited since it was woken is its wait to be run; the
+		 * wake not seen, since it left its thread and where it waited
+		 * (request/waits.h).
+		 */
+		wait_back(&unit, now, woken, false);
 	}
+	/* The waker's copies of this poll go together (request/waits.h). */
+	cr->poll_ns = now;
 	unit_set(cr, &unit, now);
 	return 0;
 }
@@ -134,6 +142,7 @@ static __always_inline int tokio_poll_leave(void)
 	/* Done with this poll: it waits for whatever wakes it (request/path.h). */
 	if ((cr->rt.flags & PROC_F_PARK) && cr->unit.kind == UNIT_TOKIO_TASK && cr->unit.id)
 		path_park(&cr->unit, now, cr->would_block ? cr->wb_sk : cr->last_sk, !cr->would_block, false, 0);
+	cr->left_task = cr->unit.kind == UNIT_TOKIO_TASK ? cr->unit.id : 0;
 	unit = tokio_task(cr->unit.tgid, 0);
 	unit_set(cr, &unit, now);
 	return 0;
@@ -288,6 +297,29 @@ int up_tokio_spawn_blocking(struct pt_regs *ctx)
 }
 
 /*
+ * runtime::task::waker::clone_waker(header): a copy of a task's waker is
+ * made, by whatever is about to wait for something on the task's behalf. If
+ * the task is the one this thread polls, and a request's, the stack here is
+ * where the task waits once the poll returns Pending, unless a later copy
+ * of the same poll says otherwise (request/waits.h).
+ */
+SEC("uprobe")
+int up_tokio_waker_clone(struct pt_regs *ctx)
+{
+	struct carrier *cr = carrier_of_current(false);
+	struct binding *b;
+
+	if (!req_where || !cr || !cr->req_id || cr->unit.kind != UNIT_TOKIO_TASK)
+		return 0;
+	if (tokio_header_id(c_arg(ctx, 0), NULL) != cr->unit.id)
+		return 0;
+	b = bpf_map_lookup_elem(&UNIT_BINDING, &cr->unit);
+	if (b && b->req_id == cr->req_id && b->source != SRC_SPAWN)
+		wait_note(ctx, &cr->unit, true, cr->poll_ns);
+	return 0;
+}
+
+/*
  * Why a request's task was on no thread (PROC_F_PARK). A task that returns
  * Pending says nothing of what it waits for, but whatever wakes it puts it
  * back on a run queue: the multi-thread scheduler's Handle::schedule_task,
@@ -331,6 +363,11 @@ int up_tokio_io_turn_ret(struct pt_regs *ctx)
 SEC("uprobe")
 int up_tokio_timers(struct pt_regs *ctx)
 {
+	struct carrier *cr = carrier_of_current(false);
+
+	/* The time this round of firing is for, in the driver's ticks (timer_late). */
+	if (cr)
+		cr->timer_now = c_arg(ctx, 1);
 	return tokio_drv(DRV_TIME);
 }
 
@@ -338,6 +375,144 @@ SEC("uretprobe")
 int up_tokio_timers_ret(struct pt_regs *ctx)
 {
 	return tokio_drv(0);
+}
+
+/*
+ * A timer fires when a thread of the runtime gets to it, not when it is due:
+ * with the runtime's threads all busy or blocked, late. That part of a
+ * task's wait is not the timer's, and not where the task waits either. The
+ * time driver says both times itself, in the arguments of its functions (no
+ * memory of tokio's is read), in its ticks of a millisecond:
+ *
+ * - Handle::reregister(self, unpark, new_tick, entry) puts a timer's entry
+ *   on the wheel, due at new_tick. Called from the poll of the task that
+ *   waits for it: the entry is that task's (TASK_TIMERS).
+ * - Handle::clear_entry(self, entry) takes one off, when its timer is
+ *   dropped: no longer the task's.
+ * - Handle::process_at_time(self, now) fires what is due by `now`, and wakes
+ *   the tasks of what it fired before it returns (up_tokio_timers).
+ *
+ * So a task woken by a round of firing waited for the last of its timers due
+ * by that round's `now`, late by `now` less its tick, and that much is taken
+ * out of the wait (up_tokio_wake). Whole ticks: a timer less than one late
+ * is on time. All three are probed at entry only and before the driver's
+ * lock is taken: probing the wheel under it, which names each entry fired,
+ * was measured to cost a server of short sleeps a tenth of its throughput.
+ * tokio 1.22 and later (before, reregister has other arguments, and is in
+ * another module: not probed); a build that inlined reregister or
+ * clear_entry (fat LTO does) has no probe, and the wait is all the timer's
+ * as before.
+ */
+#define TASK_TIMERS_MAX 4
+
+struct task_timers {
+	struct {
+		u64 entry;
+		u64 tick;
+	} at[TASK_TIMERS_MAX];
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, 16384);
+	__type(key, struct unit_key);
+	__type(value, struct task_timers);
+} TASK_TIMERS SEC(".maps");
+
+SEC("uprobe")
+int up_tokio_timer_set(struct pt_regs *ctx)
+{
+	struct carrier *cr = carrier_of_current(false);
+	struct task_timers *t;
+	u64 entry, tick;
+	u32 put = 0;
+
+	/* Only a request's task: the others' waits are counted nowhere. */
+	if (!req_where || !cr || !cr->req_id || cr->unit.kind != UNIT_TOKIO_TASK || !cr->unit.id)
+		return 0;
+	entry = c_arg(ctx, 3);
+	tick = c_arg(ctx, 2);
+	if (!entry)
+		return 0;
+	t = bpf_map_lookup_elem(&TASK_TIMERS, &cr->unit);
+	if (!t) {
+		struct task_timers one = {};
+		struct unit_key unit = cr->unit;
+
+		one.at[0].entry = entry;
+		one.at[0].tick = tick;
+		bpf_map_update_elem(&TASK_TIMERS, &unit, &one, BPF_ANY);
+		return 0;
+	}
+	/* Its own place when set again, else a free one, else that of the one due first. */
+	for (u32 i = 0; i < TASK_TIMERS_MAX; i++) {
+		if (t->at[i].entry == entry) {
+			put = i;
+			break;
+		}
+		if (!t->at[i].entry) {
+			if (t->at[put].entry)
+				put = i;
+		} else if (t->at[put].entry && t->at[i].tick < t->at[put].tick) {
+			put = i;
+		}
+	}
+	if (put < TASK_TIMERS_MAX) {
+		t->at[put].entry = entry;
+		t->at[put].tick = tick;
+	}
+	return 0;
+}
+
+SEC("uprobe")
+int up_tokio_timer_clear(struct pt_regs *ctx)
+{
+	struct carrier *cr = carrier_of_current(false);
+	struct task_timers *t;
+	u64 entry;
+
+	if (!req_where || !cr || cr->unit.kind != UNIT_TOKIO_TASK || !cr->unit.id)
+		return 0;
+	entry = c_arg(ctx, 1);
+	t = bpf_map_lookup_elem(&TASK_TIMERS, &cr->unit);
+	if (!t || !entry)
+		return 0;
+	for (u32 i = 0; i < TASK_TIMERS_MAX; i++) {
+		if (t->at[i].entry == entry)
+			t->at[i].entry = 0;
+	}
+	return 0;
+}
+
+/*
+ * `unit` is woken by the thread `cr`, in its round of firing timers: by how
+ * much the timer it waited for was late. Its timers due by the round are
+ * fired, and not its any more: of them the one due last is what it still
+ * waited for (one due before and left here was fired while the task ran).
+ */
+static __noinline u64 timer_late(const struct unit_key *unit, const struct carrier *cr)
+{
+	struct task_timers *t;
+	u64 now, due = 0;
+	bool fired = false;
+
+	if (!unit || !cr)
+		return 0;
+	t = bpf_map_lookup_elem(&TASK_TIMERS, unit);
+	if (!t)
+		return 0;
+	now = cr->timer_now;
+	for (u32 i = 0; i < TASK_TIMERS_MAX; i++) {
+		u64 tick = t->at[i].tick;
+
+		if (!t->at[i].entry || tick > now)
+			continue;
+		t->at[i].entry = 0;
+		fired = true;
+		if (tick > due)
+			due = tick;
+	}
+	return fired ? (now - due) * 1000000ULL : 0;
 }
 
 SEC("uprobe")
@@ -397,9 +572,42 @@ int up_tokio_wake(struct pt_regs *ctx)
 	if (req && now > b->off_ns) {
 		u64 own = park_own(req, b, now - b->off_ns);
 		u64 waker = p && p->woken_ns == now ? path_waker(req, p, b->off_ns, now, own) : 0;
+		u64 rest = own > waker ? own - waker : 0, late = 0;
 
-		if (own > waker)
-			__sync_fetch_and_add(&req->park[why], own - waker);
+		/* A timer that fired late: the wait since it was due is the runtime not getting to it. */
+		if (req_where && cr && cr->drv == DRV_TIME)
+			late = timer_late(&unit, cr);
+		if (late > rest)
+			late = rest;
+		if (late) {
+			__sync_fetch_and_add(&req->park[PARK_BUSY], late);
+			__sync_fetch_and_add(&req->at_run_ns, late);
+			bump(TIMER_LATE);
+			bump_by(TIMER_LATE_NS, late);
+		}
+		if (rest > late)
+			__sync_fetch_and_add(&req->park[why], rest - late);
+		/*
+		 * All of it but that, whatever its reason, where the task was when
+		 * it left, with what woke it: a driver, or this thread in the
+		 * middle of what the task waited for, whose stack says what that
+		 * was (request/waits.h). Not when the thread that last polled the
+		 * task wakes it before it polls another: the task asked to be run
+		 * again itself (yield_now leaves its waker to the runtime, which
+		 * wakes it once the poll is over), and the stack is the runtime's
+		 * own every time.
+		 */
+		if (req_where && own > late) {
+			bool polls = cr && cr->unit.kind == UNIT_TOKIO_TASK && cr->unit.id;
+			u8 by = why == PARK_SLEEP ? WOKEN_TIMER :
+				why == PARK_NET ? WOKEN_NET :
+				cr && !polls && cr->left_task == id ? WOKEN_ITSELF :
+				why == PARK_TASK ? WOKEN_TASK :
+				why == PARK_BLOCKING ? WOKEN_BLOCKING : WOKEN_OTHER;
+
+			wait_add(req, &unit, own - late, by,
+				 by >= WOKEN_TASK && by != WOKEN_ITSELF ? wait_stack(ctx, tgid) : 0);
+		}
 		b->cov0 = req_cov(req);
 	}
 	b->off_ns = now;

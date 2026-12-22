@@ -49,6 +49,17 @@ pub enum ProbeAt {
     /// tokio: the time driver's `Handle::process_at_time`, which fires
     /// timers; probed at entry and at return.
     TokioTimers,
+    /// tokio: the time driver's `Handle::reregister`, which puts a timer on
+    /// the wheel (when it is due and its entry the third and fourth
+    /// arguments). Only with `--where`.
+    TokioTimerSet,
+    /// tokio: the time driver's `Handle::clear_entry`, which takes a dropped
+    /// timer off the wheel (its entry the second argument). Only with
+    /// `--where`.
+    TokioTimerClear,
+    /// tokio: `runtime::task::waker::clone_waker`, where a copy of a task's
+    /// waker is made for what will wake it. Only with `--where`.
+    TokioWakerClone,
     /// tokio: `OwnedTasks::bind_inner`, where a spawned task is registered.
     TokioSpawn,
     /// tokio: `blocking::pool::Spawner::spawn_task`, where a closure given

@@ -421,6 +421,88 @@ pub struct RequestEvent {
     /// thread, which could not go on until it had.
     pub reclaim_ns: u64,
     pub helper_reclaim_ns: u64,
+    /// With `--where`, where the kernel side follows why units wait
+    /// ([`PROC_F_PARK`]): where in the program the request's own goroutine
+    /// or task was when it left its thread to wait, and how long it was off
+    /// for that; the places of the time in [`Self::parked_ns`] and the
+    /// fields after it. An entry whose `stack` is 0 is unused.
+    pub waited_at: [WaitAt; WAIT_PLACES],
+    /// Waits at more places than are kept, or whose stack could not be.
+    pub waited_elsewhere_ns: u64,
+    /// Of the same waits, what came after the unit was woken, until it was
+    /// run again: at no place, and in neither of the two above.
+    pub waited_to_run_ns: u64,
+}
+
+/// The places a request's unit waited at that are kept.
+pub const WAIT_PLACES: usize = 8;
+/// The other stacks kept of a wait that has several.
+pub const WAIT_ALSO: usize = 3;
+
+/// One place a request's goroutine or task waited at
+/// ([`RequestEvent::waited_at`]).
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct WaitAt {
+    /// The id of its stack in the kernel side's table, plus one; 0: unused.
+    pub stack: u32,
+    /// tokio: the stacks of what else the task had its waker copied for in
+    /// the same poll (the branches of a `select!`, a `join!`); 0: none.
+    pub also: [u32; WAIT_ALSO],
+    /// Where the function the stack was taken at the entry of returns to:
+    /// the caller, which the stack lacks.
+    pub caller: u64,
+    pub ns: u64,
+    /// tokio: the longest of its waits there, and what woke it from that
+    /// one ([`Woken`]; 0: not seen), with the waking thread's stack (an id
+    /// as `stack`) where another task or thread did.
+    pub by_ns: u64,
+    pub by_stack: u32,
+    pub by: u8,
+    pub _pad: [u8; 3],
+}
+
+/// What woke a tokio task from a wait ([`WaitAt::by`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Woken {
+    /// The time driver fired a timer.
+    Timer,
+    /// The I/O driver found a socket or another event source ready.
+    Network,
+    /// Another task, in the middle of what this one waited for.
+    Task,
+    /// A task of the blocking pool.
+    Blocking,
+    /// A thread that polls no task.
+    Other,
+    /// The thread that had just polled it, for the task itself: it asked
+    /// to be run again (`yield_now`).
+    Itself,
+}
+
+impl Woken {
+    pub const fn from_raw(raw: u8) -> Option<Self> {
+        match raw {
+            1 => Some(Self::Timer),
+            2 => Some(Self::Network),
+            3 => Some(Self::Task),
+            4 => Some(Self::Blocking),
+            5 => Some(Self::Other),
+            6 => Some(Self::Itself),
+            _ => None,
+        }
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Timer => "timer",
+            Self::Network => "network",
+            Self::Task => "task",
+            Self::Blocking => "blocking",
+            Self::Other => "other",
+            Self::Itself => "itself",
+        }
+    }
 }
 
 /// Bytes of a new task looked at to find which stream it serves.
@@ -642,10 +724,25 @@ pub enum Counter {
     H2cUnplaced = 38,
     /// HTTP/2 client connections followed by stream.
     H2cFollowed = 39,
+    /// With `--where`: waits of a request's unit whose stack could not be
+    /// kept (the table of stacks was full, or two stacks fell on one
+    /// entry); their time is in [`RequestEvent::waited_elsewhere_ns`].
+    WaitStackFailed = 40,
+    /// With `--where`: stacks walked by a binary's unwind rules.
+    WaitUnwound = 41,
+    /// Those of them that stopped before they were out of the binary's code
+    /// (no rule for an address, memory that could not be read, deeper than
+    /// is kept): kept as far as they go.
+    WaitUnwindCut = 42,
+    /// With `--where`, tokio: timers a request's task waited for that fired
+    /// after they were due.
+    TimerLate = 43,
+    /// By how much, in all.
+    TimerLateNs = 44,
 }
 
 /// Number of slots in the counter array.
-pub const COUNTER_MAX: u32 = 40;
+pub const COUNTER_MAX: u32 = 45;
 
 impl Counter {
     pub const ALL: [Self; COUNTER_MAX as usize] = [
@@ -689,6 +786,11 @@ impl Counter {
         Self::H2cUnsynced,
         Self::H2cUnplaced,
         Self::H2cFollowed,
+        Self::WaitStackFailed,
+        Self::WaitUnwound,
+        Self::WaitUnwindCut,
+        Self::TimerLate,
+        Self::TimerLateNs,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -733,6 +835,11 @@ impl Counter {
             Self::H2cUnsynced => "h2c_unsynced",
             Self::H2cUnplaced => "h2c_unplaced",
             Self::H2cFollowed => "h2c_followed",
+            Self::WaitStackFailed => "wait_stack_failed",
+            Self::WaitUnwound => "wait_unwound",
+            Self::WaitUnwindCut => "wait_unwind_cut",
+            Self::TimerLate => "timer_late",
+            Self::TimerLateNs => "timer_late_ns",
         }
     }
 
@@ -757,7 +864,11 @@ impl Counter {
             | Self::TlsFollowed
             | Self::TlsKernel
             | Self::H2cFollowed
-            | Self::HelperLateNs => false,
+            | Self::HelperLateNs
+            | Self::WaitUnwound
+            | Self::WaitUnwindCut
+            | Self::TimerLate
+            | Self::TimerLateNs => false,
             Self::RingbufFull
             | Self::FieldReadFailed
             | Self::CgroupPathTruncated
@@ -780,7 +891,8 @@ impl Counter {
             | Self::TlsNoSocket
             | Self::TlsUnread
             | Self::H2cUnsynced
-            | Self::H2cUnplaced => true,
+            | Self::H2cUnplaced
+            | Self::WaitStackFailed => true,
         }
     }
 }
@@ -839,7 +951,11 @@ const _: () = {
     assert!(offset_of!(ProcCfg, tokio_task_id) == 12);
     assert!(size_of::<UnitKey>() == 16);
     assert!(offset_of!(UnitKey, id) == 8);
-    assert!(size_of::<RequestEvent>() == 576);
+    assert!(size_of::<RequestEvent>() == 976);
+    assert!(offset_of!(RequestEvent, waited_at) == 576);
+    assert!(offset_of!(RequestEvent, waited_elsewhere_ns) == 960);
+    assert!(offset_of!(RequestEvent, waited_to_run_ns) == 968);
+    assert!(size_of::<WaitAt>() == 48);
     assert!(offset_of!(RequestEvent, irq_ns) == 544);
     assert!(offset_of!(RequestEvent, reclaim_ns) == 560);
     assert!(offset_of!(RequestEvent, parked_task_ns) == 472);

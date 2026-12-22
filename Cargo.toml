@@ -29,6 +29,10 @@ tokio = { version = "1.40.0", default-features = false, features = [
     "signal",
     "time",
 ] }
+# Names the functions and lines of the stacks `--where` takes.
+blazesym = { version = "0.2.8" }
+# Reads the unwind rules `--where` walks stacks without frame pointers by.
+gimli = { version = "0.34.1", default-features = false, features = ["read", "std"] }
 iced-x86 = { version = "1.22.0", default-features = false, features = ["std", "decoder"] }
 
 [dev-dependencies]

@@ -44,6 +44,7 @@
 #include "scratch.h"
 #include "units.h"
 #include "path.h"
+#include "waits.h"
 #include "h2c.h"
 #include "conn.h"
 #include "core.h"

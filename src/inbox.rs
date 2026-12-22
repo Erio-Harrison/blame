@@ -7,7 +7,7 @@ use crate::wire::{
 };
 use libbpf_rs::{MapCore, MapFlags};
 
-use super::{json, methods::Methods};
+use super::{methods::Methods, process::ProcessNote};
 use crate::{
     bpf::{Skel, percpu_u64_sum},
     proto::h2meta::{H2Meta, Meta},
@@ -21,6 +21,8 @@ pub(super) struct Slowest {
     pub(super) order: u64,
     pub(super) event: RequestEvent,
     pub(super) what: Option<Meta>,
+    /// With `--where`: where it waited.
+    pub(super) waited: Vec<crate::places::Waited>,
 }
 
 impl PartialEq for Slowest {
@@ -114,7 +116,9 @@ pub(super) fn receive(inbox: &mut Inbox, record: &[u8]) {
 
 /// Tell the kernel side where tasks of a kind keep their stream id, once
 /// enough new tasks have been looked at to know (or to know they do not).
-pub(super) fn place_stream_ids(inbox: &mut Inbox, skel: &Skel, json: bool) {
+/// The processes it was found for, for the user.
+pub(super) fn place_stream_ids(inbox: &mut Inbox, skel: &Skel) -> Vec<ProcessNote> {
+    let mut notes = Vec::new();
     let Inbox {
         samples,
         calibrator,
@@ -123,7 +127,7 @@ pub(super) fn place_stream_ids(inbox: &mut Inbox, skel: &Skel, json: bool) {
         ..
     } = inbox;
     if samples.is_empty() {
-        return;
+        return notes;
     }
     // A sample rules a place out when the id there is not a stream the
     // client opened, which is known from the header events. If records were
@@ -141,7 +145,7 @@ pub(super) fn place_stream_ids(inbox: &mut Inbox, skel: &Skel, json: bool) {
     if *samples_unsure > 0 {
         *samples_unsure -= 1;
         samples.clear();
-        return;
+        return notes;
     }
     for (event, open) in samples.drain(..) {
         let Some(found) = calibrator.sample(&event, |_, sid| open.contains(&sid)) else {
@@ -165,22 +169,14 @@ pub(super) fn place_stream_ids(inbox: &mut Inbox, skel: &Skel, json: bool) {
         {
             Ok(()) => match found {
                 Found::At(a, b) => {
-                    let note =
-                        format!("stream handlers found (stream id at {a} and {b} in the task)");
-                    if json {
-                        println!(
-                            "{}",
-                            json::process(event.hdr.pid, "task", true, Some(&note), &[])
-                        );
-                    } else {
-                        println!("blame: pid {}: {note}", event.hdr.pid);
-                    }
+                    notes.push(ProcessNote::stream_handlers(event.hdr.pid, a, b));
                 }
                 Found::Nowhere => {}
             },
             Err(err) => eprintln!("blame: pid {}: {err:#}", event.hdr.pid),
         }
     }
+    notes
 }
 
 #[cfg(test)]

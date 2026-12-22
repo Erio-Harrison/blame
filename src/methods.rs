@@ -372,6 +372,7 @@ impl Methods {
 }
 
 /// One row of the summary: a method of a service.
+#[derive(Clone)]
 pub struct Row {
     pub service: String,
     pub method: Method,
@@ -396,7 +397,13 @@ pub fn rows(sums: &Sums, mut label: impl FnMut(u64) -> String) -> Vec<Row> {
             stats,
         })
         .collect();
-    out.sort_by(|a, b| {
+    sort(&mut out);
+    out
+}
+
+/// Slowest first, by p99 where there is one; then by service and method.
+pub fn sort(rows: &mut [Row]) {
+    rows.sort_by(|a, b| {
         let key = |row: &Row| {
             let s = summary(&row.stats.hist);
             (s.p99_us.is_some(), s.p99_us, s.p50_us, row.stats.calls)
@@ -405,7 +412,6 @@ pub fn rows(sums: &Sums, mut label: impl FnMut(u64) -> String) -> Vec<Row> {
             .cmp(&key(a))
             .then_with(|| (&a.service, &a.method).cmp(&(&b.service, &b.method)))
     });
-    out
 }
 
 fn fmt_ns(ns: u64) -> String {

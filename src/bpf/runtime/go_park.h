@@ -128,6 +128,13 @@ int up_go_park(struct pt_regs *ctx)
 	else
 		why = kind && *kind < PARK_MAX ? *kind : PARK_OTHER;
 	unit_off(cr, now, why);
+	/* A request's own goroutine, and this park is the one its binding noted: where (request/waits.h). */
+	if (req_where && cr->req_id) {
+		struct binding *b = bpf_map_lookup_elem(&UNIT_BINDING, &cr->unit);
+
+		if (b && b->off_ns == now)
+			wait_note(ctx, &cr->unit, false, 0);
+	}
 	path_park(&cr->unit, now, cr->would_block ? cr->wb_sk : 0, false, why == PARK_GC, why);
 	unit = cr->unit;
 	unit.kind = UNIT_RUNTIME;
