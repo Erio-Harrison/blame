@@ -341,7 +341,7 @@ struct State {
     summed: bool,
     history_per_s: VecDeque<u64>,
     history_slowest_us: VecDeque<u64>,
-    kernel: String,
+    kernel: Vec<(String, bool)>,
     /// How many requests began, ended and are under way, as the text
     /// output says it.
     counts: String,
@@ -377,7 +377,7 @@ impl State {
             summed: false,
             history_per_s: VecDeque::new(),
             history_slowest_us: VecDeque::new(),
-            kernel: String::new(),
+            kernel: Vec::new(),
             counts: String::new(),
             slow: 0,
             ended: VecDeque::new(),
@@ -611,19 +611,23 @@ fn plain(text: &str) -> String {
         .collect()
 }
 
-/// The counters of what the kernel side could not follow that are not
-/// zero, of the line the text output has them in.
-fn losses(kernel_line: &str) -> String {
-    let lost: Vec<&str> = kernel_line
-        .split_whitespace()
-        .skip(1)
-        .filter(|field| !field.ends_with("=0"))
-        .collect();
-    if lost.iter().any(|field| field.contains('=')) {
-        format!("kernel: {}", lost.join("  "))
-    } else {
-        "kernel: nothing lost".to_string()
+/// The counters of the kernel side that are not zero, of the line the text
+/// output has them in, each with whether it says something was lost. What
+/// was lost comes first: the line may not fit.
+fn losses(kernel_line: &str) -> Vec<(String, bool)> {
+    let mut fields: Vec<(String, bool)> = Vec::new();
+    for field in kernel_line.split_whitespace().skip(1) {
+        if field == "(!)" {
+            if let Some(last) = fields.last_mut() {
+                last.1 = true;
+            }
+        } else if field.contains('=') {
+            fields.push((field.to_string(), false));
+        }
     }
+    fields.retain(|(field, _)| !field.ends_with("=0"));
+    fields.sort_by_key(|(_, lost)| !lost);
+    fields
 }
 
 fn dim() -> Style {
@@ -695,21 +699,20 @@ fn draw(frame: &mut Frame, state: &State) {
         Tab::Processes => draw_processes(frame, body, state),
     }
     draw_legend(frame, legend, state);
-    let lost = state.kernel.contains("(!)");
-    frame.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled(
-                format!(" {}", state.kernel),
-                if lost {
-                    Style::new().fg(Color::Red)
-                } else {
-                    dim()
-                },
-            ),
-            Span::styled(format!("   requests: {}", state.counts), dim()),
-        ])),
-        status,
-    );
+    // What was lost in red, by itself: the other counters are no fault.
+    let mut spans = vec![Span::styled(" kernel:", dim())];
+    if !state.kernel.iter().any(|(_, lost)| *lost) {
+        spans.push(Span::styled(" nothing lost ", dim()));
+    }
+    for (field, lost) in &state.kernel {
+        spans.push(if *lost {
+            Span::styled(format!(" {field} (!) "), Style::new().fg(Color::Red))
+        } else {
+            Span::styled(format!(" {field} "), dim())
+        });
+    }
+    spans.push(Span::styled(format!("  requests: {}", state.counts), dim()));
+    frame.render_widget(Paragraph::new(Line::from(spans)), status);
 }
 
 fn draw_tabs(frame: &mut Frame, area: Rect, state: &State) {
@@ -788,7 +791,6 @@ fn draw_head(frame: &mut Frame, area: Rect, state: &State) {
                 ),
                 bold(),
             ),
-            Span::styled(format!("   ({})", state.scope()), dim()),
         ])
     } else {
         Line::from(Span::styled(
@@ -802,6 +804,9 @@ fn draw_head(frame: &mut Frame, area: Rect, state: &State) {
             state.slow.max(state.ended.len() as u64).to_string(),
             Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD),
         ),
+        // Here, not beside the figures it is about: there it would not
+        // fit a narrow terminal.
+        Span::styled(format!("   ·   tables: {}", state.scope()), dim()),
     ]);
     frame.render_widget(
         Paragraph::new(vec![Line::from(first), second, third]).block(panel("blame", false)),
@@ -1299,22 +1304,39 @@ fn draw_detail(frame: &mut Frame, area: Rect, state: &State) {
 }
 
 fn draw_legend(frame: &mut Frame, area: Rect, state: &State) {
-    let mut spans = vec![Span::raw(" ")];
-    for (name, colour) in KINDS {
-        spans.push(Span::styled("█ ", Style::new().fg(colour)));
-        spans.push(Span::styled(format!("{name}  "), dim()));
-    }
     let keys = match state.tab {
         Tab::Overview if state.zoom => "↑↓ scroll  enter back  p pause  q quit ",
-        Tab::Overview => "←→ tab  tab panel  ↑↓ select  enter larger  w  p pause  q quit ",
-        Tab::Methods => "←→ tab  ↑↓ select  w  p pause  q quit ",
-        Tab::Processes => "←→ tab  ↑↓ scroll  w  p pause  q quit ",
+        Tab::Overview => "←→ tab  tab panel  ↑↓ select  enter larger  p pause  q quit ",
+        Tab::Methods => "←→ tab  ↑↓ select  p pause  q quit ",
+        Tab::Processes => "←→ tab  ↑↓ scroll  p pause  q quit ",
     };
+    // What fits is shown whole: the kinds with room between them, or
+    // closer; then the keys by name only, so they do not cover a kind.
+    let names: usize = KINDS.iter().map(|(name, _)| name.len()).sum();
+    let (wide, close) = (names + 4 * KINDS.len() + 1, names + 2 * KINDS.len() + 1);
+    let room = |keys: &str| usize::from(area.width).saturating_sub(keys.chars().count());
+    let keys = if room(keys) >= close {
+        keys
+    } else {
+        "←→ tab ↑↓ enter p q "
+    };
+    let roomy = room(keys) >= wide;
     let [left, right] = Layout::horizontal([
         Constraint::Fill(1),
         Constraint::Length(keys.chars().count() as u16),
     ])
     .areas(area);
+    let mut spans = vec![Span::raw(" ")];
+    for (name, colour) in KINDS {
+        spans.push(Span::styled(
+            if roomy { "█ " } else { "█" },
+            Style::new().fg(colour),
+        ));
+        spans.push(Span::styled(
+            format!("{name}{}", if roomy { "  " } else { " " }),
+            dim(),
+        ));
+    }
     frame.render_widget(Paragraph::new(Line::from(spans)), left);
     frame.render_widget(Paragraph::new(Span::styled(keys, bold())), right);
 }
@@ -1555,6 +1577,20 @@ mod tests {
         parts[OTHER] = 1;
         assert_eq!(widths(&bar(&parts, 7)).iter().sum::<usize>(), 7);
         assert_eq!(widths(&bar(&Parts::default(), 7)), [7]);
+    }
+
+    #[test]
+    fn what_was_lost_comes_first_and_zeros_are_left_out() {
+        let line = "kernel  req_queue_full=0  req_upgraded=3  ringbuf_full=7 (!)  spawn_followed=2";
+        assert_eq!(
+            losses(line),
+            [
+                ("ringbuf_full=7".to_string(), true),
+                ("req_upgraded=3".to_string(), false),
+                ("spawn_followed=2".to_string(), false),
+            ]
+        );
+        assert!(losses("kernel  req_queue_full=0").is_empty());
     }
 
     #[test]
