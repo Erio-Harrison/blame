@@ -87,7 +87,11 @@ impl Output for Text {
         let rows = self.config.rows;
         let out = &mut self.out;
         let _ = match summary.window_s {
-            Some(secs) => writeln!(out, "--- slow (window {secs}s) ---"),
+            Some(secs) => writeln!(
+                out,
+                "--- slow (window {}) ---",
+                window_text(secs, summary.over_ns)
+            ),
             None => writeln!(out, "\n--- slow (final) ---"),
         };
         let _ = write!(out, "{}", render_services(summary.services, rows));
@@ -125,6 +129,20 @@ impl Output for Text {
             );
         }
         let _ = out.flush();
+    }
+}
+
+/// The length of a window: the one asked for, or how long it was when that
+/// is not it (the agent was held up, and the figures are of all that time).
+fn window_text(secs: u64, over_ns: u64) -> String {
+    let asked_ns = secs * 1_000_000_000;
+    if over_ns.abs_diff(asked_ns) * 20 <= asked_ns {
+        format!("{secs}s")
+    } else {
+        format!(
+            "{:.1}s, not {secs}s: blame was held up",
+            over_ns as f64 / 1e9
+        )
     }
 }
 

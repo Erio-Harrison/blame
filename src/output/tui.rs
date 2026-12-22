@@ -497,7 +497,14 @@ impl State {
         if self.whole_run {
             "the run so far".to_string()
         } else {
-            format!("last {}s", self.window_s)
+            // As long as it was, when that is not what was asked for: the
+            // agent was held up, and the figures are of all that time.
+            let asked_ns = self.window_s * 1_000_000_000;
+            if !self.summed || self.window.over_ns.abs_diff(asked_ns) * 20 <= asked_ns {
+                format!("last {}s", self.window_s)
+            } else {
+                format!("last {:.1}s", self.window.over_ns as f64 / 1e9)
+            }
         }
     }
 

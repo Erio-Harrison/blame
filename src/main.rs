@@ -243,6 +243,10 @@ async fn run(opt: Opt) -> Result<()> {
     tokio::pin!(timer);
     let mut ticker = tokio::time::interval(Duration::from_secs(interval.max(1)));
     ticker.tick().await; // completes immediately
+    // A window that comes late (the agent was held up, or kept from a CPU)
+    // is followed by the next a full interval later, not by the windows
+    // that were missed, each of no length.
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut drain = tokio::time::interval(DRAIN_EVERY);
     let mut look = tokio::time::interval(INSPECT_EVERY);
 
@@ -273,6 +277,12 @@ async fn run(opt: Opt) -> Result<()> {
                 take_requests(&inbox, &mut resolver, &opt, skel, &mut places, out);
             }
             _ = ticker.tick(), if interval > 0 => {
+                // The requests that ended so far are taken in first: the
+                // kernel side has them in its histograms already, and a
+                // window is to say the same requests by service and by
+                // method.
+                events.drain()?;
+                take_requests(&inbox, &mut resolver, &opt, skel, &mut places, out);
                 let current = read_groups(skel)?;
                 let window = current
                     .iter()

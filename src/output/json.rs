@@ -96,11 +96,11 @@ impl Output for Json {
         let window_s = summary.window_s;
         for (name, hist) in summary.services {
             if hist.iter().sum::<u64>() > 0 {
-                self.record(&service(window_s, known(name), hist));
+                self.record(&service(window_s, summary.over_ns, known(name), hist));
             }
         }
         for row in summary.methods {
-            self.record(&method(window_s, known(&row.service), row));
+            self.record(&method(window_s, summary.over_ns, known(&row.service), row));
         }
         for (pid, cpu) in summary.cpu {
             if cpu.any() {
@@ -364,13 +364,14 @@ fn scope(window_s: Option<u64>) -> (&'static str, Option<u64>) {
 }
 
 /// A service's request latencies, over a window or the whole run.
-pub fn service(window_s: Option<u64>, name: Option<&str>, hist: &Hist) -> Value {
+pub fn service(window_s: Option<u64>, over_ns: u64, name: Option<&str>, hist: &Hist) -> Value {
     let (scope, window_s) = scope(window_s);
     let s = summary(hist);
     json!({
         "type": "service",
         "scope": scope,
         "window_s": window_s,
+        "over_ns": over_ns,
         "service": name,
         "requests": s.samples,
         "p50_ns": s.p50_us * 1000,
@@ -381,7 +382,7 @@ pub fn service(window_s: Option<u64>, name: Option<&str>, hist: &Hist) -> Value 
 }
 
 /// One row of the summary by method.
-pub fn method(window_s: Option<u64>, service: Option<&str>, row: &Row) -> Value {
+pub fn method(window_s: Option<u64>, over_ns: u64, service: Option<&str>, row: &Row) -> Value {
     let (scope, window_s) = scope(window_s);
     let s = &row.stats;
     let latency = summary(&s.hist);
@@ -390,6 +391,7 @@ pub fn method(window_s: Option<u64>, service: Option<&str>, row: &Row) -> Value 
         "type": "method",
         "scope": scope,
         "window_s": window_s,
+        "over_ns": over_ns,
         "service": service,
         "method": match &row.method {
             Method::Path(path) => Some(&**path),
@@ -569,7 +571,8 @@ pub fn fields() -> Value {
             "service": {
                 "about": "Latency of all requests of a service, slow or not, over a window or the whole run.",
                 "scope": "`window`: the last `window_s` seconds. `total`: since the agent started.",
-                "window_s": "Length of the window; null for `total`.",
+                "window_s": "Length a window is meant to have (--interval); null for `total`.",
+                "over_ns": "The time the record covers: the window as long as it was, or since the agent started. A window is longer than `window_s` when the agent was held up; rates are to be taken over this.",
                 "service": "As in `call.service`.",
                 "requests": "Requests answered.",
                 "p50_ns": "Median latency, read off a histogram (within a quarter of the value).",
@@ -581,6 +584,7 @@ pub fn fields() -> Value {
                 "about": "Requests of one service and path, all of them, slow or not: for HTTP/2 the path (for gRPC, one method), for HTTP/1 the method and route.",
                 "scope": "As in `service`.",
                 "window_s": "As in `service`.",
+                "over_ns": "As in `service`.",
                 "service": "As in `call.service`.",
                 "method": "HTTP/2: as in `call.method`. HTTP/1: the request line's method and path with ids put together: a path segment of digits only, a UUID, or 16 or more hex digits becomes `{id}` (`GET /order/{id}`); nothing else is changed; `...` at the end: the line was longer than the agent keeps. null when `method_group` says why.",
                 "method_group": "null for a row about one path. `path_not_known`: the requests whose path could not be decoded, together. `other_paths`: paths beyond the 256 kept apart per service, together.",
@@ -788,6 +792,7 @@ mod tests {
         keys(
             &service(
                 Some(10),
+                10_000_000_000,
                 Some("s"),
                 &[0; crate::wire::RUNQ_BUCKETS as usize],
             ),
@@ -796,7 +801,7 @@ mod tests {
         let mut methods = Methods::default();
         methods.add(&e, None);
         let rows = crate::methods::rows(methods.total(), |_| "s".to_string());
-        keys(&method(None, Some("s"), &rows[0]), &mut written);
+        keys(&method(None, 1, Some("s"), &rows[0]), &mut written);
         let counters = Counters::zero();
         keys(&health(None, &counters, 1, 2, Some((1.0, 2))), &mut written);
         for key in written {
