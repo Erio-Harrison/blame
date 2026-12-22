@@ -326,23 +326,35 @@ async fn accepted(stream: TcpStream, backend: Option<u16>) {
     serve(stream, port, backend, false).await;
 }
 
-/// All of `head` then `body`, handed over as a list of two buffers (a vectored
-/// write) as far as the stream takes them.
+/// All of `head` then `body`, handed over as a list of buffers (a vectored
+/// write) as far as the stream takes them: the head cut into `pieces` of
+/// them (1: whole), then the body.
 async fn write_all_vectored<S: AsyncWrite + Unpin>(
     stream: &mut S,
     head: &[u8],
     body: &[u8],
+    pieces: usize,
 ) -> bool {
-    let (mut head, mut body) = (head, body);
-    while !head.is_empty() || !body.is_empty() {
-        let slices = [std::io::IoSlice::new(head), std::io::IoSlice::new(body)];
-        let n = match stream.write_vectored(&slices).await {
+    let each = head.len().div_ceil(pieces.clamp(1, 60)).max(1);
+    let mut parts: Vec<&[u8]> = head.chunks(each).collect();
+    parts.push(body);
+    let mut first = 0;
+    while first < parts.len() {
+        let slices: Vec<_> = parts[first..]
+            .iter()
+            .map(|part| std::io::IoSlice::new(part))
+            .collect();
+        let mut n = match stream.write_vectored(&slices).await {
             Ok(n) if n > 0 => n,
             _ => return false,
         };
-        let from_head = n.min(head.len());
-        head = &head[from_head..];
-        body = &body[n - from_head..];
+        while first < parts.len() && n >= parts[first].len() {
+            n -= parts[first].len();
+            first += 1;
+        }
+        if first < parts.len() {
+            parts[first] = &parts[first][n..];
+        }
     }
     stream.flush().await.is_ok()
 }
@@ -518,8 +530,10 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
             n => (n as usize).min(body.len()),
         };
         let head = format!("HTTP/1.1 200 OK\r\nServer: tt\r\nContent-Length: {size}\r\n\r\n");
-        if vectored {
-            if !write_all_vectored(&mut stream, head.as_bytes(), &body[..size]).await {
+        // pieces=N: the head in N buffers of one write, whatever the stream.
+        let pieces = param(path, "pieces").max(0) as usize;
+        if vectored || pieces > 0 {
+            if !write_all_vectored(&mut stream, head.as_bytes(), &body[..size], pieces).await {
                 return;
             }
         } else {

@@ -86,18 +86,22 @@ static void *run(void *arg) {
             snprintf(tp, sizeof(tp), "traceparent: 00-%016lx%016lx-%016lx-01\r\n", (long)arg + 1, n + 1, n + 1);
         int ql = snprintf(q, sizeof(q), "GET %s HTTP/1.1\r\nHost: l\r\n%s%s\r\n", p, tp, EXTRA);
         if (link_send(&link, q, ql) != ql) break;
-        size_t got = 0, need = 0;
+        /* `got` bytes of the response read, `at` of them kept in buf: the head, and not all of a long body. */
+        size_t got = 0, at = 0, need = 0;
         for (;;) {
-            ssize_t r = link_recv(&link, buf + got, sizeof(buf) - got);
+            ssize_t r = link_recv(&link, buf + at, sizeof(buf) - at);
             if (r <= 0) goto out;
             got += r;
-            char *e = memmem(buf, got, "\r\n\r\n", 4);
-            if (!e) continue;
+            at += r;
             if (!need) {
+                char *e = memmem(buf, at, "\r\n\r\n", 4);
+                if (!e) continue;
                 char *cl = memmem(buf, e - buf, "Content-Length: ", 16);
                 need = (e - buf) + 4 + (cl ? atol(cl + 16) : 0);
             }
             if (got >= need) break;
+            /* The rest is body: read over what is there. */
+            at = 0;
         }
         n++;
         if (THINK) {

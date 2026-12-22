@@ -363,9 +363,131 @@ EOF
             && ok "nginx: every request seen" \
             || bad "nginx: served=$served seen=$seen"
     }
+    # What a browser behind a proxy sends and gets: kilobytes of cookies in
+    # one read, a path with a long query, a compressed answer that nginx
+    # writes chunked from five and more buffers in one writev, and methods of
+    # WebDAV and of caches. Each of these once lost the connection's requests.
+    yes 'the quick brown fox jumps over the lazy dog' | head -c 300000 >"$WORK/www/big.txt"
+    sed -i 's|server {|gzip on; gzip_types text/plain; gzip_min_length 1; large_client_header_buffers 8 16k; &|' "$WORK/nginx.conf"
+    : >"$WORK/nginx.access"
+    spawn nginx -c "$WORK/nginx.conf"
+    sleep 0.7
+    start_agent "$WORK/ng_gzip.log" && {
+        cookie="Cookie: $(head -c 12000 /dev/zero | tr '\0' c)"
+        curl -s --compressed -H "$cookie" -o /dev/null "http://127.0.0.1:$PORT/big.txt?[1-150]"
+        curl -s --compressed -o /dev/null "http://127.0.0.1:$PORT/index.html?q=$(head -c 6000 /dev/zero | tr '\0' q)&n=[1-50]"
+        for m in PROPFIND PURGE REPORT MKCOL QUERY; do
+            curl -s -X "$m" -o /dev/null "http://127.0.0.1:$PORT/index.html?[1-10]"
+        done
+        stop_agent
+        stop_servers
+        served=$(wc -l <"$WORK/nginx.access")
+        seen=$(grep -c '^req .*lport='"$PORT"' ' "$WORK/ng_gzip.log")
+        gz=$(grep -c '^req .*line="GET /big.txt"' "$WORK/ng_gzip.log")
+        dav=$(grep -cE '^req .*line="(PROPFIND|PURGE|REPORT|MKCOL|QUERY) /index.html"' "$WORK/ng_gzip.log")
+        note "nginx, compressed answers, large headers, other methods: served=$served seen=$seen compressed=$gz other_methods=$dav"
+        (( served == 250 && seen == served && gz == 150 && dav == 50 )) \
+            && ok "nginx: every request seen with compressed answers, 12 KB of cookies, a 6 KB query and WebDAV methods" \
+            || bad "nginx: compressed answers, large headers, other methods: served=$served seen=$seen compressed=$gz other_methods=$dav"
+        lost=$(grep '^kernel ' "$WORK/ng_gzip.log" | tail -1 | grep -o '[a-z0-9_]*=[0-9]* (!)' | tr '\n' ' ')
+        [[ -z "$lost" ]] \
+            && ok "nginx: nothing lost on those" \
+            || bad "nginx: lost on those: $lost"
+    }
+    # HTTP/2 without TLS: nginx writes its frames with writev, several
+    # buffers a call, and never one buffer of whole frames. Its direction of
+    # a connection once never got in step, and the streams were left open.
+    if nginx -V 2>&1 | grep -q http_v2_module && curl --version | grep -q HTTP2; then
+        sed -i "s|server {|server { listen 127.0.0.1:$((PORT + 1)) http2; |" "$WORK/nginx.conf"
+        spawn nginx -c "$WORK/nginx.conf"
+        sleep 0.7
+        start_agent "$WORK/ng_h2.log" && {
+            h2="http://127.0.0.1:$((PORT + 1))"
+            curl -s --http2-prior-knowledge -o /dev/null "$h2/index.html?[1-40]"
+            curl -s --http2-prior-knowledge -o /dev/null "$h2/big.txt?[1-20]"
+            curl -s --http2-prior-knowledge -o /dev/null "$h2/missing?[1-10]"
+            curl -s --http2-prior-knowledge -Z --parallel-max 10 -o /dev/null "$h2/big.txt?p=[1-30]"
+            stop_agent
+            stop_servers
+            seen=$(grep -c '^req .*lport='"$((PORT + 1))"' ' "$WORK/ng_h2.log")
+            aborted=$(kernel_counter "$WORK/ng_h2.log" req_aborted)
+            note "nginx, HTTP/2: sent=100 seen=$seen aborted=$aborted"
+            (( seen == 100 && aborted == 0 )) \
+                && ok "nginx, HTTP/2 without TLS: every stream seen to its end" \
+                || bad "nginx, HTTP/2 without TLS: sent=100 seen=$seen aborted=$aborted"
+            expect_no_loss "nginx, HTTP/2" "$WORK/ng_h2.log" req_h2_lost req_stream_insert_failed
+        }
+    else
+        note "nginx without HTTP/2, or curl without it; skipped"
+    fi
+    # Behind a load balancer that speaks the PROXY protocol, every connection
+    # begins with a header that is not HTTP: a line (version 1) or a binary
+    # block (version 2). The first request of each connection comes after
+    # it, and where a connection carries one request, that is every request.
+    sed -i "s|server {|server { listen 127.0.0.1:$((PORT + 2)) proxy_protocol; |" "$WORK/nginx.conf"
+    spawn nginx -c "$WORK/nginx.conf"
+    sleep 0.7
+    start_agent "$WORK/ng_pp.log" && {
+        pp="http://127.0.0.1:$((PORT + 2))"
+        for i in $(seq 40); do
+            curl -s --haproxy-protocol -o /dev/null "$pp/index.html?v1=$i"
+        done
+        curl -s --haproxy-protocol -o /dev/null "$pp/index.html?kept=[1-20]"
+        python3 - "$((PORT + 2))" <<'PY'
+import socket, struct, sys
+head = (b"\r\n\r\n\x00\r\nQUIT\n" + bytes([0x21, 0x11]) + struct.pack(">H", 12)
+        + bytes([192, 0, 2, 10, 192, 0, 2, 20]) + struct.pack(">HH", 51234, 443))
+for i in range(40):
+    s = socket.create_connection(("127.0.0.1", int(sys.argv[1])))
+    # Half of them with the header in a write of its own.
+    if i % 2:
+        s.sendall(head)
+        s.sendall(b"GET /index.html?v2=%d HTTP/1.1\r\nHost: l\r\nConnection: close\r\n\r\n" % i)
+    else:
+        s.sendall(head + b"GET /index.html?v2=%d HTTP/1.1\r\nHost: l\r\nConnection: close\r\n\r\n" % i)
+    while s.recv(65536):
+        pass
+    s.close()
+PY
+        stop_agent
+        stop_servers
+        seen=$(grep -c '^req .*lport='"$((PORT + 2))"' ' "$WORK/ng_pp.log")
+        served=$(grep -c 'index.html?\(v1\|v2\|kept\)=' "$WORK/nginx.access")
+        note "nginx behind the PROXY protocol: served=$served seen=$seen"
+        (( served == 100 && seen == 100 )) \
+            && ok "nginx behind the PROXY protocol (versions 1 and 2): the first request of every connection is seen" \
+            || bad "nginx behind the PROXY protocol: served=$served seen=$seen"
+        expect_no_loss "nginx, PROXY protocol" "$WORK/ng_pp.log" req_parse_desync req_response_unmatched
+    }
 else
     note "nginx not installed; skipped"
 fi
+
+# A run's windows add up to the run, and each says the same requests by
+# service, by method and one by one: under a load that goes on past the end
+# of the run, which ends between two windows (5 s of 2 s windows) and on one
+# (4 s).
+for run in 5 4; do
+    start_server tpc "$PORT" "$WORK/win.bin"
+    load 8 $((run + 12)) 200 /cpu?us=100,/sleep?us=500 &
+    LOAD_JOB=$!
+    sleep 0.5
+    sudo -n "$BIN" --json --list 0 --above 0 --interval 2 --duration "$run" --pid "$SERVER_PID" \
+        >"$WORK/win$run.json" 2>"$WORK/win$run.err"
+    kill -TERM "$LOAD_JOB" 2>/dev/null
+    wait "$LOAD_JOB" 2>/dev/null
+    stop_servers
+    WIN=$(python3 "$WORKLOADS/windows_check.py" "$WORK/win$run.json" "$PORT")
+    note "$WIN"
+    wval() { echo "$WIN" | grep -oP "(?<= $1=)[0-9.]+"; }
+    want_n=$(( (run + 1) / 2 ))
+    [[ "$(wval same)" == 1 ]] && (( $(wval calls) > 1000 )) \
+        && ok "a run of ${run}s: windows, total, methods, listed requests and the kernel side's count are the same requests ($(wval calls))" \
+        || bad "a run of ${run}s: its figures are not of the same requests: $WIN"
+    [[ "$(wval n)" == "$want_n" && "$(wval over_s)" == "$(wval total_over_s)" && "$(wval short)" == $((run % 2)) ]] \
+        && ok "a run of ${run}s: $want_n windows that cover it, the last cut short only if the run ended inside it" \
+        || bad "a run of ${run}s: windows do not cover it: $WIN"
+done
 }
 
 # --- [3] attribution ----------------------------------------------------------
@@ -584,6 +706,59 @@ if command -v bpftrace >/dev/null; then
 else
     note "no bpftrace; interrupt time not compared"
 fi
+
+# A request handed from the thread that reads it, through threads that only
+# pass it on, to the one that answers: that one was idle until then, 200 ms
+# and more, and none of that is the request's. And a body that leaves by
+# splice, which the server never writes: the request ends all the same.
+for hops in 1 2 3; do
+    spawn python3 "$WORKLOADS/http_relay.py" serve "$PORT" "chain:$hops"
+    SERVER_PID="${_TRACKED[-1]}"
+    sleep 0.5
+    start_agent "$WORK/relay$hops.log" --pid "$SERVER_PID" || continue
+    python3 "$WORKLOADS/http_relay.py" load "$PORT" 15 200 3000
+    stop_agent
+    stop_servers
+    RELAY=$(python3 "$WORKLOADS/http_relay.py" check "$WORK/relay$hops.log" "$PORT" 15 3000)
+    note "$RELAY"
+    [[ "$RELAY" == "relay seen=15 over=0 cpu_low=0" ]] \
+        && ok "handed on through $hops threads: the request has the answering thread's 3 ms, and none of its idle wait" \
+        || bad "handed on through $hops threads: $RELAY"
+    # The reading thread sleeps past the request's end, which another thread
+    # wrote: idle, not late with time for it.
+    expect_no_loss "handed on through $hops threads" "$WORK/relay$hops.log" req_late_time
+done
+spawn python3 "$WORKLOADS/http_relay.py" serve "$PORT" splice
+SERVER_PID="${_TRACKED[-1]}"
+sleep 0.5
+start_agent "$WORK/splice.log" --pid "$SERVER_PID" && {
+    python3 "$WORKLOADS/http_relay.py" load "$PORT" 200 0 0
+    stop_agent
+    stop_servers
+    RELAY=$(python3 "$WORKLOADS/http_relay.py" check "$WORK/splice.log" "$PORT" 200 0)
+    note "$RELAY"
+    [[ "$RELAY" == "relay seen=200 over=0 cpu_low=0" ]] \
+        && ok "a body sent with splice: every request seen" \
+        || bad "a body sent with splice: $RELAY"
+    expect_no_loss splice "$WORK/splice.log" req_parse_desync req_queue_full req_response_unmatched
+}
+# A response with no length, which ends when the server closes: the request's
+# end is the last write, known to be the last only at the close. Its thread's
+# time is the request's all the same.
+spawn python3 "$WORKLOADS/http_relay.py" serve "$PORT" eof
+SERVER_PID="${_TRACKED[-1]}"
+sleep 0.5
+start_agent "$WORK/eof.log" --pid "$SERVER_PID" && {
+    python3 "$WORKLOADS/http_relay.py" loadeof "$PORT" 100 3000
+    stop_agent
+    stop_servers
+    RELAY=$(python3 "$WORKLOADS/http_relay.py" check "$WORK/eof.log" "$PORT" 100 3000)
+    note "$RELAY"
+    [[ "$RELAY" == "relay seen=100 over=0 cpu_low=0" ]] \
+        && ok "a response ended by closing: every request has its thread's 3 ms" \
+        || bad "a response ended by closing: $RELAY"
+    expect_no_loss "ended by closing" "$WORK/eof.log" req_late_time req_parse_desync req_response_unmatched
+}
 }
 
 # --- [4] limits ---------------------------------------------------------------
@@ -1036,6 +1211,22 @@ if [[ -n "$GO_CMD" ]]; then
     (cd "$SCN_DIR/../tools/go_truth" && GOTOOLCHAIN=local "$GO_CMD" build -o "$WORK/go_truth" .) \
         && rt_suite go "$WORK/go_truth" goroutine-level \
         || bad "go: the test server did not build"
+    # The call made with net/http's client: the handler waits on a channel,
+    # one goroutine of the connection writes the request and another reads
+    # the answer, for whichever request has the connection. The call is the
+    # request's all the same: its handler woke the one that wrote it.
+    [[ -x "$WORK/go_truth" ]] && rt_run go-pool "$WORK/go_truth" 8 2000 "/n?size=200&cpu=2000,/p?size=200&cpu=1200&dp=5000&cpu2=2400" && {
+        (( $(val truth) == $(val kernel) && $(val truth) > 0 )) \
+            && ok "go-pool: every request seen once ($(val kernel))" \
+            || bad "go-pool: server served $(val truth), agent reported $(val kernel)"
+        ge "$(val down_ok_pct)" "$ATTR_OK_PCT_MIN" && (( $(val down_n) > 100 && $(val down_split) == 0 )) \
+            && ok "go-pool: calls through net/http's pooled client are timed for the right request ($(val down_ok_pct)% of $(val down_n))" \
+            || bad "go-pool: pooled downstream calls: ok $(val down_ok_pct)% of $(val down_n), missed $(val down_missed), split $(val down_split)"
+        mixed=$(kernel_counter "$WORK/r_go-pool.log" req_down_mixed)
+        (( ${mixed:-0} * 50 <= $(val down_n) )) \
+            && ok "go-pool: next to none of them mixed with another request's (${mixed:-0})" \
+            || bad "go-pool: req_down_mixed=$mixed of $(val down_n) calls"
+    }
 else
     note "no Go toolchain (set GO or put go on PATH); the Go server is skipped"
 fi
@@ -1061,6 +1252,17 @@ tt_build() { cargo build --release --quiet "$@" --manifest-path "$SCN_DIR/../too
     && rt_suite tokio "$TT_TARGET/release/tokio_truth" task-level \
     || bad "tokio: the test server did not build"
 
+# A response whose head is written as many buffers of one call (a writev
+# of more iovecs than are looked at up front): each is fetched as the parser
+# comes to it.
+[[ -x "$TT_TARGET/release/tokio_truth" ]] \
+    && rt_run tokio-pieces "$TT_TARGET/release/tokio_truth" 8 2000 "/n?size=200&cpu=300&pieces=12,/n?size=3000&cpu=300&pieces=40" && {
+        (( $(val truth) == $(val kernel) && $(val truth) > 100 )) \
+            && ok "tokio-pieces: every request seen once, with response heads in many buffers ($(val kernel))" \
+            || bad "tokio-pieces: server served $(val truth), agent reported $(val kernel)"
+        expect_no_loss tokio-pieces "$WORK/r_tokio-pieces.log" req_parse_desync req_iov_truncated
+    }
+
 # The same server over rustls (tokio-rustls, built with its `tls` feature).
 if [[ -n "$HAVE_TLS" ]]; then
     ttt_build() { cargo build --release --quiet --features tls "$@" --manifest-path "$SCN_DIR/../tools/tokio_truth/Cargo.toml" --target-dir "$TT_TARGET-tls"; }
@@ -1074,6 +1276,72 @@ if [[ -n "$HAVE_TLS" ]]; then
             expect_no_loss tokio-tls "$WORK/r_tokio-tls.log" tls_no_socket tls_unread
         }
         rt_run tokio-tls-busy "$TT_TARGET-tls/release/tokio_truth" 32 0 "$RT_PATHS" && rt_attributed tokio-tls-busy
+        # rustls is handed lists of many buffers (the head in twelve, in
+        # forty), and more than it takes at once: its buffer of records
+        # holds some 64 KiB, and the rest is offered again. Only what it took
+        # was sent.
+        rt_run tokio-tls-big "$TT_TARGET-tls/release/tokio_truth" 8 2000 \
+            "/n?size=200&cpu=300&pieces=12,/n?size=200000&cpu=300,/n?size=70000&cpu=300&pieces=40" && {
+            (( $(val truth) == $(val kernel) && $(val truth) > 100 )) \
+                && ok "tokio-tls-big: every request seen once, with responses in many buffers and over 64 KiB ($(val kernel))" \
+                || bad "tokio-tls-big: server served $(val truth), agent reported $(val kernel)"
+            ge "$(val paired_pct)" "$PAIRED_PCT_MIN" \
+                && ok "tokio-tls-big: starts and ends match the server's ($(val paired_pct)%)" \
+                || bad "tokio-tls-big: paired $(val paired_pct)%, spurious $(val spurious)"
+            expect_no_loss tokio-tls-big "$WORK/r_tokio-tls-big.log" tls_no_socket req_parse_desync req_aborted
+        }
+        # A connection's first request has waited since its own bytes came,
+        # not since the handshake's: thirty connections of one request each.
+        if command -v curl >/dev/null 2>&1; then
+            spawn "$TT_TARGET-tls/release/tokio_truth" "$PORT" "$WORK/r_tokio-tls-first.bin" -p 2
+            SERVER_PID="${_TRACKED[-1]}"
+            sleep 0.5
+            start_agent "$WORK/r_tokio-tls-first.log" --pid "$SERVER_PID" && {
+                for _ in $(seq 30); do
+                    curl -sk --http1.1 -o /dev/null "https://127.0.0.1:$PORT/n?size=200"
+                done
+                stop_agent
+                stop_servers
+                # Median of start - ready, in us; a handshake takes a millisecond and more.
+                first_q=$(grep '^req ' "$WORK/r_tokio-tls-first.log" | awk '{
+                        s = r = 0
+                        for (i = 1; i <= NF; i++) {
+                            if ($i ~ /^start_ns=/) s = substr($i, 10)
+                            if ($i ~ /^ready_ns=/) r = substr($i, 10)
+                        }
+                        if (r > 0) print int((s - r) / 1000)
+                    }' | sort -n | awk '{ v[NR] = $1 } END { print (NR >= 25 ? v[int((NR + 1) / 2)] : "?") }')
+                isnum "$first_q" && (( first_q < 600 )) \
+                    && ok "tokio-tls-first: a connection's first request has been queued since its own bytes arrived (median ${first_q} us)" \
+                    || bad "tokio-tls-first: median queued time of the first requests is ${first_q} us (the handshake's?)"
+            }
+        fi
+        # A client that reads slowly: the server's socket fills up, and what
+        # rustls took waits for a later write, by a task that may be run by
+        # another thread by then.
+        if command -v curl >/dev/null 2>&1; then
+            spawn "$TT_TARGET-tls/release/tokio_truth" "$PORT" "$WORK/r_tokio-tls-slow.bin" -p 2
+            SERVER_PID="${_TRACKED[-1]}"
+            sleep 0.5
+            start_agent "$WORK/r_tokio-tls-slow.log" --pid "$SERVER_PID" && {
+                slow="https://127.0.0.1:$PORT/n?size=1048576"
+                for _ in 1 2 3 4; do
+                    curl -sk --http1.1 --limit-rate 1500K -o /dev/null -o /dev/null -o /dev/null \
+                        "$slow" "$slow" "https://127.0.0.1:$PORT/n?size=200" &
+                done
+                wait_jobs=$(jobs -p | tail -4)
+                # shellcheck disable=SC2086 # the four curls
+                wait $wait_jobs 2>/dev/null
+                sleep 0.5
+                stop_agent
+                stop_servers
+                slow_n=$(grep -c '^req ' "$WORK/r_tokio-tls-slow.log")
+                (( slow_n == 12 )) \
+                    && ok "tokio-tls-slow: every response to a client that reads slowly is seen (12)" \
+                    || bad "tokio-tls-slow: 12 requests, the agent reported $slow_n"
+                expect_no_loss tokio-tls-slow "$WORK/r_tokio-tls-slow.log" tls_no_socket req_parse_desync req_aborted
+            }
+        fi
         tls_off
     else
         bad "tokio-tls: the test server did not build"
@@ -1385,7 +1653,7 @@ if [[ -n "${GO_CMD:=${GO:-$(command -v go || true)}}" ]] \
                 && ok "nothing slow enough to list: the summary by method is complete all the same" \
                 || bad "quiet: reported=$(gval reported) methods=$(gval m_paths) calls_ok=$(gval m_calls_ok) ends_ok=$(gval m_ends_ok)"
         else
-            grep -qE '^  service +method +calls +errors +reset +p50 +p99 +max +on_cpu +irq +runq +disk +fileservice +memory +other +off_thread +before +after +parked +not_seen$' "$q.log" \
+            grep -qE '^  service +method +calls +errors +reset +p50 +p99 +max +on_cpu +irq +runq +disk +fileservice +memory +downstream +client +other +off_thread +before +after +parked +not_seen$' "$q.log" \
                 && (( $(grep -cE '^  \S+ +/x\.S/(U|SS|CS|BI) +[0-9]+ +[0-9]+ +[0-9]+ ' "$q.log") == 4 )) \
                 && ok "the summary for people is a table with a row per method" \
                 || bad "no method table: $(grep -m3 -A3 'method' "$q.log")"

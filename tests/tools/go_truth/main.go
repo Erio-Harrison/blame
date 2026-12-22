@@ -10,6 +10,8 @@
 // Query parameters: size=N body bytes, cpu=US spin, sleep=US (time.Sleep: the
 // goroutine parks, its thread goes on to other goroutines), d=US (a call to
 // the backend, an http_truth server, on a connection of the goroutine's own),
+// dp=US (the same call made with net/http's client, on a connection of its
+// pool: another goroutine writes the request, a third reads the answer),
 // cpu2=US spin after those, in that order. alloc=KB, after cpu: short-lived
 // memory, for the garbage collector to have work (not logged).
 //
@@ -325,6 +327,20 @@ func (l listener) Accept() (net.Conn, error) {
 
 type connKey struct{}
 
+// net/http's client as a service would use it: connections kept and shared.
+var pooled = &http.Client{Transport: &http.Transport{MaxIdleConns: 256, MaxIdleConnsPerHost: 256}}
+
+// One call to the backend through the pooled client; false if it failed.
+func pooledCall(us int) bool {
+	resp, err := pooled.Get(fmt.Sprintf("http://%s/x?sleep=%d&size=100", backend, us))
+	if err != nil {
+		return false
+	}
+	_, err = io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	return err == nil
+}
+
 // One call to the backend on the goroutine's own connection; false if it failed.
 func (c *conn) call(us int) bool { return callOn(&c.down, us) }
 
@@ -455,6 +471,14 @@ func handle(w http.ResponseWriter, r *http.Request) {
 			did.blk += did.tdown - did.tdeq
 			did.parkNet += did.tdown - did.tdeq
 			did.parked = true
+		}
+	}
+	if us := param(r, "dp"); us >= 0 && backend != "" {
+		did.down = true
+		did.tdeq = now()
+		if pooledCall(us) {
+			did.tdown = now()
+			did.blk += did.tdown - did.tdeq
 		}
 	}
 	if n := param(r, "kids"); n > 0 {
