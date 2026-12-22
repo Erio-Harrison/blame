@@ -206,6 +206,10 @@ async fn run(opt: Opt) -> Result<()> {
     resolver.refresh();
 
     let started = Instant::now();
+    // The windows and the end of the run are counted from one moment, the run's start, so
+    // that a run of a whole number of windows ends on the last one's tick
+    // and not a moment before or after it.
+    let begun = tokio::time::Instant::now();
     let mut usage = UsageTracker::new()?;
     let interval = opt.interval.unwrap_or(if opt.tui { 2 } else { 10 });
     let mode = match (opt.json, opt.tui) {
@@ -236,13 +240,15 @@ async fn run(opt: Opt) -> Result<()> {
     // Created once: a fresh listener per loop pass misses a Ctrl-C that
     // arrives while a branch body runs.
     let mut sigint = signal(SignalKind::interrupt()).context("installing SIGINT handler")?;
-    let timer = tokio::time::sleep(
-        opt.duration
-            .map_or(Duration::from_secs(10 * 365 * 86_400), Duration::from_secs),
+    let timer = tokio::time::sleep_until(
+        begun
+            + opt
+                .duration
+                .map_or(Duration::from_secs(10 * 365 * 86_400), Duration::from_secs),
     );
     tokio::pin!(timer);
-    let mut ticker = tokio::time::interval(Duration::from_secs(interval.max(1)));
-    ticker.tick().await; // completes immediately
+    let every = Duration::from_secs(interval.max(1));
+    let mut ticker = tokio::time::interval_at(begun + every, every);
     // A window that comes late (the agent was held up, or kept from a CPU)
     // is followed by the next a full interval later, not by the windows
     // that were missed, each of no length.
@@ -256,9 +262,84 @@ async fn run(opt: Opt) -> Result<()> {
     // The first read is where steal and cgroup throttling are counted from.
     let mut cpu_tracker = proc_cpu::Tracker::default();
     let mut previous_cpu = cpu_tracker.read(skel)?;
-    let mut window_started = Instant::now();
+    // The first window is from where the run is: what the total is over.
+    let mut window_started = started;
+    // A window is closed: at every tick, and once more when the run ends,
+    // for what came since the last tick (`$last`), so that the windows add
+    // up to the run.
+    macro_rules! close_window {
+        ($last:expr) => {{
+            // The requests that ended so far are taken in first: the
+            // kernel side has them in its histograms already, and a
+            // window is to say the same requests by service and by
+            // method.
+            events.drain()?;
+            take_requests(&inbox, &mut resolver, &opt, skel, &mut places, out);
+            let current = read_groups(skel)?;
+            let window = current
+                .iter()
+                .map(|(id, hist)| {
+                    let zero = [0u64; RUNQ_BUCKETS as usize];
+                    (*id, delta(hist, previous.get(id).unwrap_or(&zero)))
+                })
+                .collect();
+            previous = current;
+            let services = aggregate(&window, &mut resolver);
+            let by_method = inbox.borrow_mut().methods.take_window();
+            let counters = Counters::read(skel)?;
+            let cpu_now = cpu_tracker.read(skel)?;
+            let cpu = proc_cpu::window(&cpu_now, &previous_cpu);
+            previous_cpu = cpu_now;
+            let over_ns = elapsed_ns(window_started);
+            // Not read again after the last window.
+            #[allow(unused_assignments)]
+            {
+                window_started = Instant::now();
+            }
+            let (slow, listed) = (inbox.borrow().slow, inbox.borrow().listed);
+            // The last one is left out if it is no window at all: the run
+            // ended on a tick.
+            let empty = services.is_empty()
+                && by_method.is_empty()
+                && over_ns * 20 < interval * 1_000_000_000;
+            if !($last && empty) {
+                out.summary(
+                    &Summary {
+                        window_s: Some(interval),
+                        services: &services,
+                        methods: &methods::rows(&by_method, |cgroup| resolver.label(cgroup)),
+                        cpu: &cpu,
+                        over_ns,
+                        counters: &counters,
+                        slow,
+                        listed,
+                    },
+                    None,
+                );
+            }
+            if !$last && out.wants_so_far() {
+                let services = aggregate(&previous, &mut resolver);
+                let rows = methods::rows(inbox.borrow().methods.total(), |cgroup| {
+                    resolver.label(cgroup)
+                });
+                out.so_far(&Summary {
+                    window_s: None,
+                    services: &services,
+                    methods: &rows,
+                    cpu: &previous_cpu,
+                    over_ns: elapsed_ns(started),
+                    counters: &counters,
+                    slow,
+                    listed,
+                });
+            }
+        }};
+    }
     loop {
         tokio::select! {
+            // In this order: where the run ends on a tick, it ends, and the
+            // window that was due is the last one, in full.
+            biased;
             _ = sigint.recv() => break,
             _ = sigterm.recv() => break,
             _ = &mut timer => break,
@@ -277,66 +358,19 @@ async fn run(opt: Opt) -> Result<()> {
                 take_requests(&inbox, &mut resolver, &opt, skel, &mut places, out);
             }
             _ = ticker.tick(), if interval > 0 => {
-                // The requests that ended so far are taken in first: the
-                // kernel side has them in its histograms already, and a
-                // window is to say the same requests by service and by
-                // method.
-                events.drain()?;
-                take_requests(&inbox, &mut resolver, &opt, skel, &mut places, out);
-                let current = read_groups(skel)?;
-                let window = current
-                    .iter()
-                    .map(|(id, hist)| {
-                        let zero = [0u64; RUNQ_BUCKETS as usize];
-                        (*id, delta(hist, previous.get(id).unwrap_or(&zero)))
-                    })
-                    .collect();
-                previous = current;
-                let services = aggregate(&window, &mut resolver);
-                let by_method = inbox.borrow_mut().methods.take_window();
-                let counters = Counters::read(skel)?;
-                let cpu_now = cpu_tracker.read(skel)?;
-                let cpu = proc_cpu::window(&cpu_now, &previous_cpu);
-                previous_cpu = cpu_now;
-                let over_ns = elapsed_ns(window_started);
-                window_started = Instant::now();
-                let (slow, listed) = (inbox.borrow().slow, inbox.borrow().listed);
-                out.summary(
-                    &Summary {
-                        window_s: Some(interval),
-                        services: &services,
-                        methods: &methods::rows(&by_method, |cgroup| resolver.label(cgroup)),
-                        cpu: &cpu,
-                        over_ns,
-                        counters: &counters,
-                        slow,
-                        listed,
-                    },
-                    None,
-                );
-                if out.wants_so_far() {
-                    let services = aggregate(&previous, &mut resolver);
-                    let rows = methods::rows(inbox.borrow().methods.total(), |cgroup| {
-                        resolver.label(cgroup)
-                    });
-                    out.so_far(&Summary {
-                        window_s: None,
-                        services: &services,
-                        methods: &rows,
-                        cpu: &previous_cpu,
-                        over_ns: elapsed_ns(started),
-                        counters: &counters,
-                        slow,
-                        listed,
-                    });
-                }
+                close_window!(false);
             }
         }
     }
 
     let elapsed = started.elapsed();
-    events.drain()?;
-    take_requests(&inbox, &mut resolver, &opt, skel, &mut places, out);
+    attached.stop_requests();
+    if interval > 0 {
+        close_window!(true);
+    } else {
+        events.drain()?;
+        take_requests(&inbox, &mut resolver, &opt, skel, &mut places, out);
+    }
     list_slowest(&inbox, &mut resolver, out);
     let (slow, listed) = (inbox.borrow().slow, inbox.borrow().listed);
     let counters = Counters::read(skel)?;

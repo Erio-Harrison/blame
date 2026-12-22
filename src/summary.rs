@@ -70,7 +70,12 @@ pub(super) fn render_services(rows: &[(String, Summary)], limit: usize) -> Strin
             fmt_us(s.p50_us),
             fmt_opt(s.p99_us, fmt_us),
             fmt_opt(s.p999_us, fmt_us),
-            fmt_us(s.max_us),
+            // The last bucket has no upper edge: at least that much.
+            format!(
+                "{}{}",
+                if s.in_overflow { ">" } else { "" },
+                fmt_us(s.max_us)
+            ),
         );
     }
     if shown.len() > limit {
@@ -116,6 +121,7 @@ pub(super) fn kernel_line(counters: &Counters) -> String {
         Counter::ReqParseResync,
         Counter::ReqResponseUnmatched,
         Counter::ReqLateTime,
+        Counter::ReqRetroClipped,
         Counter::ReqIovTruncated,
         Counter::ReqUpgraded,
         Counter::ReqDownMixed,
@@ -293,5 +299,26 @@ mod tests {
             .map(|l| l.split_whitespace().next().unwrap())
             .collect();
         assert_eq!(order, ["slow.service", "quiet.service", "(1"]);
+    }
+
+    #[test]
+    fn a_longest_request_past_the_last_bucket_is_said_to_be_at_least_that() {
+        let mut h = [0u64; RUNQ_BUCKETS as usize];
+        h[3] = 10;
+        h[RUNQ_BUCKETS as usize - 1] = 1;
+        let rows = vec![("s".to_string(), crate::hist::summary(&h))];
+        let out = render_services(&rows, 2);
+        let max = out
+            .lines()
+            .nth(1)
+            .unwrap()
+            .split_whitespace()
+            .last()
+            .unwrap();
+        assert!(max.starts_with('>'), "{out}");
+        h[RUNQ_BUCKETS as usize - 1] = 0;
+        let rows = vec![("s".to_string(), crate::hist::summary(&h))];
+        let out = render_services(&rows, 2);
+        assert!(!out.contains('>'), "{out}");
     }
 }

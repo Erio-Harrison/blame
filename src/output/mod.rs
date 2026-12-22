@@ -74,47 +74,58 @@ pub struct RunEnd {
     pub bpf_cost: String,
 }
 
-/// The latency of a service's requests, as well as it is known. The kernel
-/// side's histogram has every request but is coarse; the requests the agent
-/// was told of, summed by method (`stats`: those of the service's
-/// methods), are read finer and with the longest known exactly. Those are
-/// used unless many were lost on the way (`ringbuf_full`), when what is
-/// left may not be like the rest. The number of requests is the kernel
-/// side's either way.
+/// The latency of a service's requests, the answered ones, as well as it
+/// is known. The kernel side's histogram has every one but is coarse; the
+/// requests the agent was told of, summed by method (`stats`: those of the
+/// service's methods), are read finer and with the longest known exactly.
+/// `complete`: no record was lost on the way to the agent (`ringbuf_full`),
+/// and the service is what the agent was told, to the request: the same
+/// requests its methods have. Otherwise the number of requests is the
+/// kernel side's, and so is the rest when many were lost, as what is left
+/// may not be like the others. None: nothing to say of the service yet.
 pub fn service_latency<'a>(
     hist: &Hist,
     stats: impl Iterator<Item = &'a crate::methods::Stats>,
-) -> crate::hist::Summary {
+    complete: bool,
+) -> Option<crate::hist::Summary> {
     let coarse = crate::hist::summary(hist);
     let mut fine = crate::hist::Fine::default();
     let mut max_ns = 0;
     for stats in stats {
-        fine.merge(&stats.hist);
-        max_ns = max_ns.max(stats.max_ns);
+        fine.merge(&stats.answered);
+        max_ns = max_ns.max(stats.answered_max_ns);
     }
     let told = fine.samples();
-    if told == 0 || told * 10 < coarse.samples * 9 {
-        return coarse;
+    if complete {
+        // What ended after the agent last emptied the buffer is in the
+        // kernel side's histogram already: it is said with the next window.
+        return (told > 0).then(|| fine.summary(max_ns));
     }
-    crate::hist::Summary {
+    if coarse.samples == 0 {
+        return None;
+    }
+    if told == 0 || told * 10 < coarse.samples * 9 {
+        return Some(coarse);
+    }
+    Some(crate::hist::Summary {
         samples: coarse.samples,
         ..fine.summary(max_ns)
-    }
+    })
 }
 
-/// The services of a summary that had requests, each with its latency.
+/// The services of a summary that had requests answered, each with its latency.
 pub fn services(summary: &Summary<'_>) -> Vec<(String, crate::hist::Summary)> {
+    let complete = summary.counters.get(crate::wire::Counter::RingbufFull) == 0;
     summary
         .services
         .iter()
-        .filter(|(_, hist)| hist.iter().any(|count| *count > 0))
-        .map(|(name, hist)| {
+        .filter_map(|(name, hist)| {
             let of_it = summary
                 .methods
                 .iter()
                 .filter(|row| row.service == *name)
                 .map(|row| &row.stats);
-            (name.clone(), service_latency(hist, of_it))
+            Some((name.clone(), service_latency(hist, of_it, complete)?))
         })
         .collect()
 }

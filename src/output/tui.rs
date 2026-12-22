@@ -119,6 +119,8 @@ fn parts_of_method(stats: &Stats) -> Parts {
     parts[WAIT_CPU] = stats.runq_ns;
     parts[DISK] = stats.disk_ns + stats.file_service_ns;
     parts[MEMORY] = stats.memory_ns;
+    parts[NETWORK] = stats.downstream_ns;
+    parts[CLIENT] = stats.client_ns;
     parts[OTHER] = stats.blocked_other_ns
         + stats.before_handler_ns
         + stats.after_handler_ns
@@ -202,7 +204,7 @@ struct View {
 
 impl View {
     fn empty() -> Self {
-        Self::of(&[], Vec::new(), BTreeMap::new(), 0)
+        Self::of(&[], Vec::new(), BTreeMap::new(), 0, true)
     }
 
     fn from(summary: &Summary<'_>) -> Self {
@@ -221,6 +223,7 @@ impl View {
                 .collect(),
             summary.cpu.clone(),
             summary.over_ns,
+            summary.counters.get(crate::wire::Counter::RingbufFull) == 0,
         )
     }
 
@@ -229,6 +232,7 @@ impl View {
         rows: Vec<(String, String, Stats)>,
         cpu: BTreeMap<u32, ProcCpu>,
         over_ns: u64,
+        complete: bool,
     ) -> Self {
         let mut all: Hist = [0; RUNQ_BUCKETS as usize];
         for (_, hist) in services {
@@ -239,7 +243,8 @@ impl View {
         Self {
             secs: (over_ns as f64 / 1e9).max(1e-3),
             over_ns,
-            latency: super::service_latency(&all, rows.iter().map(|(_, _, stats)| stats)),
+            latency: super::service_latency(&all, rows.iter().map(|(_, _, stats)| stats), complete)
+                .unwrap_or_else(|| crate::hist::summary(&[0; RUNQ_BUCKETS as usize])),
             slowest_ns: rows
                 .iter()
                 .map(|(_, _, stats)| stats.max_ns)
@@ -247,13 +252,15 @@ impl View {
                 .unwrap_or(0),
             services: services
                 .iter()
-                .filter(|(_, hist)| hist.iter().any(|count| *count > 0))
-                .map(|(name, hist)| {
+                .filter_map(|(name, hist)| {
                     let of_it = rows
                         .iter()
                         .filter(|(service, _, _)| service == name)
                         .map(|(_, _, stats)| stats);
-                    (shown_service(name), super::service_latency(hist, of_it))
+                    Some((
+                        shown_service(name),
+                        super::service_latency(hist, of_it, complete)?,
+                    ))
                 })
                 .collect(),
             methods: rows
@@ -983,6 +990,8 @@ fn draw_method(frame: &mut Frame, area: Rect, state: &State) {
                 ("disk", mean(stats.disk_ns)),
                 ("fileservice", mean(stats.file_service_ns)),
                 ("memory", mean(stats.memory_ns)),
+                ("downstream", mean(stats.downstream_ns)),
+                ("client", mean(stats.client_ns)),
                 ("other", mean(stats.blocked_other_ns)),
             ],
         ),

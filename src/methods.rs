@@ -32,21 +32,53 @@ const PATHS_PER_SERVICE: usize = 256;
 pub fn route(event: &RequestEvent) -> String {
     let text = String::from_utf8_lossy(event.line_bytes());
     let (method, path) = text.split_once(' ').unwrap_or((&text, ""));
-    let cut = if event.flags & REQ_F_LINE_TRUNCATED != 0 {
-        "..."
-    } else {
-        ""
-    };
-    format!("{method} {}{cut}", route_of(path))
+    let cut = event.flags & REQ_F_LINE_TRUNCATED != 0;
+    format!(
+        "{method} {}{}",
+        route_of(path, cut),
+        if cut { "..." } else { "" }
+    )
 }
 
-/// A path with its id segments as `{id}`.
-fn route_of(path: &str) -> String {
+/// A path with its id segments as `{id}`. `cut`: the path was cut short,
+/// and its last segment may be the beginning of one.
+fn route_of(path: &str, cut: bool) -> String {
+    let last = path.split('/').count() - 1;
     let path: Vec<&str> = path
         .split('/')
-        .map(|segment| if is_id(segment) { "{id}" } else { segment })
+        .enumerate()
+        .map(|(i, segment)| {
+            if is_id(segment) || (cut && i == last && begins_id(segment)) {
+                "{id}"
+            } else {
+                segment
+            }
+        })
         .collect();
     path.join("/")
+}
+
+/// Whether what is left of a segment that was cut short is the beginning of
+/// an id: without this every request of such a route is a row of its own,
+/// each with another piece of its id, and they use up the rows a service
+/// has. Digits only; a UUID as far as its first hyphen or further; eight or
+/// more hex digits with a digit among them (`deadline` is not hex, `added`
+/// is short, and neither has a digit).
+fn begins_id(segment: &str) -> bool {
+    let b = segment.as_bytes();
+    let hex = |c: &u8| c.is_ascii_hexdigit();
+    let uuid = (9..=36).contains(&b.len())
+        && b.iter().enumerate().all(|(i, c)| {
+            if [8, 13, 18, 23].contains(&i) {
+                *c == b'-'
+            } else {
+                hex(c)
+            }
+        });
+    !b.is_empty()
+        && (b.iter().all(u8::is_ascii_digit)
+            || uuid
+            || (b.len() >= 8 && b.iter().all(hex) && b.iter().any(u8::is_ascii_digit)))
 }
 
 fn is_id(segment: &str) -> bool {
@@ -140,6 +172,10 @@ pub struct Stats {
     pub memory_ns: u64,
     /// Waiting for a file service (NFS, SMB, FUSE, virtiofs).
     pub file_service_ns: u64,
+    /// Asleep until a downstream connection had data, and until the client
+    /// sent more of the request.
+    pub downstream_ns: u64,
+    pub client_ns: u64,
     pub blocked_other_ns: u64,
     pub off_thread_ns: u64,
     /// `off_thread_ns` in parts (see [`OffThread`]); the by-why part is
@@ -160,6 +196,10 @@ pub struct Stats {
     /// Go, following why goroutines park: the handlers' time on no thread,
     /// by why (`crate::wire::PARKED`).
     pub parked_ns: [u64; 16],
+    /// The latencies of the requests that were answered, without those
+    /// reset, and the longest of them: what a service's latency is of.
+    pub answered: Fine,
+    pub answered_max_ns: u64,
 }
 
 impl Default for Stats {
@@ -181,6 +221,8 @@ impl Default for Stats {
             disk_ns: 0,
             memory_ns: 0,
             file_service_ns: 0,
+            downstream_ns: 0,
+            client_ns: 0,
             blocked_other_ns: 0,
             off_thread_ns: 0,
             before_handler_ns: 0,
@@ -195,6 +237,8 @@ impl Default for Stats {
             spawned_file_service_ns: 0,
             parked_ns: [0; 16],
             spawned_other_ns: 0,
+            answered: Fine::default(),
+            answered_max_ns: 0,
         }
     }
 }
@@ -234,15 +278,20 @@ impl Stats {
         self.no_trace += u64::from(!trace);
         self.hist.add(latency);
         self.max_ns = self.max_ns.max(latency);
-        if event.observed_ns > 0 {
-            let blocked_other =
-                event.blocked_other_ns + event.blocked_down_ns + event.blocked_client_ns;
+        if event.flags & (REQ_F_RESET_CLIENT | REQ_F_RESET_SERVER) == 0 {
+            self.answered.add(latency);
+            self.answered_max_ns = self.answered_max_ns.max(latency);
+        }
+        if event.timed() {
+            let blocked_other = event.blocked_other_ns;
             let on_thread = event.cpu_ns
                 + event.irq_ns
                 + event.runq_ns
                 + event.blocked_io_ns
                 + event.blocked_mem_ns
                 + event.blocked_fsvc_ns
+                + event.blocked_down_ns
+                + event.blocked_client_ns
                 + blocked_other;
             self.timed += 1;
             self.cpu_ns += event.cpu_ns;
@@ -251,6 +300,8 @@ impl Stats {
             self.disk_ns += event.blocked_io_ns;
             self.memory_ns += event.blocked_mem_ns;
             self.file_service_ns += event.blocked_fsvc_ns;
+            self.downstream_ns += event.blocked_down_ns;
+            self.client_ns += event.blocked_client_ns;
             self.blocked_other_ns += blocked_other;
             let off_thread = latency.saturating_sub(on_thread);
             let parts = OffThread::of(event, off_thread);
@@ -283,6 +334,8 @@ impl Stats {
         self.no_trace += other.no_trace;
         self.hist.merge(&other.hist);
         self.max_ns = self.max_ns.max(other.max_ns);
+        self.answered.merge(&other.answered);
+        self.answered_max_ns = self.answered_max_ns.max(other.answered_max_ns);
         self.timed += other.timed;
         self.cpu_ns += other.cpu_ns;
         self.irq_ns += other.irq_ns;
@@ -290,6 +343,8 @@ impl Stats {
         self.disk_ns += other.disk_ns;
         self.memory_ns += other.memory_ns;
         self.file_service_ns += other.file_service_ns;
+        self.downstream_ns += other.downstream_ns;
+        self.client_ns += other.client_ns;
         self.blocked_other_ns += other.blocked_other_ns;
         self.off_thread_ns += other.off_thread_ns;
         self.before_handler_ns += other.before_handler_ns;
@@ -333,7 +388,7 @@ impl Methods {
         } else {
             what.and_then(|meta| meta.path.as_deref())
                 .filter(|path| path.split('/').any(is_id))
-                .map(|path| route_of(path).into())
+                .map(|path| route_of(path, false).into())
         };
         let path = if own.is_some() {
             own.as_ref()
@@ -444,7 +499,7 @@ pub fn render(rows: &[Row], limit: usize) -> String {
         .max(6)
         + 2;
     let mut out = format!(
-        "  {:<service_width$}{:<method_width$}{:>9}{:>8}{:>7}{:>9}{:>9}{:>9}  {:>8}{:>8}{:>8}{:>8}{:>12}{:>8}{:>8}{:>11}  {:>8}{:>8}{:>8}{:>9}\n",
+        "  {:<service_width$}{:<method_width$}{:>9}{:>8}{:>7}{:>9}{:>9}{:>9}  {:>8}{:>8}{:>8}{:>8}{:>12}{:>8}{:>11}{:>8}{:>8}{:>11}  {:>8}{:>8}{:>8}{:>9}\n",
         "service",
         "method",
         "calls",
@@ -459,6 +514,8 @@ pub fn render(rows: &[Row], limit: usize) -> String {
         "disk",
         "fileservice",
         "memory",
+        "downstream",
+        "client",
         "other",
         "off_thread",
         "before",
@@ -474,7 +531,7 @@ pub fn render(rows: &[Row], limit: usize) -> String {
             timed => fmt_ns(sum / timed),
         };
         out += &format!(
-            "  {:<service_width$}{:<method_width$}{:>9}{:>8}{:>7}{:>9}{:>9}{:>9}  {:>8}{:>8}{:>8}{:>8}{:>12}{:>8}{:>8}{:>11}  {:>8}{:>8}{:>8}{:>9}",
+            "  {:<service_width$}{:<method_width$}{:>9}{:>8}{:>7}{:>9}{:>9}{:>9}  {:>8}{:>8}{:>8}{:>8}{:>12}{:>8}{:>11}{:>8}{:>8}{:>11}  {:>8}{:>8}{:>8}{:>9}",
             row.service,
             row.method.text(),
             s.calls,
@@ -489,6 +546,8 @@ pub fn render(rows: &[Row], limit: usize) -> String {
             mean(s.disk_ns),
             mean(s.file_service_ns),
             mean(s.memory_ns),
+            mean(s.downstream_ns),
+            mean(s.client_ns),
             mean(s.blocked_other_ns),
             mean(s.off_thread_ns),
             mean(s.before_handler_ns),
@@ -626,7 +685,8 @@ mod tests {
         assert_eq!(cells[7], "50.0ms");
         assert_eq!(cells[8], "3.0ms");
         assert_eq!(cells[9], "0us");
-        assert_eq!(cells[15], "17.0ms");
+        // off_thread, after the waits on a thread by what they were for.
+        assert_eq!(cells[17], "17.0ms");
         assert!(line.ends_with("(2 timed)"));
         assert!(text.contains("(path not known)"));
     }
@@ -658,6 +718,14 @@ mod tests {
         let mut untimed = call(7, 90, 0, 0);
         untimed.observed_ns = 0;
         methods.add(&untimed, Some(&meta("/s.S/A", Some(0))));
+        // Timed by what it claimed when it wrote the response: counted like
+        // the others, as its own record says it is.
+        let mut claimed = call(7, 90, 0, 40);
+        claimed.retro_ns = claimed.observed_ns;
+        claimed.observed_ns = 0;
+        assert!(claimed.timed() && !untimed.timed());
+        total_ns += claimed.latency_ns();
+        methods.add(&claimed, Some(&meta("/s.S/A", Some(0))));
 
         let s = &methods.total()[&(7, Method::Path("/s.S/A".into()))];
         let parked: u64 = s.parked_ns.iter().sum();
@@ -671,6 +739,8 @@ mod tests {
                 + s.disk_ns
                 + s.memory_ns
                 + s.file_service_ns
+                + s.downstream_ns
+                + s.client_ns
                 + s.blocked_other_ns
                 + s.off_thread_ns,
             total_ns
@@ -743,5 +813,79 @@ mod tests {
             .find(|row| row.method == Method::Path("/items/{id}".into()))
             .unwrap();
         assert_eq!(items.stats.calls, 5);
+    }
+
+    #[test]
+    fn a_service_is_the_answered_requests_of_its_methods() {
+        use crate::output::service_latency;
+        use crate::wire::{REQ_F_RESET_CLIENT, RUNQ_BUCKETS};
+        let mut methods = Methods::default();
+        let m = meta("/s.S/M", Some(0));
+        // Three answered in 5 ms, one the client gave up on after 2 s.
+        for _ in 0..3 {
+            methods.add(&call(7, 5, 0, 1), Some(&m));
+        }
+        methods.add(&call(7, 2000, REQ_F_RESET_CLIENT, 1), Some(&m));
+        let rows = rows(methods.total(), |_| "svc".to_string());
+        assert_eq!(rows.len(), 1);
+        let stats = &rows[0].stats;
+        // The method has all four, the reset one the longest.
+        assert_eq!(
+            (stats.calls, stats.reset_client, stats.max_ns),
+            (4, 1, 2_000_000_000)
+        );
+        // The kernel side counted the three answered, and one more that
+        // ended after the agent last emptied the buffer.
+        let mut hist = [0u64; RUNQ_BUCKETS as usize];
+        hist[crate::wire::runq_bucket(5_000_000) as usize] = 4;
+        let complete = service_latency(&hist, std::iter::once(stats), true).unwrap();
+        assert_eq!((complete.samples, complete.max_us), (3, 5000));
+        assert_eq!(complete.p50_us, 5000);
+        // With records lost on the way the count is the kernel side's; the
+        // rest is still of the answered ones.
+        hist[crate::wire::runq_bucket(5_000_000) as usize] = 3;
+        let lossy = service_latency(&hist, std::iter::once(stats), false).unwrap();
+        assert_eq!((lossy.samples, lossy.max_us), (3, 5000));
+        // Nothing answered that the agent was told of: nothing to say yet.
+        assert!(service_latency(&hist, std::iter::empty(), true).is_none());
+        // Many lost: the kernel side's histogram, coarse as it is.
+        hist[crate::wire::runq_bucket(5_000_000) as usize] = 40;
+        let coarse = service_latency(&hist, std::iter::once(stats), false).unwrap();
+        assert_eq!(coarse.samples, 40);
+    }
+
+    #[test]
+    fn an_id_cut_short_with_its_line_is_still_an_id() {
+        let cut = |line: &str| {
+            let mut e = http1(line, 200);
+            e.flags |= REQ_F_LINE_TRUNCATED;
+            route(&e)
+        };
+        // A UUID, a number and a hex id the 64 bytes ended in.
+        assert_eq!(
+            cut("GET /orders/4b4f3b8d-a00b-4d5d-938"),
+            "GET /orders/{id}..."
+        );
+        assert_eq!(cut("GET /orders/4b4f3b8d-"), "GET /orders/{id}...");
+        assert_eq!(cut("GET /orders/10000"), "GET /orders/{id}...");
+        assert_eq!(cut("GET /blobs/9f86d081884c7d6"), "GET /blobs/{id}...");
+        // Not ids: words, also of hex letters; a UUID's first eight alone
+        // only with a digit in them.
+        assert_eq!(cut("GET /orders/deadbeef"), "GET /orders/deadbeef...");
+        assert_eq!(cut("GET /orders/added"), "GET /orders/added...");
+        assert_eq!(cut("GET /users/alice-in-won"), "GET /users/alice-in-won...");
+        assert_eq!(
+            cut("GET /orders/4b4f3b8d-a00b-4d5d-938x"),
+            "GET /orders/4b4f3b8d-a00b-4d5d-938x..."
+        );
+        // Only the last segment is taken so, and only of a line cut short.
+        assert_eq!(
+            cut("GET /4b4f3b8d-a00b/items"),
+            "GET /4b4f3b8d-a00b/items..."
+        );
+        assert_eq!(
+            route(&http1("GET /orders/4b4f3b8d-a00b", 200)),
+            "GET /orders/4b4f3b8d-a00b"
+        );
     }
 }

@@ -350,12 +350,15 @@ impl H2Meta {
         }
     }
 
-    /// `/package.Service/Method` as the process holds it. A path that fills
-    /// the space for it may have been cut: not taken.
+    /// `/package.Service/Method` as the process holds it, without a query,
+    /// as the header blocks' path is taken. A path that fills the space for
+    /// it may have been cut: not taken, unless its query began before that.
     fn path_from_process(&mut self, path: &[u8]) -> Option<Rc<str>> {
-        let ok = path.len() < H2F_PATH_LEN
-            && path.first() == Some(&b'/')
-            && path.iter().all(|b| (0x21..0x7f).contains(b));
+        let query = path.iter().position(|&b| b == b'?');
+        let whole = query.is_some() || path.len() < H2F_PATH_LEN;
+        let path = &path[..query.unwrap_or(path.len())];
+        let ok =
+            whole && path.first() == Some(&b'/') && path.iter().all(|b| (0x21..0x7f).contains(b));
         ok.then(|| shared_path(&mut self.paths, path))
     }
 
@@ -620,6 +623,29 @@ mod tests {
         e.path_len = long.len() as u8;
         meta.on_fields(&e);
         assert_eq!(meta.take_at(7, 9, 2_000).unwrap().path, None);
+        // A query is left out, as it is of a path from the header blocks:
+        // it is not which method was called. One that was cut says nothing
+        // against the path before it.
+        meta.on_fields(&request_fields(
+            7,
+            11,
+            1_000,
+            TRACE,
+            "/items/list?token=abc&page=2",
+        ));
+        assert_eq!(
+            meta.take_at(7, 11, 2_000).unwrap().path.as_deref(),
+            Some("/items/list")
+        );
+        let cut = format!("/items?{}", "q".repeat(H2F_PATH_LEN));
+        let mut e = fields_event(7, 13, H2F_REQUEST, 1_000);
+        e.path.copy_from_slice(&cut.as_bytes()[..H2F_PATH_LEN]);
+        e.path_len = H2F_PATH_LEN as u8;
+        meta.on_fields(&e);
+        assert_eq!(
+            meta.take_at(7, 13, 2_000).unwrap().path.as_deref(),
+            Some("/items")
+        );
     }
 
     #[test]

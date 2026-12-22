@@ -133,11 +133,14 @@ impl Output for Text {
 }
 
 /// The length of a window: the one asked for, or how long it was when that
-/// is not it (the agent was held up, and the figures are of all that time).
+/// is not it: longer, the agent was held up, and the figures are of all
+/// that time; shorter, it is the last, which the end of the run cut.
 fn window_text(secs: u64, over_ns: u64) -> String {
     let asked_ns = secs * 1_000_000_000;
     if over_ns.abs_diff(asked_ns) * 20 <= asked_ns {
         format!("{secs}s")
+    } else if over_ns < asked_ns {
+        format!("{:.1}s, the last: the run ended", over_ns as f64 / 1e9)
     } else {
         format!(
             "{:.1}s, not {secs}s: blame was held up",

@@ -337,7 +337,7 @@ pub(super) fn render(procs: &BTreeMap<u32, ProcCpu>, over_ns: u64, limit: usize)
     };
     let mut group_only = false;
     let mut out = format!(
-        "  {:<9}{:>22}{:>12}{:>12}{:>12}{:>16}\n",
+        "  {:<9}{:>22}{:>12}{:>12}{:>12}{:>18}\n",
         "waiting for a cpu:",
         "own threads had it",
         "cpu limit",
@@ -357,7 +357,7 @@ pub(super) fn render(procs: &BTreeMap<u32, ProcCpu>, over_ns: u64, limit: usize)
             (None, _) => "-".to_string(),
         };
         out += &format!(
-            "  {:<9}{:>31}{:>12}{:>12}{:>12}{:>16}\n",
+            "  {:<9}{:>31}{:>12}{:>12}{:>12}{:>18}\n",
             pid,
             rate(p.runq_own_ns),
             limit,

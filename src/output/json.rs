@@ -222,7 +222,7 @@ pub fn call(
         _ => None,
     };
     // Whose time is attributed: for HTTP/2, only a handler that was followed.
-    let timed = event.observed_ns + event.retro_ns > 0;
+    let timed = event.timed();
     let on_thread = event.cpu_ns
         + event.irq_ns
         + event.runq_ns
@@ -421,6 +421,8 @@ pub fn method(window_s: Option<u64>, over_ns: u64, service: Option<&str>, row: &
             "blocked_disk_ns": mean(s.disk_ns),
             "blocked_memory_ns": mean(s.memory_ns),
             "blocked_file_service_ns": mean(s.file_service_ns),
+            "blocked_downstream_ns": mean(s.downstream_ns),
+            "blocked_client_ns": mean(s.client_ns),
             "blocked_other_ns": mean(s.blocked_other_ns),
             "off_thread_ns": mean(s.off_thread_ns),
             "before_handler_ns": mean(s.before_handler_ns),
@@ -539,7 +541,7 @@ pub fn fields() -> Value {
                 "client_port": "The client's port on that connection.",
                 "queued_ns": "From the request's bytes arriving at the socket to the server reading them. null: the arrival was not seen.",
                 "handler": "What served the request: {kind: thread|goroutine|task, id}. null for an HTTP/2 call whose handler was not followed.",
-                "time": "Where the handler's time went. null if no handler was followed: then nothing is known about where the time went, not that it went nowhere.",
+                "time": "Where the handler's time went. null if no handler was followed: then nothing is known about where the time went, not that it went nowhere. The parts (all but `on_cpu_reclaim_ns` and `blocked_file_service_lock_ns`, which are parts of parts) add up to `duration_ns`, `off_thread_ns` being what is left of it. They add up to more, and `off_thread_ns` is 0, when threads worked for the request at the same time: each one's time is counted (a thread that hands the request to another and goes on running, a team of threads).",
                 "time.on_cpu_ns": "Running on a CPU, without `interrupts_ns`.",
                 "time.on_cpu_reclaim_ns": "Of `on_cpu_ns`: the kernel reclaiming or compacting memory for the thread (inside a memory stall section, as Linux's pressure stall information counts it), because its cgroup was at its memory limit or the machine short of free memory. Its CPU time, but what it waited for is memory. Not seen when the kernel's pressure stall information is turned off (`psi=0`).",
                 "time.interrupts_ns": "On a CPU that was handling an interrupt meanwhile: a device's or a timer's handler, and the work those leave for right after (packets received, timers run out). The kernel counts this as the interrupted thread's CPU time (so do `top` and `/proc`); it is not what the request computed. On x86, the local timer's and other vectors' own handlers are not seen and stay in `on_cpu_ns`.",
@@ -566,7 +568,7 @@ pub fn fields() -> Value {
                 "grpc_status": "http2, answered calls: the `grpc-status` the server sent. null: none was sent (not gRPC) or it is not known (on a connection older than the agent, only where the process's headers are read: see `trace_id`; with tonic, only for a call whose handler is followed: not for one whose handler task was spawned before the agent had found where such tasks keep their stream id, in its first calls, which has no `time` either). Absent for calls that were reset.",
                 "request": "http1: method and path, without the query string, up to 64 bytes.",
                 "http_status": "http1: the response status. null: not seen.",
-                "downstream": "http1, only if the handler made downstream calls: {calls, wait_ns (first write to last read), first_byte_ns, transfer_ns}.",
+                "downstream": "http1, only if downstream calls were seen to be the request's: {calls, wait_ns (first write to last read), first_byte_ns, transfer_ns}. A call is the request's when its own thread, goroutine or task wrote it, or woke the one that did (net/http's and hyper's pooled clients, where the connection has a goroutine or task of its own; needs `why goroutines park` / `why tasks wait` followed, see `process.note`). Not seen so: a call written by a tokio task that was woken for it while it was still running (frequent under load: the count is then short, never another request's), and one whose connection carried another request's call at the same time (`req_down_mixed` in `health`). The time itself is in `time` either way.",
                 "spawned": "Only if the request spawned goroutines or tasks (the units bound to it spawned them while they were; what those spawned counts too): {count, on_cpu_ns, on_cpu_reclaim_ns, runq_ns, blocked_downstream_ns, blocked_client_ns, blocked_disk_ns, blocked_memory_ns, blocked_file_service_ns, blocked_file_service_lock_ns, blocked_other_ns}, as in `time` but for them. Not part of `time`: they run side by side with the handler and with each other, so the sum can exceed `duration_ns`. Their time after the request ended is not counted. tokio's `spawn_blocking` closures (and so `tokio::fs` calls) count as spawned tasks. In a process attributed by thread that opens OpenMP parallel regions (GNU libgomp) for a request, the threads of the team that take up the regions' work count here too: `count` is the pieces of work they took up (a thread takes one per region), their time is from the start of a piece to its end, and `runq_ns` also has what a thread waited for a CPU, woken for a region, before it got to its piece. What a team's threads do between pieces (spinning for the next region) is not counted.",
             },
             "service": {
@@ -575,11 +577,11 @@ pub fn fields() -> Value {
                 "window_s": "Length a window is meant to have (--interval); null for `total`.",
                 "over_ns": "The time the record covers: the window as long as it was, or since the agent started. A window is longer than `window_s` when the agent was held up; rates are to be taken over this.",
                 "service": "As in `call.service`.",
-                "requests": "Requests answered.",
-                "p50_ns": "Median latency, read off a histogram of the requests the agent was told of: within 1.6% of the value, and never above `max_ns`. When a tenth or more of the requests' records were lost on the way to the agent (`health.lost.ringbuf_full`), this and the fields below are read off the kernel side's histogram instead, which has every request but coarser: percentiles within a quarter of the value.",
+                "requests": "Requests answered (not those reset): the ones the agent was told of, which are the answered ones of the `method` records of the same scope. When records were lost on the way to the agent (`health.lost.ringbuf_full` not 0), the kernel side's count instead, which has them all.",
+                "p50_ns": "Median latency of the answered requests, read off a histogram of those the agent was told of: within 1.6% of the value, and never above `max_ns`. When a tenth or more of the requests' records were lost on the way to the agent (`health.lost.ringbuf_full`), this and the fields below are read off the kernel side's histogram instead, which has every request but coarser: percentiles within a quarter of the value.",
                 "p99_ns": "null until at least 10,000 requests are in the summary.",
                 "p999_ns": "null until at least 100,000.",
-                "max_ns": "The longest request, to the microsecond. Read off the kernel side's histogram (see `p50_ns`): the upper edge of the highest occupied bucket, up to a quarter above the longest request.",
+                "max_ns": "The longest answered request, to the microsecond. Read off the kernel side's histogram (see `p50_ns`): the upper edge of the highest occupied bucket, up to a quarter above the longest request; of requests of 33.5 s and more it says only that much.",
             },
             "method": {
                 "about": "Requests of one service and path, all of them, slow or not: for HTTP/2 the path (for gRPC, one method), for HTTP/1 the method and route.",
@@ -589,7 +591,7 @@ pub fn fields() -> Value {
                 "service": "As in `call.service`.",
                 "method": "HTTP/2: as in `call.method`. HTTP/1: the request line's method and path with ids put together: a path segment of digits only, a UUID, or 16 or more hex digits becomes `{id}` (`GET /order/{id}`); nothing else is changed; `...` at the end: the line was longer than the agent keeps. null when `method_group` says why.",
                 "method_group": "null for a row about one path. `path_not_known`: the requests whose path could not be decoded, together. `other_paths`: paths beyond the 256 kept apart per service, together.",
-                "calls": "Requests that ended: answered or reset.",
+                "calls": "Requests that ended: answered or reset. Those the agent was told of: all of them unless records were lost on the way (`health.lost.ringbuf_full`), when `service.requests`, which the kernel side counts, has the ones this is short of.",
                 "ok": "Answered with gRPC status 0; HTTP/1: with a 1xx to 3xx status.",
                 "errors": "Answered with another gRPC status; HTTP/1: with a 4xx or 5xx status.",
                 "status_not_known": "Answered, status not known (see `call.grpc_status`; HTTP/1: no status line seen).",
