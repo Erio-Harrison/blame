@@ -1252,6 +1252,21 @@ tt_build() { cargo build --release --quiet "$@" --manifest-path "$SCN_DIR/../too
     && rt_suite tokio "$TT_TARGET/release/tokio_truth" task-level \
     || bad "tokio: the test server did not build"
 
+# The call made on a pooled connection, as hyper's client makes it: a task
+# of its own has the connection, and is woken by the request that lets go of
+# one answer and by the next that sends its call. tokio schedules it once
+# for both, so who woke it is the request before: the call is known to be
+# the request's by whom its answer is handed to.
+[[ -x "$TT_TARGET/release/tokio_truth" ]] \
+    && rt_run tokio-pool "$TT_TARGET/release/tokio_truth" 8 2000 "/n?size=200&cpu=2000,/p?size=200&cpu=1200&dp=5000&cpu2=2400" && {
+        (( $(val truth) == $(val kernel) && $(val truth) > 0 )) \
+            && ok "tokio-pool: every request seen once ($(val kernel))" \
+            || bad "tokio-pool: server served $(val truth), agent reported $(val kernel)"
+        ge "$(val down_ok_pct)" "$ATTR_OK_PCT_MIN" && (( $(val down_n) > 100 && $(val down_split) == 0 )) \
+            && ok "tokio-pool: calls on a pooled connection are timed for the right request ($(val down_ok_pct)% of $(val down_n))" \
+            || bad "tokio-pool: pooled downstream calls: ok $(val down_ok_pct)% of $(val down_n), missed $(val down_missed), split $(val down_split)"
+    }
+
 # A response whose head is written as many buffers of one call (a writev
 # of more iovecs than are looked at up front): each is fetched as the parser
 # comes to it.

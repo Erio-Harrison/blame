@@ -75,7 +75,9 @@ struct unit_path {
 	u8 gc_park;
 	/* Go: why it parked (enum park), as its probe said; 0 where not said. */
 	u8 park_why;
-	u8 _pad[4];
+	/* It read rd_sk since it last left its thread to wait. */
+	u8 rd_run;
+	u8 _pad[3];
 	/* The stretches it was stopped so, the latest PATH_GCS (to 0: none). */
 	u64 gfrom[PATH_GCS];
 	u64 gto[PATH_GCS];
@@ -454,6 +456,7 @@ static __always_inline void path_park(const struct unit_key *unit, u64 now, u64 
 	p->n = 0;
 	p->for_req = p->for_next;
 	p->for_next = 0;
+	p->rd_run = 0;
 	p->park_ns = now;
 	p->woken_ns = 0;
 	p->parked_sk = sk;

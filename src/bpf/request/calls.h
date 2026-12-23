@@ -167,6 +167,7 @@ static __always_inline void path_read(const struct carrier *cr, u64 sk)
 	if (!p)
 		return;
 	p->rd_sk = sk;
+	p->rd_run = 1;
 	arrived = sk_arrived(sk);
 	if (!arrived)
 		arrived = bpf_ktime_get_boot_ns();

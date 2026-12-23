@@ -10,8 +10,11 @@
 //! One task per connection reads, handles and answers its requests, as hyper
 //! does. Query parameters: size=N body bytes, cpu=US spin, sleep=US (the task
 //! parks on a timer, its thread goes on to other tasks), d=US (a call to the
-//! backend, an http_truth server, on a connection of the task's own), cpu2=US
-//! spin after those, in that order.
+//! backend, an http_truth server, on a connection of the task's own), dp=US
+//! (the same call on a pooled connection, as hyper's client makes it: a task
+//! of its own has the connection, is sent the call and hands the answer
+//! back, and is told when the answer is let go of), cpu2=US spin after
+//! those, in that order.
 //!
 //! Spawned tasks, before cpu2: kids=N tasks (tokio::spawn), each spinning
 //! kcpu=US and, with kfsync=KB, appending KB to a file and flushing it to
@@ -269,6 +272,53 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
+/// What the task that has a pooled connection is sent.
+enum Pooled {
+    /// The call, and where its answer goes: when the call was written and
+    /// when its answer was read, as the task saw it.
+    Call(i64, tokio::sync::oneshot::Sender<Option<(u64, u64)>>),
+    /// The answer was let go of: nothing to do, but the task is woken.
+    Idle,
+}
+
+/// The pooled connections no request has.
+static POOL: Mutex<Vec<tokio::sync::mpsc::UnboundedSender<Pooled>>> = Mutex::new(Vec::new());
+
+async fn pooled_conn(mut calls: tokio::sync::mpsc::UnboundedReceiver<Pooled>, backend: u16) {
+    let mut down = None;
+    while let Some(sent) = calls.recv().await {
+        if let Pooled::Call(us, reply) = sent {
+            let sent = now();
+            let ok = call(&mut down, backend, us).await;
+            let _ = reply.send(ok.then(|| (sent, now())));
+        }
+    }
+}
+
+/// One call to the backend on a pooled connection: when it was written and
+/// answered (the handler's own wait is longer, by what the two tasks waited
+/// to be run); `None` if it failed. The
+/// request that finds none free starts one, whose task outlives it. The
+/// task is woken twice between two calls, by the request that lets go of
+/// the answer and by the next that sends its call: a runtime that schedules
+/// it once for both says only who woke it first.
+async fn pooled_call(backend: u16, us: i64) -> Option<(u64, u64)> {
+    let free = POOL.lock().unwrap().pop();
+    let conn = free.unwrap_or_else(|| {
+        let (to, calls) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(pooled_conn(calls, backend));
+        to
+    });
+    let (reply, answer) = tokio::sync::oneshot::channel();
+    if conn.send(Pooled::Call(us, reply)).is_err() {
+        return None;
+    }
+    let times = answer.await.ok().flatten();
+    let _ = conn.send(Pooled::Idle);
+    POOL.lock().unwrap().push(conn);
+    times
+}
+
 /// One call to the backend on the task's own connection; false if it failed.
 async fn call(down: &mut Option<TcpStream>, backend: u16, us: i64) -> bool {
     if down.is_none() {
@@ -450,6 +500,16 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
                 rec.tdown = now();
                 rec.blk += rec.tdown - rec.tdeq;
                 rec.wait_net += rec.tdown - rec.tdeq;
+            }
+        }
+        let us = param(path, "dp");
+        if let (true, Some(backend)) = (us >= 0, backend) {
+            rec.flags = F_DOWN;
+            let before = now();
+            if let Some((sent, answered)) = pooled_call(backend, us).await {
+                rec.tdeq = sent;
+                rec.tdown = answered;
+                rec.blk += now() - before;
             }
         }
         let kids = param(path, "kids");

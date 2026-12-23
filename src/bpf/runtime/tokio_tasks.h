@@ -548,8 +548,10 @@ int up_tokio_wake(struct pt_regs *ctx)
 		 * Not a task that is scheduled again by its own thread because it
 		 * was woken while it ran: who woke it then is not seen here.
 		 */
-		if (!cr->drv && cr->unit.kind == UNIT_TOKIO_TASK && cr->unit.id && cr->unit.id != id)
+		if (!cr->drv && cr->unit.kind == UNIT_TOKIO_TASK && cr->unit.id && cr->unit.id != id) {
+			down_handed_back(cr, &unit);
 			path_woken_for(p, cr, &unit);
+		}
 		/* A timer woke it: its own wait for one, for what it wakes in turn (request/path.h). */
 		if (cr->drv == DRV_TIME && p && p->woken_ns == now && now > p->park_ns) {
 			tl_credit(&unit, TL_SLEEP, p->park_ns, now, now - p->park_ns);
