@@ -9,7 +9,10 @@ publish = false
 tonic = { version = "0.14", features = ["tls-ring"] }
 tonic-prost = "0.14"
 prost = "0.14"
-tokio = { version = "1.49", features = ["rt-multi-thread", "net", "time", "signal", "macros"] }
+# The streaming calls of service x.S (src/streams.rs), with messages of raw bytes.
+bytes = "1"
+futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
+tokio = { version = "1.49", features = ["rt-multi-thread", "net", "time", "signal", "macros", "io-util"] }
 
 [profile.release]
 # The agent finds tokio's functions by their symbols.

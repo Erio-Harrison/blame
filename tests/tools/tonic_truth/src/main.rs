@@ -12,6 +12,14 @@
 //!     H <trace id> <method path>
 //!     T <trace id> <method path> <status> <task id> <start> <end> <cpu ns> <client port> 0
 //!
+//! And service x.S, which the grpc-go server has too (tests/tools/grpc_go_truth),
+//! with messages of raw bytes that say the same: U (unary), SS (three answers
+//! to one message), CS (answers when the client is done), BI (one answer per
+//! message). See src/streams.rs.
+//!
+//! As `tonic_truth front PORT BACKEND_PORT LOGFILE [WORKERS]` it is an HTTP/1
+//! server whose requests call a backend instead. See src/front.rs.
+//!
 //! The trace id is from the call's traceparent header; start and end are
 //! when the handler ran (CLOCK_BOOTTIME ns); cpu is how long it computed.
 //! (The last field is the HTTP/2 stream id in the Go server's log; tonic
@@ -25,6 +33,9 @@ mod pb {
     include!("helloworld.rs");
 }
 use pb::greeter_server::{Greeter, GreeterServer};
+
+mod front;
+mod streams;
 
 static LOG: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
@@ -124,7 +135,14 @@ fn heard(request: Request<()>) -> Result<Request<()>, Status> {
 }
 
 fn main() {
-    let args: Vec<String> = std::env::args().collect();
+    let mut args: Vec<String> = std::env::args().collect();
+    let front = args.get(1).is_some_and(|v| v == "front");
+    let backend: u16 = if front {
+        args.remove(1);
+        args.remove(2).parse().expect("BACKEND_PORT")
+    } else {
+        0
+    };
     let workers: usize = args.get(3).and_then(|v| v.parse().ok()).unwrap_or(2);
     let rt = if workers == 0 {
         tokio::runtime::Builder::new_current_thread()
@@ -147,6 +165,9 @@ fn main() {
             let _ = std::fs::File::create(&path).and_then(|mut f| f.write_all(lines.as_bytes()));
             std::process::exit(0);
         });
+        if front {
+            return front::serve(args[1].parse().expect("PORT"), backend).await;
+        }
         // With TLS_CERT and TLS_KEY set (PEM files): over TLS, through rustls.
         let mut builder = Server::builder();
         if let Ok(cert) = std::env::var("TLS_CERT") {
@@ -160,6 +181,7 @@ fn main() {
         }
         builder
             .add_service(GreeterServer::with_interceptor(Hello, heard))
+            .add_service(streams::Xs)
             .serve(format!("127.0.0.1:{}", args[1]).parse().unwrap())
             .await
             .unwrap();

@@ -1792,6 +1792,46 @@ if [[ -n "${GO_CMD:=${GO:-$(command -v go || true)}}" ]] \
         # The first calls are not followed: where a task keeps its stream id
         # is found from them.
         grpc_case tonic 5 "U,U,U,T" "$GRPC_PARAMS" hello -- "$GT_TARGET/release/tonic_truth"
+        # Streaming calls too (service x.S, as the Go server has it): a call's
+        # answers are a stream its handler's task is polled for.
+        grpc_case tonic-stream 5 "U,SS,CS,BI,T" "$GRPC_PARAMS" -- "$GT_TARGET/release/tonic_truth"
+        # A front in tokio whose requests call out (src/front.rs). Over the
+        # HTTP/2 connection all its requests share, the task that owns the
+        # connection is woken for every call to send as well as for every
+        # answer, and often leaves without having touched the socket: a long
+        # call's wait is for its answer all the same, from when the call was
+        # written, while short calls come and go beside it. (Taken from that
+        # task's own waits for the socket alone, it was a third of it, with
+        # the other requests' waits for their clients in its place. What is
+        # still short: a call written in the same run as another request's,
+        # which tokio's single wake of a task already scheduled does not
+        # tell apart.) And not
+        # what came before the call: a helper that computes first, then
+        # reads the answer off its own connection and wakes the handler,
+        # made the handler wait for the answer only as long as the call took.
+        spawn "$GT_TARGET/release/tonic_truth" "$BACKEND_PORT" "$WORK/front.back"
+        spawn "$GT_TARGET/release/tonic_truth" front "$PORT" "$BACKEND_PORT" "$WORK/front.front" 4
+        SERVER_PID="${_TRACKED[-1]}"
+        sleep 0.5
+        if start_agent "$WORK/front.log" --pid "$SERVER_PID"; then
+            # One load: a second one would give its requests the first one's trace ids.
+            HTTP_LOAD_TRACE=1 load 16 "$DUR" 2000 "/c?d=300,/c?d=300,/c?d=300,/c?d=80000,/k?pre=5000&d=5000"
+            stop_agent
+            stop_servers
+            run_checker CHECK "$WORKLOADS/front_check.py" "$WORK/front.front" "$WORK/front.log"
+            if [[ -n "$CHECK" ]]; then
+                note "$CHECK"
+                (( $(val c_n) > 500 )) && ge "$(val c_down_pct)" 70 \
+                    && ok "tokio-front: a call over the shared connection is a wait for its answer ($(val c_down_pct)% of $(val c_call_us)us, $(val c_n) requests)" \
+                    || bad "tokio-front: waker_down $(val c_down_pct)% of the calls' $(val c_call_us)us, $(val c_n) requests (wanted 70%)"
+                (( $(val k_n) > 200 )) && ge "$(val k_down_pct)" 85 \
+                    && ok "tokio-front: so is a helper's call that wakes the handler ($(val k_down_pct)% of $(val k_call_us)us, $(val k_n) requests)" \
+                    || bad "tokio-front: a helper's call: waker_down $(val k_down_pct)% of $(val k_call_us)us, $(val k_n) requests (wanted 85%)"
+                (( $(val c_n) > 500 && $(val k_n) > 200 && $(val c_over) + $(val k_over) == 0 )) \
+                    && ok "tokio-front: none of it is more than the call took (the helper computed $(val k_pre_us)us first)" \
+                    || bad "tokio-front: $(val c_over) and $(val k_over) requests counted more than their call took"
+            fi
+        fi
         # Over TLS, read from rustls (--tls): the same.
         if [[ -n "$HAVE_TLS" ]]; then
             tls_on

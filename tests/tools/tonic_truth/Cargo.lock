@@ -700,6 +700,8 @@ dependencies = [
 name = "tonic_truth"
 version = "0.0.0"
 dependencies = [
+ "bytes",
+ "futures-util",
  "prost",
  "tokio",
  "tonic",
