@@ -455,4 +455,40 @@ static __noinline int wait_back(const struct unit_key *unit, u64 now, u64 woken,
 	return 0;
 }
 
+/*
+ * A unit that will never run again (a goroutine that has returned, a task
+ * that was freed; neither runtime gives its number to another): its records
+ * go with it. Left there, they stay until newer ones push them out, and
+ * what the tables push out first is what was touched longest ago: the
+ * records of units that have waited long, whose requests then cannot say
+ * what they waited for (all of it not_seen, once a server had started 65536
+ * units meanwhile). Not the binding of a request's own unit while the
+ * request is in flight: the request reads it when it ends, which can be
+ * after the unit did (an HTTP/2 handler whose response another unit
+ * writes), and takes it away then (core.h: req_end_of).
+ */
+static __always_inline void unit_gone(const struct unit_key *unit)
+{
+	struct binding *b = bpf_map_lookup_elem(&UNIT_BINDING, unit);
+	struct tl_key tl = {};
+
+	if (b) {
+		struct req_state *req = b->source == SRC_SPAWN ? NULL :
+			bpf_map_lookup_elem(&REQ_TABLE, &b->req_id);
+
+		if (!req || req->first_unit.kind != unit->kind || req->first_unit.id != unit->id ||
+		    req->first_unit.tgid != unit->tgid)
+			bpf_map_delete_elem(&UNIT_BINDING, unit);
+	}
+	bpf_map_delete_elem(&UNIT_PATH, unit);
+	bpf_map_delete_elem(&UNIT_WAIT, unit);
+	bpf_map_delete_elem(&UNIT_READS, unit);
+	bpf_map_delete_elem(&UNIT_FOR, unit);
+	tl.unit = *unit;
+	for (u32 k = 0; k < TL_KINDS; k++) {
+		tl.kind = k;
+		bpf_map_delete_elem(&WAIT_TL, &tl);
+	}
+}
+
 #endif

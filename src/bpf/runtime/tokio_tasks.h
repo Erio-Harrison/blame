@@ -28,7 +28,7 @@
  * the connection has open, or nothing is bound. If it could not even be a
  * stream that is over already, that is counted (GRPC_HANDOFF_UNMATCHED).
  *
- * Offsets within tokio's task header (1.25-1.54): the vtable pointer at 16;
+ * Offsets within tokio's task header (1.25-1.54): its state at 0, the vtable pointer at 16;
  * in the vtable, the offset of the task id at 72.
  */
 #ifndef BLAME_RUNTIME_TOKIO_TASKS_H
@@ -61,6 +61,23 @@ struct {
 	__type(value, u8);
 } TOKIO_BLOCKING SEC(".maps");
 
+/* A task's timers (see up_tokio_timer_set). */
+#define TASK_TIMERS_MAX 4
+
+struct task_timers {
+	struct {
+		u64 entry;
+		u64 tick;
+	} at[TASK_TIMERS_MAX];
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, 16384);
+	__type(key, struct unit_key);
+	__type(value, struct task_timers);
+} TASK_TIMERS SEC(".maps");
+
 /* tokio: filled in by user space once it has found the place (or given up). */
 struct {
 	__uint(type, BPF_MAP_TYPE_HASH);
@@ -92,6 +109,17 @@ static __always_inline struct unit_key tokio_task(u32 tgid, u64 id)
 	return unit;
 }
 
+/* In a task's state, tokio 1.8 to 1.54: its future has returned or was cancelled. */
+#define TOKIO_COMPLETE 2
+
+/* A task that is over: its records go with it (request/waits.h: unit_gone). */
+static __always_inline void task_gone(const struct unit_key *unit)
+{
+	unit_gone(unit);
+	bpf_map_delete_elem(&TASK_TIMERS, unit);
+	bpf_map_delete_elem(&TOKIO_BLOCKING, unit);
+}
+
 /* A thread starts polling the task whose header is `header` (`blocking`: of the blocking pool). */
 static __always_inline int tokio_poll_enter(u64 header, bool blocking)
 {
@@ -106,6 +134,7 @@ static __always_inline int tokio_poll_enter(u64 header, bool blocking)
 	id = tokio_header_id(header, NULL);
 	if (!id)
 		return 0;
+	cr->poll_hdr = header;
 	unit = tokio_task(cr->unit.tgid, id);
 	if (!blocking && (cr->rt.flags & PROC_F_TOKIO_BLOCKING) &&
 	    bpf_map_lookup_elem(&TOKIO_BLOCKING, &unit))
@@ -132,19 +161,33 @@ static __always_inline int tokio_poll_enter(u64 header, bool blocking)
 static __always_inline int tokio_poll_leave(void)
 {
 	struct carrier *cr = carrier_of_current(false);
-	struct unit_key unit;
+	struct unit_key unit, gone;
 	u64 now;
+	bool ended;
 
 	if (!cr)
 		return 0;
 	cr->in_blocking = 0;
 	now = bpf_ktime_get_boot_ns();
+	/*
+	 * Its last poll, if its state (the first word of its header) says it
+	 * is complete: it waits for nothing and is not polled again, and its
+	 * records go (request/waits.h: unit_gone). A task nobody waits for is
+	 * freed inside that poll; whatever is read from where it was, the task
+	 * is over, and only a task that is over can be read as complete.
+	 */
+	ended = cr->poll_hdr && cr->unit.kind == UNIT_TOKIO_TASK && cr->unit.id &&
+		(user_u64(cr->poll_hdr) & TOKIO_COMPLETE);
+	cr->poll_hdr = 0;
 	/* Done with this poll: it waits for whatever wakes it (request/path.h). */
-	if ((cr->rt.flags & PROC_F_PARK) && cr->unit.kind == UNIT_TOKIO_TASK && cr->unit.id)
+	if (!ended && (cr->rt.flags & PROC_F_PARK) && cr->unit.kind == UNIT_TOKIO_TASK && cr->unit.id)
 		path_park(&cr->unit, now, cr->would_block ? cr->wb_sk : cr->last_sk, !cr->would_block, false, 0);
 	cr->left_task = cr->unit.kind == UNIT_TOKIO_TASK ? cr->unit.id : 0;
+	gone = cr->unit;
 	unit = tokio_task(cr->unit.tgid, 0);
 	unit_set(cr, &unit, now);
+	if (ended)
+		task_gone(&gone);
 	return 0;
 }
 
@@ -403,22 +446,6 @@ int up_tokio_timers_ret(struct pt_regs *ctx)
  * clear_entry (fat LTO does) has no probe, and the wait is all the timer's
  * as before.
  */
-#define TASK_TIMERS_MAX 4
-
-struct task_timers {
-	struct {
-		u64 entry;
-		u64 tick;
-	} at[TASK_TIMERS_MAX];
-};
-
-struct {
-	__uint(type, BPF_MAP_TYPE_LRU_HASH);
-	__uint(max_entries, 16384);
-	__type(key, struct unit_key);
-	__type(value, struct task_timers);
-} TASK_TIMERS SEC(".maps");
-
 SEC("uprobe")
 int up_tokio_timer_set(struct pt_regs *ctx)
 {
@@ -515,33 +542,6 @@ static __noinline u64 timer_late(const struct unit_key *unit, const struct carri
 	return fired ? (now - due) * 1000000ULL : 0;
 }
 
-SEC("uprobe")
-int up_tokio_wake(struct pt_regs *ctx)
-{
-	struct carrier *cr = carrier_of_current(false);
-	struct unit_path *p;
-	struct req_state *req;
-	struct binding *b;
-	struct unit_key unit;
-	u64 now, id, off;
-	u32 tgid = cur_pid_tgid() >> 32;
-	u8 why;
-
-	id = tokio_header_id(c_arg(ctx, 1), NULL);
-	if (!id)
-		return 0;
-	unit = tokio_task(tgid, id);
-	now = bpf_ktime_get_boot_ns();
-	/*
-	 * Every task's path (request/path.h): woken by the task this thread
-	 * polls, or by the I/O driver this thread runs for a socket.
-	 */
-	p = NULL;
-	if (cr && (cr->rt.flags & PROC_F_PARK)) {
-		if (cr->drv == DRV_IO)
-			p = path_wake(&unit, NULL, cr, now);
-		else if (!cr->drv && cr->unit.kind == UNIT_TOKIO_TASK && cr->unit.id)
-			p = path_wake(&unit, &cr->unit, NULL, now);
 /*
  * A place a task leaves its waker at for whoever has something for it: the
  * AtomicWaker of a channel (tokio's own, and those of the `atomic-waker` and
@@ -605,6 +605,33 @@ int up_tokio_aw_wake(struct pt_regs *ctx)
 	return 0;
 }
 
+SEC("uprobe")
+int up_tokio_wake(struct pt_regs *ctx)
+{
+	struct carrier *cr = carrier_of_current(false);
+	struct unit_path *p;
+	struct req_state *req;
+	struct binding *b;
+	struct unit_key unit;
+	u64 now, id, off;
+	u32 tgid = cur_pid_tgid() >> 32;
+	u8 why;
+
+	id = tokio_header_id(c_arg(ctx, 1), NULL);
+	if (!id)
+		return 0;
+	unit = tokio_task(tgid, id);
+	now = bpf_ktime_get_boot_ns();
+	/*
+	 * Every task's path (request/path.h): woken by the task this thread
+	 * polls, or by the I/O driver this thread runs for a socket.
+	 */
+	p = NULL;
+	if (cr && (cr->rt.flags & PROC_F_PARK)) {
+		if (cr->drv == DRV_IO)
+			p = path_wake(&unit, NULL, cr, now);
+		else if (!cr->drv && cr->unit.kind == UNIT_TOKIO_TASK && cr->unit.id)
+			p = path_wake(&unit, &cr->unit, NULL, now);
 		else
 			p = path_wake(&unit, NULL, NULL, now);
 		/*

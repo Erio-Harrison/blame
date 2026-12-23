@@ -449,6 +449,8 @@ struct carrier {
 	 * (runtime/tokio_tasks.h: up_tokio_wake).
 	 */
 	u64 left_task;
+	/* tokio: the header of the task this thread polls (runtime/tokio_tasks.h: tokio_poll_leave). */
+	u64 poll_hdr;
 	/*
 	 * Go: the runtime's m of this thread, once one was found that names
 	 * the thread (runtime/go.h), and the thread's number as its process
@@ -757,11 +759,13 @@ struct {
 } REQ_PROCS SEC(".maps");
 
 /*
- * Bindings of goroutines and tasks, which move between threads. A unit that
- * dies bound (its connection was cut, or it was spawned for a request and
- * ended) leaves its entry behind; ids are not reused, so it is only ever
- * pushed out by newer ones. Sized for spawned units: one request can leave
- * several.
+ * Bindings of goroutines and tasks, which move between threads. An entry
+ * goes when its unit leaves a thread with its request over (units.h), when
+ * the unit ends (waits.h: unit_gone) and, for a request's own unit that is
+ * off every thread when the request ends, with the request (core.h). Where
+ * a runtime does not say that a unit ended, a unit that dies bound leaves
+ * its entry behind; ids are not reused, so it is then only pushed out by
+ * newer ones. Sized for spawned units: one request can leave several.
  */
 struct {
 	__uint(type, BPF_MAP_TYPE_LRU_HASH);

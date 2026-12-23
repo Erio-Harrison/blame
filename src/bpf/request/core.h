@@ -326,6 +326,17 @@ __noinline int req_end_of(u64 id)
 			bump(EVENTS_PRODUCED);
 		}
 	}
+	/*
+	 * Its own unit, off every thread: the binding leads nowhere from here,
+	 * and the unit may never run again to have it taken away (units.h does
+	 * that when a unit leaves a thread; waits.h: unit_gone).
+	 */
+	if (unit_moves(&req->first_unit)) {
+		struct binding *hb = bpf_map_lookup_elem(&UNIT_BINDING, &req->first_unit);
+
+		if (hb && hb->req_id == id && off_since(hb))
+			bpf_map_delete_elem(&UNIT_BINDING, &req->first_unit);
+	}
 	bpf_map_delete_elem(&REQ_TABLE, &id);
 	bump(answered ? REQ_FINISHED : REQ_RESET);
 	return 0;

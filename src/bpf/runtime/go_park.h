@@ -234,13 +234,14 @@ int up_go_inject(struct pt_regs *ctx)
  * Without this the thread is the goroutine's until it runs another or goes
  * to sleep: a handler that has returned, and whose response another
  * goroutine writes in that moment, had not left its thread when its request
- * ended, and what it did last was counted nowhere.
+ * ended, and what it did last was counted nowhere. Its records go here too
+ * (request/waits.h: unit_gone).
  */
 SEC("uprobe")
 int up_go_exit(struct pt_regs *ctx)
 {
 	struct carrier *cr = carrier_of_current(false);
-	struct unit_key unit;
+	struct unit_key unit, gone;
 	u64 now = bpf_ktime_get_boot_ns(), gp, goid;
 
 	if (!cr)
@@ -253,10 +254,12 @@ int up_go_exit(struct pt_regs *ctx)
 	if (!goid || cr->unit.kind != UNIT_GOROUTINE || cr->unit.id != goid)
 		return 0;
 	unit_off(cr, now, PARK_QUEUE);
+	gone = cr->unit;
 	unit = cr->unit;
 	unit.kind = UNIT_RUNTIME;
 	unit.id = 0;
 	unit_set(cr, &unit, now);
+	unit_gone(&gone);
 	return 0;
 }
 

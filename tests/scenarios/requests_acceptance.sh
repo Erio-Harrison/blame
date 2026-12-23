@@ -2056,6 +2056,50 @@ fs_expect() {
 # slow path); its share of lock is shown, not checked.
 fs_lock() {
     local name=$1 n lock total
+
+# Units that have ended leave nothing behind. Four requests sleep while eight
+# connections spawn four units a request beside them, a few hundred thousand
+# in all and more than the agent's tables hold: were the records of units
+# that are over left in them, the ones pushed out would be those untouched
+# longest, the sleeping requests' own, and their wait would be known to
+# nobody when it ends.
+SP_LONG_US=8000000
+# sp_many RT SERVER
+sp_many() {
+    local rt=$1 server=$2 pids=() got
+    spawn "$server" "$PORT" "$WORK/m_$rt.bin" -p 2
+    SERVER_PID="${_TRACKED[-1]}"
+    sleep 0.5
+    start_agent "$WORK/m_$rt.log" --pid "$SERVER_PID" || return 1
+    for _ in 1 2 3 4; do
+        curl -s -o /dev/null --max-time 30 "http://127.0.0.1:$PORT/l?size=64&sleep=$SP_LONG_US" &
+        pids+=($!)
+    done
+    sleep 0.3
+    load 8 6 0 "/k?size=64&kids=4"
+    wait "${pids[@]}" 2>/dev/null
+    stop_agent
+    stop_servers
+    got=$(python3 - "$WORKLOADS" "$WORK/m_$rt.log" "$SP_LONG_US" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+import http_check
+reqs = http_check.load_kernel(sys.argv[2])
+want = int(sys.argv[3]) * 1000
+long = [r for r in reqs if r["end_ns"] - r["start_ns"] >= want]
+units = sum(r.get("helpers", 0) for r in reqs)
+slept = sum(r.get("parked_sleep_ns", 0) for r in long)
+print(len(long), units, 100 * slept // (want * len(long)) if long else 0)
+PY
+    )
+    note "$rt-many: long requests, units spawned beside them, share of the sleep known: $got"
+    read -r n units pct <<<"$got"
+    (( n == 4 && units > 100000 && pct >= 99 )) \
+        && ok "$rt-many: requests asleep while $units units came and went still know what they waited for ($pct% of $n)" \
+        || bad "$rt-many: $n long requests, $units units beside them, $pct% of their sleep known"
+}
+[[ -x "$WORK/go_truth" ]] && sp_many go "$WORK/go_truth"
+[[ -x "$SP_TT/release/tokio_truth" ]] && sp_many tokio "$SP_TT/release/tokio_truth"
     n=$(val fsvc_n); lock=$(val fsvc_lock_us); total=$(val fsvc_us)
     if [[ ${2:-} == shared && "$(stat -f -c %t "$FSVC_DIR")" != 65735546 ]]; then
         note "$name: lock ${lock}us of ${total}us: not FUSE, whose flush holds the file's lock; not checked"
