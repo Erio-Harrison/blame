@@ -24,7 +24,10 @@
 // and, with kfsync=KB, appending KB to a file and flushing it to disk; with
 // knest=1 each starts one more that does the same. The handler waits for
 // them all. bg=US starts one more that waits 5 ms, then spins US: after the
-// response, so none of it is the request's. For such requests a second
+// response, so none of it is the request's, unless the handler was kept
+// from answering that long (its goroutine waiting to be run behind others):
+// what that one had computed when the response was written is counted with
+// the spawned goroutines' CPU, as it happened. For such requests a second
 // record (type 3) holds what the spawned goroutines did: the CPU of their
 // spins, their write-and-flush time, and how many were started.
 //
@@ -49,9 +52,15 @@
 // channel: the handler's wait on the channel up to the response, and the
 // sleep of the goroutine it waited for; and that goroutine counts as spawned.
 //
-// Clock readings go through the vDSO, so the server makes no system calls
-// beyond the ones net/http makes anyway. The log is written on SIGTERM or
-// SIGINT.
+// The CPU logged for a request that spins is all its handler's goroutine
+// took from the request's first data to the response's last write, not the
+// spins alone (see meter); 0 for a request that does not spin. alloc= is
+// left out of it, as the collector's.
+//
+// Wall clock readings go through the vDSO, and the threads' CPU clocks and
+// ids are read without the scheduler knowing, so the server makes no
+// blocking system calls beyond the ones net/http makes anyway. The log is
+// written on SIGTERM or SIGINT.
 package main
 
 import (
@@ -135,6 +144,8 @@ func bootClock() int64 {
 type work struct {
 	cpu, blk, tdeq, tdown uint64
 	down                  bool
+	// It spun: its CPU is worth comparing.
+	computes bool
 	// What the goroutines it spawned did; spawned 0: none.
 	helpCPU, helpIO, spawned uint64
 	// How long the handler's goroutine waited, by why; parked: any of these.
@@ -182,7 +193,7 @@ func worker() {
 		}
 		if j.downUS > 0 && backend != "" {
 			t0 := time.Now()
-			if callOn(&down, j.downUS) {
+			if callOn(&down, j.downUS, nil) {
 				did[2] = uint64(time.Since(t0))
 			}
 		}
@@ -236,7 +247,20 @@ type conn struct {
 	answered bool
 	open     bool
 	done     work
-	down     net.Conn
+	// How far the goroutine a bg= request left behind has come (a *uint64,
+	// nil for none), and how far it had come at the response's last write:
+	// that much of its work was the request's.
+	bg        atomic.Value
+	bgAtWrite uint64
+	// The thread the request's first data was read on and its CPU clock
+	// then (no thread if a handler was still running: the read was not its
+	// goroutine's), the handler's meter while there is one, and the CPU the
+	// handler's goroutine had taken at the response's last write.
+	readTid, readCPU int64
+	inHandler        int32
+	own              atomic.Pointer[meter]
+	cpuAtWrite       uint64
+	down             net.Conn
 	// Records of the requests it has carried.
 	recs []rec
 }
@@ -245,8 +269,15 @@ func (c *conn) finish() {
 	if !c.answered {
 		return
 	}
+	cpu := atomic.SwapUint64(&c.cpuAtWrite, 0)
+	c.own.Store(nil)
+	if !c.done.computes {
+		cpu = 0
+	} else if cpu == 0 {
+		cpu = c.done.cpu
+	}
 	r := rec{Type: recReq, T0: c.start, T1: atomic.LoadUint64(&c.lastWrite), Port: c.port, Seq: c.seq,
-		CPU: c.done.cpu, Blk: c.done.blk, TDeq: c.done.tdeq, TDown: c.done.tdown}
+		CPU: cpu, Blk: c.done.blk, TDeq: c.done.tdeq, TDown: c.done.tdown}
 	if c.done.down {
 		r.Flags = fDown
 	}
@@ -264,8 +295,9 @@ func (c *conn) finish() {
 	}
 	if c.done.spawned > 0 {
 		c.recs = append(c.recs, rec{Type: recHelp, Port: c.port, Seq: c.seq,
-			CPU: c.done.helpCPU, Blk: c.done.helpIO, TDeq: c.done.spawned})
+			CPU: c.done.helpCPU + atomic.SwapUint64(&c.bgAtWrite, 0), Blk: c.done.helpIO, TDeq: c.done.spawned})
 	}
+	c.bg.Store((*uint64)(nil))
 	c.seq++
 	c.answered = false
 	c.open = false
@@ -275,11 +307,17 @@ func (c *conn) Read(p []byte) (int, error) {
 	n, err := c.Conn.Read(p)
 	if n > 0 {
 		ts := now()
+		tid, cpu := int64(0), int64(0)
+		if atomic.LoadInt32(&c.inHandler) == 0 {
+			tid, cpu = gettid(), threadCPU()
+		}
 		c.mu.Lock()
 		c.finish()
 		if !c.open {
 			c.open = true
 			c.start = ts
+			atomic.StoreInt64(&c.readCPU, cpu)
+			atomic.StoreInt64(&c.readTid, tid)
 		}
 		c.mu.Unlock()
 	}
@@ -290,6 +328,12 @@ func (c *conn) Write(p []byte) (int, error) {
 	n, err := c.Conn.Write(p)
 	ts := now()
 	atomic.StoreUint64(&c.lastWrite, ts)
+	if p, _ := c.bg.Load().(*uint64); p != nil {
+		atomic.StoreUint64(&c.bgAtWrite, atomic.LoadUint64(p))
+	}
+	if m := c.own.Load(); m != nil {
+		atomic.StoreUint64(&c.cpuAtWrite, m.soFar())
+	}
 	return n, err
 }
 
@@ -341,11 +385,9 @@ func pooledCall(us int) bool {
 	return err == nil
 }
 
-// One call to the backend on the goroutine's own connection; false if it failed.
-func (c *conn) call(us int) bool { return callOn(&c.down, us) }
-
 // One call to the backend on `*down`, dialled if it is not there yet.
-func callOn(down *net.Conn, us int) bool {
+// `own`, if there is one, stops counting while the answer is read: a wait.
+func callOn(down *net.Conn, us int, own *meter) bool {
 	if *down == nil {
 		d, err := net.Dial("tcp", backend)
 		if err != nil {
@@ -358,7 +400,13 @@ func callOn(down *net.Conn, us int) bool {
 	}
 	buf := make([]byte, 0, 4096)
 	for {
+		if own != nil {
+			own.pause()
+		}
 		n, err := (*down).Read(buf[len(buf):cap(buf)])
+		if own != nil {
+			own.resume()
+		}
 		if n <= 0 || err != nil {
 			return false
 		}
@@ -398,7 +446,11 @@ func param(r *http.Request, name string) int {
 // a running thread for 100 to 400 us at a time, which the kernel (and so the
 // agent, and Go's own tracer) counts as the thread's, and those gaps were
 // left out with the waits for a thread.
-func spin(us int) uint64 {
+func spin(us int) uint64 { return spinInto(us, nil) }
+
+// The same, saying in `done` how far it has come (ns of CPU), for whoever
+// wants to know while it runs.
+func spinInto(us int, done *uint64) uint64 {
 	if us <= 0 {
 		return 0
 	}
@@ -406,9 +458,15 @@ func spin(us int) uint64 {
 	defer runtime.UnlockOSThread()
 	want := int64(us) * 1000
 	start := threadCPU()
-	for threadCPU()-start < want {
+	for {
+		d := threadCPU() - start
+		if done != nil {
+			atomic.StoreUint64(done, uint64(d))
+		}
+		if d >= want {
+			return uint64(d)
+		}
 	}
-	return uint64(threadCPU() - start)
 }
 
 // The current thread's CPU time, in ns: no call into the scheduler, which a
@@ -419,54 +477,127 @@ func threadCPU() int64 {
 	return ts.Nano()
 }
 
+func gettid() int64 {
+	tid, _, _ := syscall.RawSyscall(syscall.SYS_GETTID, 0, 0, 0)
+	return int64(tid)
+}
+
+// The CPU a handler's goroutine takes for its request, all of it and not
+// only its spins: reading the request's head, the calls it makes into the
+// kernel, starting goroutines and writing the response are the request's
+// CPU as much, some 60 to 120 us a request. By the thread's CPU clock, the
+// goroutine locked to its thread while it counts (see spin); it lets go of
+// the thread around each wait, as a goroutine that waits does. Before the
+// handler and after it the goroutine is net/http's and is not locked: what
+// the thread took then is counted if the goroutine is still on the thread,
+// and it does not wait between its request's first data and the handler,
+// nor between the handler and the response.
+type meter struct {
+	tid, last int64
+	total     uint64
+	// What the thread takes since `last` is the goroutine's.
+	counting bool
+}
+
+// The handler starts: with what its thread took since the request was read.
+func (m *meter) enter(c *conn) {
+	runtime.LockOSThread()
+	m.tid, m.last, m.counting = gettid(), threadCPU(), true
+	if atomic.LoadInt64(&c.readTid) == m.tid {
+		m.total = uint64(m.last - atomic.LoadInt64(&c.readCPU))
+	}
+}
+
+// Before a wait, and after it.
+func (m *meter) pause() {
+	m.total += uint64(threadCPU() - m.last)
+	m.counting = false
+	runtime.UnlockOSThread()
+}
+
+func (m *meter) resume() {
+	runtime.LockOSThread()
+	m.tid, m.last, m.counting = gettid(), threadCPU(), true
+}
+
+// The handler returns: the thread goes on counting, for the response
+// net/http writes next.
+func (m *meter) leave() {
+	now := threadCPU()
+	m.total += uint64(now - m.last)
+	m.last = now
+	runtime.UnlockOSThread()
+}
+
+// What the goroutine has taken so far, asked by whoever writes the response.
+func (m *meter) soFar() uint64 {
+	if m.counting && gettid() == m.tid {
+		return m.total + uint64(threadCPU()-m.last)
+	}
+	return m.total
+}
+
 // Where alloc= keeps its last pieces, so the compiler cannot drop them.
 var allocSink atomic.Pointer[[][]byte]
 
 func handle(w http.ResponseWriter, r *http.Request) {
 	c := r.Context().Value(connKey{}).(*conn)
 	var did work
-	did.cpu = spin(param(r, "cpu"))
+	own := new(meter)
+	atomic.StoreInt32(&c.inHandler, 1)
+	defer atomic.StoreInt32(&c.inHandler, 0)
+	own.enter(c)
+	c.own.Store(own)
+	did.computes = spin(param(r, "cpu")) > 0
 	// Allocates KB of short-lived memory in 1 KB pieces: with a small GOGC
 	// the goroutine helps the garbage collector, and waits for a cycle to
 	// end, with no wait of its own. Not logged: what the collector took is
 	// the runtime's, not this server's to know.
 	if kb := param(r, "alloc"); kb > 0 {
+		own.pause()
 		pieces := make([][]byte, 0, kb)
 		for i := 0; i < kb; i++ {
 			pieces = append(pieces, make([]byte, 1024))
 		}
 		allocSink.Store(&pieces)
+		own.resume()
 	}
 	if us := param(r, "sleep"); us > 0 {
+		own.pause()
 		t0 := time.Now()
 		time.Sleep(time.Duration(us) * time.Microsecond)
 		did.blk += uint64(time.Since(t0))
 		did.parkSleep += uint64(time.Since(t0))
 		did.parked = true
+		own.resume()
 	}
 	// Waits on a channel that a timer closes US later.
 	if us := param(r, "pch"); us > 0 {
 		ch := make(chan struct{})
 		time.AfterFunc(time.Duration(us)*time.Microsecond, func() { close(ch) })
+		own.pause()
 		t0 := time.Now()
 		<-ch
 		did.parkChan += uint64(time.Since(t0))
 		did.parked = true
+		own.resume()
 	}
 	// Waits for a mutex that a timer unlocks US later.
 	if us := param(r, "pmu"); us > 0 {
 		var m sync.Mutex
 		m.Lock()
 		time.AfterFunc(time.Duration(us)*time.Microsecond, m.Unlock)
+		own.pause()
 		t0 := time.Now()
 		m.Lock()
 		did.parkSync += uint64(time.Since(t0))
 		did.parked = true
+		own.resume()
 	}
 	if us := param(r, "d"); us >= 0 && backend != "" {
 		did.down = true
 		did.tdeq = now()
-		if c.call(us) {
+		if callOn(&c.down, us, own) {
 			did.tdown = now()
 			did.blk += did.tdown - did.tdeq
 			did.parkNet += did.tdown - did.tdeq
@@ -475,11 +606,13 @@ func handle(w http.ResponseWriter, r *http.Request) {
 	}
 	if us := param(r, "dp"); us >= 0 && backend != "" {
 		did.down = true
+		own.pause()
 		did.tdeq = now()
 		if pooledCall(us) {
 			did.tdown = now()
 			did.blk += did.tdown - did.tdeq
 		}
+		own.resume()
 	}
 	if n := param(r, "kids"); n > 0 {
 		var all sync.WaitGroup
@@ -495,34 +628,44 @@ func handle(w http.ResponseWriter, r *http.Request) {
 				kid(&did, &mu, cpu, fsyncKB, nest)
 			}()
 		}
+		own.pause()
 		all.Wait()
+		own.resume()
 	}
 	if sl, kb, dn := param(r, "wsleep"), param(r, "wdisk"), param(r, "wdown"); sl > 0 || kb > 0 || dn > 0 {
 		j := job{sleepUS: sl, diskKB: kb, downUS: dn, reply: make(chan [3]uint64)}
+		own.pause()
 		t0 := time.Now()
 		jobs <- j
 		got := <-j.reply
 		did.parkChan += uint64(time.Since(t0))
 		did.parked = true
+		own.resume()
 		did.behindDisk, did.behindSleep, did.behindDown = got[0], got[1], got[2]
 		did.behind = true
 	}
 	if param(r, "rbody") > 0 {
 		j := job{body: r.Body, reply: make(chan [3]uint64)}
+		own.pause()
 		t0 := time.Now()
 		jobs <- j
 		<-j.reply
 		did.parkNet += uint64(time.Since(t0))
 		did.parked = true
+		own.resume()
 	}
 	if us := param(r, "bg"); us > 0 {
 		did.spawned++
+		came := new(uint64)
+		c.bg.Store(came)
 		go func() {
 			time.Sleep(5 * time.Millisecond)
-			spin(us)
+			spinInto(us, came)
 		}()
 	}
-	did.cpu += spin(param(r, "cpu2"))
+	if spin(param(r, "cpu2")) > 0 {
+		did.computes = true
+	}
 	size := param(r, "size")
 	if size < 0 {
 		size = 64
@@ -534,6 +677,9 @@ func handle(w http.ResponseWriter, r *http.Request) {
 	if us := param(r, "hsleep"); us > 0 {
 		done := make(chan struct{})
 		did.spawned++
+		// Its CPU up to here: the response is another goroutine's to write.
+		own.pause()
+		did.cpu = own.total
 		t0 := time.Now()
 		go func() {
 			time.Sleep(time.Duration(us) * time.Microsecond)
@@ -560,10 +706,12 @@ func handle(w http.ResponseWriter, r *http.Request) {
 	if waited := uint64(time.Since(t0)); did.parked {
 		did.parkSync += waited
 	}
+	did.cpu = own.soFar()
 	c.done = did
 	c.answered = true
 	c.mu.Unlock()
 	w.Write(body[:size])
+	own.leave()
 }
 
 func main() {

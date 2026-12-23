@@ -24,7 +24,9 @@
 //! with bfsync=KB, appending and flushing as above; the handler waits for
 //! them too. bg=US spawns one more that
 //! waits 5 ms, then spins US: after the response, so none of it is the
-//! request's. For such requests a second record (type 3) holds what the
+//! request's, unless the handler was kept from answering that long: what
+//! that task had computed when the response was written is counted with the
+//! spawned tasks' CPU, as it happened. For such requests a second record (type 3) holds what the
 //! spawned tasks did: the CPU of their spins, their write-and-flush time,
 //! and how many were spawned. For requests that wait on something, a record
 //! (type 5) holds how long the handler's task waited on each kind: tasks it
@@ -39,12 +41,23 @@
 //! for was waiting for the write and the flush, asleep and waiting for the
 //! backend.
 //!
-//! Clock readings go through the vDSO, so the server makes no system calls
-//! beyond its socket calls. The log is written on SIGTERM or SIGINT.
+//! The CPU logged for a request that spins is all its connection's task took
+//! from the request's first data to the response's last write, not the spins
+//! alone (see `Metered`); 0 for a request that does not spin.
+//!
+//! Wall clock readings go through the vDSO and a thread's CPU clock is read
+//! without waiting, so the server makes no blocking system calls beyond its
+//! socket calls. The log is written on SIGTERM or SIGINT.
 
 use std::{
+    future::Future,
     io::Write as _,
-    sync::Mutex,
+    pin::Pin,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
+    task::{Context, Poll},
     time::{Duration, Instant},
 };
 
@@ -156,15 +169,27 @@ fn thread_cpu_ns() -> u64 {
 /// clock: time the thread was preempted is not computing, and counting it
 /// would make a run-queue wait read as CPU.
 fn spin(us: i64) -> u64 {
+    spin_into(us, None)
+}
+
+/// The same, saying in `done` how far it has come (ns of CPU), for whoever
+/// wants to know while it runs.
+fn spin_into(us: i64, done: Option<&AtomicU64>) -> u64 {
     if us <= 0 {
         return 0;
     }
     let want = us as u64 * 1000;
     let start = thread_cpu_ns();
-    while thread_cpu_ns() - start < want {
+    loop {
+        let did = thread_cpu_ns() - start;
+        if let Some(done) = done {
+            done.store(did, Ordering::Relaxed);
+        }
+        if did >= want {
+            return did;
+        }
         std::hint::spin_loop();
     }
-    thread_cpu_ns() - start
 }
 
 /// Files to append to and flush, one per spawned task at a time.
@@ -362,18 +387,59 @@ async fn call(down: &mut Option<TcpStream>, backend: u16, us: i64) -> bool {
     }
 }
 
+/// The CPU a task has taken: what its polls took, each by the CPU clock of
+/// the thread it ran on (a poll runs on one thread from start to end, and the
+/// thread runs nothing else meanwhile).
+#[derive(Default)]
+struct TaskCpu {
+    /// Of the polls that are over.
+    total: AtomicU64,
+    /// The thread's CPU clock when the poll under way started.
+    poll_start: AtomicU64,
+}
+
+impl TaskCpu {
+    /// Up to now; asked from inside the task.
+    fn so_far(&self) -> u64 {
+        self.total.load(Ordering::Relaxed) + thread_cpu_ns()
+            - self.poll_start.load(Ordering::Relaxed)
+    }
+}
+
+/// A task whose CPU is counted in `cpu`: all of it, with its calls into the
+/// kernel and what the runtime does for it inside its polls, which are the
+/// request's CPU as much as its spins (some 60 to 100 us a request).
+struct Metered<F> {
+    inner: Pin<Box<F>>,
+    cpu: Arc<TaskCpu>,
+}
+
+impl<F: Future> Future for Metered<F> {
+    type Output = F::Output;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<F::Output> {
+        let start = thread_cpu_ns();
+        self.cpu.poll_start.store(start, Ordering::Relaxed);
+        let out = self.inner.as_mut().poll(cx);
+        self.cpu
+            .total
+            .fetch_add(thread_cpu_ns() - start, Ordering::Relaxed);
+        out
+    }
+}
+
 /// A connection accepted: over TLS when the server has a certificate.
-async fn accepted(stream: TcpStream, backend: Option<u16>) {
+async fn accepted(stream: TcpStream, backend: Option<u16>, cpu: Arc<TaskCpu>) {
     let port = stream.peer_addr().map_or(0, |addr| u32::from(addr.port()));
     let _ = stream.set_nodelay(true);
     #[cfg(feature = "tls")]
     if let Some(acceptor) = tls::acceptor() {
         if let Ok(stream) = acceptor.accept(stream).await {
-            serve(stream, port, backend, true).await;
+            serve(stream, port, backend, true, cpu).await;
         }
         return;
     }
-    serve(stream, port, backend, false).await;
+    serve(stream, port, backend, false, cpu).await;
 }
 
 /// All of `head` then `body`, handed over as a list of buffers (a vectored
@@ -451,6 +517,7 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
     port: u32,
     backend: Option<u16>,
     vectored: bool,
+    cpu: Arc<TaskCpu>,
 ) {
     let mut down = None;
     let mut buf: Vec<u8> = Vec::with_capacity(8192);
@@ -460,6 +527,7 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
     loop {
         // A request starts at the read that brings its first byte.
         let mut start = 0;
+        let mut cpu_start = 0;
         let head = loop {
             if let Some(end) = find(&buf, b"\r\n\r\n") {
                 break end + 4;
@@ -468,6 +536,7 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
                 Ok(n) if n > 0 => {
                     if buf.is_empty() {
                         start = now();
+                        cpu_start = cpu.so_far();
                     }
                     buf.extend_from_slice(&chunk[..n]);
                 }
@@ -484,7 +553,7 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
             seq,
             ..Rec::default()
         };
-        rec.cpu = spin(param(path, "cpu"));
+        let mut computes = spin(param(path, "cpu")) > 0;
         let us = param(path, "sleep");
         if us > 0 {
             let before = Instant::now();
@@ -577,14 +646,15 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
             }
         }
         let us = param(path, "bg");
-        if us > 0 {
+        let left_behind = (us > 0).then(|| Arc::new(AtomicU64::new(0)));
+        if let Some(came) = left_behind.clone() {
             rec.spawned += 1;
             tokio::spawn(async move {
                 tokio::time::sleep(Duration::from_millis(5)).await;
-                spin(us);
+                spin_into(us, Some(&came));
             });
         }
-        rec.cpu += spin(param(path, "cpu2"));
+        computes |= spin(param(path, "cpu2")) > 0;
         let size = match param(path, "size") {
             n if n < 0 => 64,
             n => (n as usize).min(body.len()),
@@ -602,6 +672,13 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
             if stream.write_all(&response).await.is_err() {
                 return;
             }
+        }
+        // What the task left behind had computed by now was the request's.
+        if let Some(came) = left_behind {
+            rec.help_cpu += came.load(Ordering::Relaxed);
+        }
+        if computes {
+            rec.cpu = cpu.so_far() - cpu_start;
         }
         rec.t1 = now();
         LOG.lock().unwrap().push(rec);
@@ -661,7 +738,11 @@ fn main() {
             .expect("listen");
         loop {
             if let Ok((stream, _)) = listener.accept().await {
-                tokio::spawn(accepted(stream, backend));
+                let cpu = Arc::new(TaskCpu::default());
+                tokio::spawn(Metered {
+                    inner: Box::pin(accepted(stream, backend, cpu.clone())),
+                    cpu,
+                });
             }
         }
     });
