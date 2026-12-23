@@ -104,8 +104,13 @@ const PARKED_KIND: [usize; 16] = [
 /// Time by kind.
 type Parts = [u64; KINDS.len()];
 
+/// Nothing for a request no time was attributed to (its handler was not
+/// followed): as the other outputs, which give it no breakdown.
 fn parts_of_request(event: &RequestEvent) -> Parts {
     let mut parts = Parts::default();
+    if !event.timed() {
+        return parts;
+    }
     parts[CPU] = event.cpu_ns + event.irq_ns;
     parts[WAIT_CPU] = event.runq_ns;
     parts[DISK] = event.blocked_io_ns + event.blocked_fsvc_ns;
@@ -1280,12 +1285,11 @@ fn draw_overview(pen: &mut Pen, state: &State) -> &'static str {
         let all: u64 = one.parts.iter().sum();
         pen.put(x, y, &one.time, ink(p.dim));
         pen.right(x + 22, y, &fmt_ns(one.latency_ns), Style::new());
-        pen.put(
-            x + 24,
-            y,
-            &format!("{} {}%", KINDS[kind], one.parts[kind] * 100 / all.max(1)),
-            ink(p.dim),
-        );
+        let most = match all {
+            0 => "not followed".to_string(),
+            all => format!("{} {}%", KINDS[kind], one.parts[kind] * 100 / all),
+        };
+        pen.put(x + 24, y, &most, ink(p.dim));
         if let (Some(trace), true) = (&one.trace, w >= 110) {
             pen.right(w, y, short_trace(trace), ink(p.faint));
         }
@@ -1466,6 +1470,9 @@ fn method_figures(row: &MethodRow, secs: f64) -> Vec<Group> {
 
 /// A request in full: what the text output says of it on its lines.
 fn request_figures(event: &RequestEvent) -> Vec<Group> {
+    if !event.timed() {
+        return Vec::new();
+    }
     let blocked_ns = event.blocked_down_ns
         + event.blocked_client_ns
         + event.blocked_io_ns
@@ -1545,7 +1552,9 @@ fn request_figures(event: &RequestEvent) -> Vec<Group> {
         ]);
         groups.push(Group::new("what it spawned", spawned));
     }
-    if event.down_calls > 0 {
+    // Calls on HTTP/1 connections, of an HTTP/1 request: as the other
+    // outputs, which say nothing of them for an HTTP/2 one.
+    if event.down_calls > 0 && event.flags & REQ_F_HTTP2 == 0 {
         groups.push(Group::new(
             "downstream calls",
             vec![
@@ -1692,7 +1701,10 @@ fn draw_requests(pen: &mut Pen, state: &State) -> &'static str {
             &fmt_ns(one.latency_ns),
             if on { bold() } else { Style::new() },
         );
-        let kind = KINDS[own_time(&one.parts).1];
+        let kind = match own_time(&one.parts) {
+            (0, _) => "-",
+            (_, kind) => KINDS[kind],
+        };
         let room = usize::from(list_w.saturating_sub(24 + 2)).saturating_sub(kind.len());
         let what = if one.failed {
             format!("{} {}", one.status, one.what)
@@ -1736,6 +1748,18 @@ fn draw_requests(pen: &mut Pen, state: &State) -> &'static str {
     );
     pen.put(end + 3, 6, &one.ids, ink(p.dim));
     if state.open {
+        if one.figures.is_empty() {
+            pen.put(
+                x,
+                8,
+                &cut(
+                    "its handler was not followed: no time breakdown",
+                    usize::from(room),
+                ),
+                ink(p.dim),
+            );
+            return "enter back";
+        }
         let y = draw_groups(pen, x, 8, room, &one.figures, p);
         if !one.waits.is_empty() && y + 2 < h - 2 {
             pen.put(x, y + 1, "where it waited", ink(p.dim));
@@ -1807,8 +1831,20 @@ fn draw_requests(pen: &mut Pen, state: &State) -> &'static str {
         y += 2;
         pen.rule(x, y - 1, room, p.faint);
     }
-    pen.put(x, y, "waited for", ink(p.dim));
     let total: u64 = one.parts.iter().sum();
+    if total == 0 {
+        pen.put(
+            x,
+            y,
+            &cut(
+                "its handler was not followed: no time breakdown",
+                usize::from(room),
+            ),
+            ink(p.dim),
+        );
+        return "↑↓ request";
+    }
+    pen.put(x, y, "waited for", ink(p.dim));
     let (_, own_kind) = own_time(&one.parts);
     let mut kinds: Vec<usize> = (0..KINDS.len())
         .filter(|kind| one.parts[*kind] > 0)
@@ -2534,6 +2570,184 @@ mod tests {
             ]
         );
         assert!(losses("kernel  req_queue_full=0").is_empty());
+    }
+
+    /// Events with every figure set, by a fixed sequence of numbers.
+    fn events() -> Vec<RequestEvent> {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move |below: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % below
+        };
+        (0..400)
+            .map(|i| {
+                let mut e = crate::test_event::event("GET /a");
+                for field in [
+                    &mut e.cpu_ns,
+                    &mut e.irq_ns,
+                    &mut e.runq_ns,
+                    &mut e.blocked_down_ns,
+                    &mut e.blocked_client_ns,
+                    &mut e.blocked_io_ns,
+                    &mut e.blocked_mem_ns,
+                    &mut e.blocked_fsvc_ns,
+                    &mut e.blocked_other_ns,
+                    &mut e.helper_cpu_ns,
+                    &mut e.helper_irq_ns,
+                    &mut e.helper_runq_ns,
+                    &mut e.helper_down_ns,
+                    &mut e.helper_client_ns,
+                    &mut e.helper_io_ns,
+                    &mut e.helper_mem_ns,
+                    &mut e.helper_fsvc_ns,
+                    &mut e.helper_other_ns,
+                    &mut e.before_handler_ns,
+                    &mut e.after_handler_ns,
+                    &mut e.down_wait_ns,
+                    &mut e.down_service_ns,
+                    &mut e.down_transfer_ns,
+                ] {
+                    *field = if next(3) == 0 { 0 } else { next(40_000_000) };
+                }
+                for ns in &mut e.parked_ns {
+                    *ns = if next(2) == 0 { 0 } else { next(40_000_000) };
+                }
+                e.reclaim_ns = e.cpu_ns / (1 + next(4));
+                e.helper_reclaim_ns = if next(2) == 0 { 0 } else { e.helper_cpu_ns / 2 };
+                e.blocked_fsvc_lock_ns = if next(2) == 0 {
+                    0
+                } else {
+                    e.blocked_fsvc_ns / 2
+                };
+                e.helper_fsvc_lock_ns = e.helper_fsvc_ns / 3;
+                e.helpers = next(4) as u32;
+                e.down_calls = next(3) as u32;
+                e.observed_ns = if next(5) == 0 { 0 } else { next(1_000_000) };
+                e.retro_ns = if next(3) == 0 { 0 } else { next(1_000_000) };
+                e.ready_boot_ns = match next(3) {
+                    0 => 0,
+                    1 => e.hdr.ts_boot_ns + 5,
+                    _ => e.hdr.ts_boot_ns - next(1_000_000),
+                };
+                e.flags = [0, REQ_F_HTTP2, crate::wire::REQ_F_HANDLER_TIMED][i % 3]
+                    | if next(4) == 0 { REQ_F_HANDLER_TIMED } else { 0 };
+                e
+            })
+            .collect()
+    }
+
+    /// The screen's table of a request is built apart from the JSON record:
+    /// what one says the other says, and neither says what the other
+    /// leaves out as not known.
+    #[test]
+    fn a_request_s_table_says_what_its_json_record_says() {
+        for event in events() {
+            let record = crate::output::json::call(&event, None, None, 0);
+            let groups = request_figures(&event);
+            if record["time"].is_null() {
+                assert!(groups.is_empty());
+                assert_eq!(parts_of_request(&event), Parts::default());
+                continue;
+            }
+            let of = |title: &str| groups.iter().find(|group| group.title == title);
+            let said = |title: &str, name: &str| {
+                of(title)?
+                    .rows
+                    .iter()
+                    .find(|row| row.0 == name)
+                    .map(|row| row.1.clone())
+            };
+            let ns = |value: &serde_json::Value| value.as_u64().map(fmt_ns);
+            let time = &record["time"];
+            for (name, key) in [
+                ("on_cpu", "on_cpu_ns"),
+                ("interrupts", "interrupts_ns"),
+                ("runq", "runq_ns"),
+                ("downstream", "blocked_downstream_ns"),
+                ("client", "blocked_client_ns"),
+                ("disk", "blocked_disk_ns"),
+                ("fileservice", "blocked_file_service_ns"),
+                ("memory", "blocked_memory_ns"),
+                ("other", "blocked_other_ns"),
+            ] {
+                assert_eq!(said("on a thread", name), ns(&time[key]), "{name}");
+            }
+            let or_zero = |said: Option<String>| said.or(Some(fmt_ns(0)));
+            assert_eq!(
+                or_zero(said("on a thread", "  of it reclaim")),
+                ns(&time["on_cpu_reclaim_ns"])
+            );
+            assert_eq!(
+                or_zero(said("on a thread", "  of it lock")),
+                ns(&time["blocked_file_service_lock_ns"])
+            );
+            for (name, key) in [
+                ("all", "off_thread_ns"),
+                ("before_handler", "before_handler_ns"),
+                ("after_handler", "after_handler_ns"),
+            ] {
+                assert_eq!(said("off its thread", name), ns(&time[key]), "{name}");
+            }
+            assert_eq!(said("off its thread", "queued"), ns(&record["queued_ns"]));
+            for name in PARKED {
+                let why = &time["off_thread_by_why"][format!("{name}_ns")];
+                let json = why.as_u64().filter(|ns| *ns > 0).map(fmt_ns);
+                assert_eq!(said("off its thread", name), json, "{name}");
+            }
+            // Left out where nothing says how the time off the thread was
+            // spent: then all of it is not seen.
+            assert_eq!(
+                said("off its thread", "not_seen").or(said("off its thread", "all")),
+                ns(&time["not_seen_ns"])
+            );
+            let spawned = &record["spawned"];
+            assert_eq!(of("what it spawned").is_some(), !spawned.is_null());
+            if !spawned.is_null() {
+                assert_eq!(
+                    said("what it spawned", "units"),
+                    spawned["count"].as_u64().map(|n| n.to_string())
+                );
+                for (name, key) in [
+                    ("on_cpu", "on_cpu_ns"),
+                    ("interrupts", "interrupts_ns"),
+                    ("runq", "runq_ns"),
+                    ("downstream", "blocked_downstream_ns"),
+                    ("client", "blocked_client_ns"),
+                    ("disk", "blocked_disk_ns"),
+                    ("fileservice", "blocked_file_service_ns"),
+                    ("memory", "blocked_memory_ns"),
+                    ("other", "blocked_other_ns"),
+                ] {
+                    assert_eq!(said("what it spawned", name), ns(&spawned[key]), "{name}");
+                }
+            }
+            let down = &record["downstream"];
+            assert_eq!(of("downstream calls").is_some(), !down.is_null());
+            if !down.is_null() {
+                assert_eq!(said("downstream calls", "wait"), ns(&down["wait_ns"]));
+                assert_eq!(
+                    said("downstream calls", "first_byte"),
+                    ns(&down["first_byte_ns"])
+                );
+                assert_eq!(
+                    said("downstream calls", "transfer"),
+                    ns(&down["transfer_ns"])
+                );
+            }
+            // And the bar of it is all of its time, where its parts fit in it.
+            let parts: u64 = parts_of_request(&event).iter().sum();
+            let off = time["off_thread_ns"].as_u64().unwrap();
+            if off
+                >= event.before_handler_ns * u64::from(event.flags & REQ_F_HANDLER_TIMED != 0)
+                    + event.after_handler_ns * u64::from(event.flags & REQ_F_HANDLER_TIMED != 0)
+                    + event.parked().iter().sum::<u64>()
+                && off > 0
+            {
+                assert_eq!(parts, event.latency_ns());
+            }
+        }
     }
 
     #[test]

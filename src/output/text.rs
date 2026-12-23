@@ -455,7 +455,7 @@ fn render_stream(
         first += &format!("  http_status={status}");
     }
     first += &format!("  {label}  pid={}", event.hdr.pid);
-    let followed = event.observed_ns > 0;
+    let followed = event.timed();
     if followed {
         match event.first_unit.kind {
             UNIT_GOROUTINE => first += &format!(" goroutine={}", event.first_unit.id),
@@ -555,6 +555,7 @@ mod tests {
         e.status = 0;
         // No handler was found for it: no unit's time is its own.
         e.observed_ns = 0;
+        e.retro_ns = 0;
         let out = render_request(&e, None, "shop.service", 0);
         let lines: Vec<&str> = out.lines().collect();
         assert_eq!(lines.len(), 2);
