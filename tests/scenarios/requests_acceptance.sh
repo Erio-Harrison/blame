@@ -1227,6 +1227,57 @@ if [[ -n "$GO_CMD" ]]; then
             && ok "go-pool: next to none of them mixed with another request's (${mixed:-0})" \
             || bad "go-pool: req_down_mixed=$mixed of $(val down_n) calls"
     }
+    # HTTP/2 as net/http serves it: one goroutine reads the connection,
+    # another starts a goroutine per request for its handler, others write.
+    # The handler's goroutine touches no socket: a probe where it starts
+    # points it out. The server logs what each handler did, by trace id.
+    # Four requests at a time on four scheduler threads: a handler waits for
+    # the goroutine that writes its response, which must not wait for a
+    # thread in turn (the server cannot time that wait).
+    # go_h2_case NAME BASE [agent options]
+    go_h2_case() {
+        local name=$1 base=$2 said
+        shift 2
+        spawn "$WORK/go_truth" "$PORT" "$WORK/r_$name.txt" -p 4 -h2 1
+        SERVER_PID="${_TRACKED[-1]}"
+        sleep 0.5
+        start_agent "$WORK/r_$name.log" --pid "$SERVER_PID" "$@" || return 1
+        said=$("$WORK/go_truth" h2load "$base://127.0.0.1:$PORT" 2 2 "$DUR" \
+            "/n?size=200&cpu=2400,/s?size=200&cpu=1200&sleep=3000&cpu2=1200,/c?size=200&cpu=1000&pch=3000,/m?size=200&cpu=1000&pmu=3000,/k?size=200&cpu=1500&kids=3&kcpu=1500")
+        stop_agent
+        stop_servers
+        note "$said"
+        run_checker CHECK "$WORKLOADS/goh2_check.py" "$WORK/r_$name.txt" "$WORK/r_$name.log" || return 1
+        note "$CHECK"
+        grep -q "^blame: pid $SERVER_PID: .*net/http's HTTP/2 handlers followed" "$WORK/r_$name.log" \
+            && ok "$name: says it follows the handlers of net/http's HTTP/2" \
+            || bad "$name: $(grep "^blame: pid $SERVER_PID" "$WORK/r_$name.log")"
+        (( $(val truth) > 500 && $(val once) == $(val truth) )) && ge "$(val timed_pct)" 99 \
+            && ok "$name: every request is reported once with its time followed ($(val once), $(val timed_pct)%)" \
+            || bad "$name: served $(val truth), reported once $(val once), $(val timed_pct)% of them with their time"
+        ge "$(val cpu_ok_pct)" "$ATTR_OK_PCT_MIN" && le "$(abs "$(val cpu_err_pct)")" "$ATTR_ERR_PCT_MAX" \
+            && ok "$name: the handler's CPU matches the server's ($(val cpu_ok_pct)% of $(val cpu_n), total $(val cpu_err_pct)%)" \
+            || bad "$name: handler CPU: ok $(val cpu_ok_pct)% of $(val cpu_n), total $(val cpu_err_pct)%"
+        ge "$(val sleep_ok_pct)" "$ATTR_OK_PCT_MIN" && ge "$(val chan_ok_pct)" "$ATTR_OK_PCT_MIN" \
+            && ge "$(val sync_ok_pct)" "$ATTR_OK_PCT_MIN" \
+            && (( $(val sleep_n) > 100 && $(val chan_n) > 100 && $(val sync_n) > 100 )) \
+            && ok "$name: why the handler waited matches (sleep $(val sleep_ok_pct)%, channel $(val chan_ok_pct)%, mutex $(val sync_ok_pct)%)" \
+            || bad "$name: waits: sleep $(val sleep_ok_pct)% of $(val sleep_n), channel $(val chan_ok_pct)% of $(val chan_n), mutex $(val sync_ok_pct)% of $(val sync_n)"
+        ge "$(val kids_exact_pct)" 99 && ge "$(val kid_cpu_ok_pct)" "$ATTR_OK_PCT_MIN" \
+            && le "$(abs "$(val kid_cpu_err_pct)")" "$ATTR_ERR_PCT_MAX" && (( $(val kids_n) > 100 )) \
+            && ok "$name: the goroutines a handler spawned are its request's ($(val kids_exact_pct)% counted, CPU $(val kid_cpu_ok_pct)%, total $(val kid_cpu_err_pct)%)" \
+            || bad "$name: spawned: $(val kids_exact_pct)% of $(val kids_n) counted, CPU ok $(val kid_cpu_ok_pct)%, total $(val kid_cpu_err_pct)%"
+    }
+    if [[ -x "$WORK/go_truth" && "$("$WORK/go_truth" h2load 2>&1)" == usage* ]]; then
+        go_h2_case go-h2 http
+        if [[ -n "$HAVE_TLS" ]]; then
+            tls_on
+            go_h2_case go-h2-tls https
+            tls_off
+        fi
+    else
+        note "the Go toolchain is older than 1.24: net/http's HTTP/2 server is skipped"
+    fi
 else
     note "no Go toolchain (set GO or put go on PATH); the Go server is skipped"
 fi
@@ -2005,6 +2056,50 @@ sp_tt_build() { cargo build --release --quiet "$@" --manifest-path "$SCN_DIR/../
     && SP_PATHS="$SP_PATHS,/bk?size=200&cpu=2000&blk=2&bcpu=1200&bfsync=4" \
         sp_suite tokio "$SP_TT/release/tokio_truth" 0 tasks "spawned tasks followed" \
     || bad "tokio: the test server did not build"
+
+# Units that have ended leave nothing behind. Four requests sleep while eight
+# connections spawn four units a request beside them, a few hundred thousand
+# in all and more than the agent's tables hold: were the records of units
+# that are over left in them, the ones pushed out would be those untouched
+# longest, the sleeping requests' own, and their wait would be known to
+# nobody when it ends.
+SP_LONG_US=8000000
+# sp_many RT SERVER
+sp_many() {
+    local rt=$1 server=$2 pids=() got
+    spawn "$server" "$PORT" "$WORK/m_$rt.bin" -p 2
+    SERVER_PID="${_TRACKED[-1]}"
+    sleep 0.5
+    start_agent "$WORK/m_$rt.log" --pid "$SERVER_PID" || return 1
+    for _ in 1 2 3 4; do
+        curl -s -o /dev/null --max-time 30 "http://127.0.0.1:$PORT/l?size=64&sleep=$SP_LONG_US" &
+        pids+=($!)
+    done
+    sleep 0.3
+    load 8 6 0 "/k?size=64&kids=4"
+    wait "${pids[@]}" 2>/dev/null
+    stop_agent
+    stop_servers
+    got=$(python3 - "$WORKLOADS" "$WORK/m_$rt.log" "$SP_LONG_US" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+import http_check
+reqs = http_check.load_kernel(sys.argv[2])
+want = int(sys.argv[3]) * 1000
+long = [r for r in reqs if r["end_ns"] - r["start_ns"] >= want]
+units = sum(r.get("helpers", 0) for r in reqs)
+slept = sum(r.get("parked_sleep_ns", 0) for r in long)
+print(len(long), units, 100 * slept // (want * len(long)) if long else 0)
+PY
+    )
+    note "$rt-many: long requests, units spawned beside them, share of the sleep known: $got"
+    read -r n units pct <<<"$got"
+    (( n == 4 && units > 100000 && pct >= 99 )) \
+        && ok "$rt-many: requests asleep while $units units came and went still know what they waited for ($pct% of $n)" \
+        || bad "$rt-many: $n long requests, $units units beside them, $pct% of their sleep known"
+}
+[[ -x "$WORK/go_truth" ]] && sp_many go "$WORK/go_truth"
+[[ -x "$SP_TT/release/tokio_truth" ]] && sp_many tokio "$SP_TT/release/tokio_truth"
 }
 
 # --- [12] file services -------------------------------------------------------
@@ -2056,50 +2151,6 @@ fs_expect() {
 # slow path); its share of lock is shown, not checked.
 fs_lock() {
     local name=$1 n lock total
-
-# Units that have ended leave nothing behind. Four requests sleep while eight
-# connections spawn four units a request beside them, a few hundred thousand
-# in all and more than the agent's tables hold: were the records of units
-# that are over left in them, the ones pushed out would be those untouched
-# longest, the sleeping requests' own, and their wait would be known to
-# nobody when it ends.
-SP_LONG_US=8000000
-# sp_many RT SERVER
-sp_many() {
-    local rt=$1 server=$2 pids=() got
-    spawn "$server" "$PORT" "$WORK/m_$rt.bin" -p 2
-    SERVER_PID="${_TRACKED[-1]}"
-    sleep 0.5
-    start_agent "$WORK/m_$rt.log" --pid "$SERVER_PID" || return 1
-    for _ in 1 2 3 4; do
-        curl -s -o /dev/null --max-time 30 "http://127.0.0.1:$PORT/l?size=64&sleep=$SP_LONG_US" &
-        pids+=($!)
-    done
-    sleep 0.3
-    load 8 6 0 "/k?size=64&kids=4"
-    wait "${pids[@]}" 2>/dev/null
-    stop_agent
-    stop_servers
-    got=$(python3 - "$WORKLOADS" "$WORK/m_$rt.log" "$SP_LONG_US" <<'PY'
-import sys
-sys.path.insert(0, sys.argv[1])
-import http_check
-reqs = http_check.load_kernel(sys.argv[2])
-want = int(sys.argv[3]) * 1000
-long = [r for r in reqs if r["end_ns"] - r["start_ns"] >= want]
-units = sum(r.get("helpers", 0) for r in reqs)
-slept = sum(r.get("parked_sleep_ns", 0) for r in long)
-print(len(long), units, 100 * slept // (want * len(long)) if long else 0)
-PY
-    )
-    note "$rt-many: long requests, units spawned beside them, share of the sleep known: $got"
-    read -r n units pct <<<"$got"
-    (( n == 4 && units > 100000 && pct >= 99 )) \
-        && ok "$rt-many: requests asleep while $units units came and went still know what they waited for ($pct% of $n)" \
-        || bad "$rt-many: $n long requests, $units units beside them, $pct% of their sleep known"
-}
-[[ -x "$WORK/go_truth" ]] && sp_many go "$WORK/go_truth"
-[[ -x "$SP_TT/release/tokio_truth" ]] && sp_many tokio "$SP_TT/release/tokio_truth"
     n=$(val fsvc_n); lock=$(val fsvc_lock_us); total=$(val fsvc_us)
     if [[ ${2:-} == shared && "$(stat -f -c %t "$FSVC_DIR")" != 65735546 ]]; then
         note "$name: lock ${lock}us of ${total}us: not FUSE, whose flush holds the file's lock; not checked"

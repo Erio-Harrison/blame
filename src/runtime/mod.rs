@@ -28,6 +28,12 @@ use elf::Elf;
 pub enum ProbeAt {
     /// Go: `runtime.execute`, where a goroutine is put on a thread.
     GoExecute,
+    /// Go's HTTP/2 server (net/http, x/net/http2): `(*Framer).ReadFrame`, in
+    /// the goroutine that reads a connection, for every frame.
+    GoH2Read,
+    /// Go's HTTP/2 server: `(*serverConn).runHandler`, in the goroutine
+    /// serving a request.
+    GoH2Handle,
     /// grpc-go: `(*Server).addConn`, once per connection.
     GoGrpcConn,
     /// grpc-go: `(*http2Server).operateHeaders`, in the goroutine that reads
@@ -60,18 +66,18 @@ pub enum ProbeAt {
     /// tokio: `runtime::task::waker::clone_waker`, where a copy of a task's
     /// waker is made for what will wake it. Only with `--where`.
     TokioWakerClone,
-    /// tokio: `OwnedTasks::bind_inner`, where a spawned task is registered.
-    TokioSpawn,
-    /// tokio: `blocking::pool::Spawner::spawn_task`, where a closure given
-    /// to `spawn_blocking` (and so every `tokio::fs` call) becomes a task.
-    TokioSpawnBlocking,
-    /// Go: `runtime.newproc1`, where a goroutine is created; probed at entry
     /// tokio: `AtomicWaker::register`, where a task says where it is to be
     /// woken for what a channel gets.
     TokioListen,
     /// tokio: `AtomicWaker::wake`, where a task has put something into a
     /// channel, whether or not the listener is then woken.
     TokioHandOver,
+    /// tokio: `OwnedTasks::bind_inner`, where a spawned task is registered.
+    TokioSpawn,
+    /// tokio: `blocking::pool::Spawner::spawn_task`, where a closure given
+    /// to `spawn_blocking` (and so every `tokio::fs` call) becomes a task.
+    TokioSpawnBlocking,
+    /// Go: `runtime.newproc1`, where a goroutine is created; probed at entry
     /// and at return.
     GoSpawn,
     /// Go: `runtime.gopark`, where a goroutine parks, and why.

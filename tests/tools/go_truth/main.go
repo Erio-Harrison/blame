@@ -5,7 +5,8 @@
 //
 //	go_truth PORT LOGFILE [-b BACKEND_PORT] [-p GOMAXPROCS]
 //
-// With TLS_CERT and TLS_KEY set (PEM files), it serves HTTPS.
+// With TLS_CERT and TLS_KEY set (PEM files), it serves HTTPS. With -h2 1 it
+// serves HTTP/2 instead and logs otherwise (h2.go).
 //
 // Query parameters: size=N body bytes, cpu=US spin, sleep=US (time.Sleep: the
 // goroutine parks, its thread goes on to other goroutines), d=US (a call to
@@ -715,8 +716,13 @@ func handle(w http.ResponseWriter, r *http.Request) {
 }
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "h2load" {
+		h2load(os.Args[2:])
+		return
+	}
+	h2 := false
 	if len(os.Args) < 3 {
-		fmt.Fprintln(os.Stderr, "usage: go_truth PORT LOGFILE [-b BACKEND_PORT] [-p GOMAXPROCS]")
+		fmt.Fprintln(os.Stderr, "usage: go_truth PORT LOGFILE [-b BACKEND_PORT] [-p GOMAXPROCS] [-h2 1]")
 		os.Exit(2)
 	}
 	for i := 3; i+1 < len(os.Args); i += 2 {
@@ -726,6 +732,8 @@ func main() {
 		case "-p":
 			n, _ := strconv.Atoi(os.Args[i+1])
 			runtime.GOMAXPROCS(n)
+		case "-h2":
+			h2 = true
 		}
 	}
 	logPath = os.Args[2]
@@ -739,6 +747,10 @@ func main() {
 	signal.Notify(stop, syscall.SIGTERM, syscall.SIGINT)
 	go func() {
 		<-stop
+		if h2 {
+			writeH2Log(os.Args[2])
+			os.Exit(0)
+		}
 		connsMu.Lock()
 		logMu.Lock()
 		for c := range conns {
@@ -758,6 +770,10 @@ func main() {
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
+	}
+	// HTTP/2 (h2.go): its handlers keep the log themselves.
+	if h2 {
+		serveH2(l)
 	}
 	// With TLS_CERT and TLS_KEY: HTTPS. The connection the log is kept by
 	// wraps the TLS one, so that a request starts when its plaintext is read

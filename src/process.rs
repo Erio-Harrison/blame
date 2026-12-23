@@ -91,6 +91,8 @@ fn attach_probes(skel: &Skel, opt: &Opt, pid: u32, probes: &[Probe]) -> Result<V
         let progs = &skel.progs;
         match probe.at {
             ProbeAt::GoExecute => at(&progs.up_go_execute, false)?,
+            ProbeAt::GoH2Read => at(&progs.up_go_h2s_read, false)?,
+            ProbeAt::GoH2Handle => at(&progs.up_go_h2s_handle, false)?,
             ProbeAt::GoGrpcConn => at(&progs.up_go_grpc_conn, false)?,
             ProbeAt::GoGrpcHandle => at(&progs.up_go_grpc_handle, false)?,
             ProbeAt::GoGrpcEnd => at(&progs.up_go_grpc_end, false)?,
@@ -118,10 +120,10 @@ fn attach_probes(skel: &Skel, opt: &Opt, pid: u32, probes: &[Probe]) -> Result<V
                 at(&progs.up_tokio_poll_blocking_ret, true)?;
             }
             ProbeAt::TokioWake => at(&progs.up_tokio_wake, false)?,
-            ProbeAt::TokioWakerClone => {
-                if opt.wait_places {
             ProbeAt::TokioListen => at(&progs.up_tokio_aw_register, false)?,
             ProbeAt::TokioHandOver => at(&progs.up_tokio_aw_wake, false)?,
+            ProbeAt::TokioWakerClone => {
+                if opt.wait_places {
                     at(&progs.up_tokio_waker_clone, false)?;
                 }
             }

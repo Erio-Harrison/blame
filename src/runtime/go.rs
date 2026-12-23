@@ -51,6 +51,36 @@ const H2_CLIENT_FRAMES: [(&str, &str, &str); 4] = [
         "golang.org/x/net/http2.(*clientConnReadLoop).processHeaders",
     ),
 ];
+/// Go's own HTTP/2 server (`bpf/runtime/go_http2.h`), as (library, where a
+/// request's goroutine starts, the function of the goroutine that reads a
+/// connection, what that calls for every frame): bundled into net/http, in
+/// a package of its own from Go 1.27 on, and golang.org/x/net/http2.
+const H2_SERVERS: [(&str, [&str; 3]); 3] = [
+    (
+        "net/http",
+        [
+            "net/http.(*http2serverConn).runHandler",
+            "net/http.(*http2serverConn).readFrames",
+            "net/http.(*http2Framer).ReadFrame",
+        ],
+    ),
+    (
+        "net/http",
+        [
+            "net/http/internal/http2.(*serverConn).runHandler",
+            "net/http/internal/http2.(*serverConn).readFrames",
+            "net/http/internal/http2.(*Framer).ReadFrame",
+        ],
+    ),
+    (
+        "x/net/http2",
+        [
+            "golang.org/x/net/http2.(*serverConn).runHandler",
+            "golang.org/x/net/http2.(*serverConn).readFrames",
+            "golang.org/x/net/http2.(*Framer).ReadFrame",
+        ],
+    ),
+];
 const FN_INJECTGLIST: &str = "runtime.injectglist";
 /// Where a goroutine that has returned leaves its thread (see `bpf/runtime/go_park.h`).
 const FN_GOEXIT0: &str = "runtime.goexit0";
@@ -403,6 +433,37 @@ fn walk_functions(elf: &Elf, mut visit: impl FnMut(&[u8], u64)) -> Option<()> {
     lookup()
 }
 
+/// The probes that point out the goroutine serving each request of Go's own
+/// HTTP/2 server, and whose server it is: where a request's goroutine starts,
+/// and at least one of the two places that name the goroutine reading a
+/// connection. A library whose server is not in the binary (grpc-go reads
+/// its frames with x/net/http2's framer, and has a server of its own) gets
+/// none: the framer's probe would be hit for every frame for nothing.
+fn h2_server(elf: &Elf) -> (Vec<Probe>, Vec<&'static str>) {
+    let mut probes = Vec::new();
+    let mut libs = Vec::new();
+    for (lib, names) in H2_SERVERS {
+        let [handle, reader, frame] =
+            go_functions(elf, names).map(|addr| addr.and_then(|addr| go_probe_offset(elf, addr)));
+        let Some(handle) = handle else { continue };
+        if reader.is_none() && frame.is_none() {
+            continue;
+        }
+        probes.push(Probe {
+            at: ProbeAt::GoH2Handle,
+            offset: handle,
+        });
+        probes.extend([reader, frame].into_iter().flatten().map(|offset| Probe {
+            at: ProbeAt::GoH2Read,
+            offset,
+        }));
+        if !libs.contains(&lib) {
+            libs.push(lib);
+        }
+    }
+    (probes, libs)
+}
+
 /// What a grpc-go server in this binary adds to `cfg`: the probes, the
 /// place of the stream id, and what to say. `None`: no grpc-go.
 fn grpc(elf: &Elf, buildinfo: &[u8], cfg: ProcCfg) -> Option<(ProcCfg, Vec<Probe>, String)> {
@@ -752,6 +813,7 @@ pub(super) fn inspect(elf: &Elf) -> Option<Inspected> {
         },
     };
     found.unsupported.extend(grpc_unknown);
+    let (h2_probes, h2_libs) = h2_server(elf);
     // Which goroutine a thread runs is told by a probe where the scheduler
     // puts one on it. Without it, it is read at kernel events only, and a
     // goroutine that waits for another one and is run again on the same
@@ -783,6 +845,19 @@ pub(super) fn inspect(elf: &Elf) -> Option<Inspected> {
         cfg,
         &plain,
     );
+    // The goroutine serving each stream of Go's own HTTP/2 server: only where
+    // every switch of goroutine is seen, as the grpc-go handlers.
+    if !h2_probes.is_empty() && found.probes.iter().any(|p| p.at == ProbeAt::GoExecute) {
+        found.probes.extend(h2_probes);
+        found.http2_handlers = true;
+        found
+            .note
+            .get_or_insert_with(String::new)
+            .push_str(&format!(
+                "; {}'s HTTP/2 handlers followed",
+                h2_libs.join(" and ")
+            ));
+    }
     // Set last, so that no fallback (without the probes) has it.
     if found.probes.iter().any(|p| p.at == ProbeAt::GoExecute) {
         found.cfg.flags |= PROC_F_GO_EXECUTE;

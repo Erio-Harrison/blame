@@ -14,7 +14,9 @@ trace id; their time is broken down for servers on grpc-go 1.40–1.85 and on
 tokio (tonic), which get probes in the process; on connections older than
 blame those probes also read the method, trace id and status the process has
 already decoded. HTTP/2 requests that are not gRPC are shown by method,
-path and status. HTTP/1.1 requests carry the trace id of their `traceparent`
+path and status; their time is broken down for Go's own HTTP/2 server
+(net/http's and golang.org/x/net/http2) and for servers on tokio (hyper),
+which get such probes too. HTTP/1.1 requests carry the trace id of their `traceparent`
 header too, read as the headers arrive.
 
 ## Spawned work, and why a request was on no thread
@@ -204,6 +206,6 @@ the thread.
 ## Not covered yet
 
 TLS other than the above, io_uring, a time breakdown for
-HTTP/2 servers other than grpc-go and tonic (they get latency, method, status
-and trace id), and runtimes other than Go and tokio (they are seen thread by
-thread).
+HTTP/2 servers other than grpc-go, Go's net/http and those on tokio (they get
+latency, method, status and trace id), and runtimes other than Go and tokio
+(they are seen thread by thread).

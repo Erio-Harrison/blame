@@ -59,6 +59,7 @@
 /* Probes inside runtimes and libraries; they use everything above. */
 #include "../tls/openssl.h"
 #include "../runtime/go_grpc.h"
+#include "../runtime/go_http2.h"
 #include "../tls/go_tls.h"
 #include "../tls/rustls.h"
 #include "../runtime/go_spawn.h"
