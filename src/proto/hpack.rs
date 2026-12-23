@@ -231,13 +231,16 @@ impl Decoder {
     }
 
     /// Decode one whole header block, calling `field(name, value)` for each
-    /// header field in it, in order.
+    /// header field in it, in order. `Ok(true)`: every field of the block
+    /// was given; `Ok(false)`: some were not (a decoder that joined late did
+    /// not know them), so a header that was not given may still be there.
     pub fn decode(
         &mut self,
         block: &[u8],
         mut field: impl FnMut(&[u8], &[u8]),
-    ) -> Result<(), Broken> {
+    ) -> Result<bool, Broken> {
         let mut at = 0;
+        let mut all = true;
         while at < block.len() {
             let first = block[at];
             if first & 0x80 != 0 {
@@ -246,6 +249,8 @@ impl Decoder {
                 at += used;
                 if let Some((Some(name), value)) = self.entry(index)? {
                     field(name, value);
+                } else {
+                    all = false;
                 }
                 continue;
             }
@@ -296,6 +301,8 @@ impl Decoder {
             if done.is_ok() {
                 if named {
                     field(&name, &value);
+                } else {
+                    all = false;
                 }
                 if indexed {
                     self.insert(named.then_some(&name[..]), &value);
@@ -305,7 +312,7 @@ impl Decoder {
             self.value = value;
             done?;
         }
-        Ok(())
+        Ok(all)
     }
 
     /// The entry at an index of the combined address space (2.3.3): its
@@ -412,14 +419,22 @@ mod tests {
     use super::*;
 
     fn fields(decoder: &mut Decoder, block: &[u8]) -> Result<Vec<(String, String)>, Broken> {
+        fields_and_all(decoder, block).map(|(out, _)| out)
+    }
+
+    /// The fields given, and whether the decoder said they were all.
+    fn fields_and_all(
+        decoder: &mut Decoder,
+        block: &[u8],
+    ) -> Result<(Vec<(String, String)>, bool), Broken> {
         let mut out = Vec::new();
-        decoder.decode(block, |name, value| {
+        let all = decoder.decode(block, |name, value| {
             out.push((
                 String::from_utf8_lossy(name).into_owned(),
                 String::from_utf8_lossy(value).into_owned(),
             ));
         })?;
-        Ok(out)
+        Ok((out, all))
     }
 
     fn pairs(list: &[(&str, &str)]) -> Vec<(String, String)> {
@@ -577,7 +592,9 @@ mod tests {
             }
             // Joined after 100 blocks. Everything it reports is a field of
             // the block, in order.
-            let some = fields(&mut late, &block).unwrap();
+            let (some, said_all) = fields_and_all(&mut late, &block).unwrap();
+            // It says so when it left a field out, and only then.
+            assert_eq!(said_all, some.len() == all.len(), "round {round}");
             let mut rest = all.iter();
             for field in &some {
                 assert!(

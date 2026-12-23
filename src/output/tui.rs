@@ -33,7 +33,7 @@ use ratatui::{
 
 use super::{
     Config, Output, Request, RunEnd, Start, Summary,
-    text::{Text, fmt_ns, line_text, printable, render_request},
+    text::{Text, fmt_ns, line_text, render_request, stream_name},
 };
 use crate::{
     clock::format_wall_clock,
@@ -413,9 +413,11 @@ impl State {
         } else if event.flags & REQ_F_RESET_SERVER != 0 {
             ("rst-s".to_string(), true)
         } else if http2 {
-            match grpc_status {
-                Some(code) => (code.to_string(), code != 0),
-                None => ("-".to_string(), false),
+            // As HTTP/1 below where there is no gRPC status to show.
+            match (grpc_status, request.what.and_then(|meta| meta.http_status)) {
+                (Some(code), _) => (code.to_string(), code != 0),
+                (None, Some(code)) => (code.to_string(), code >= 500),
+                (None, None) => ("-".to_string(), false),
             }
         } else {
             match event.status {
@@ -424,8 +426,8 @@ impl State {
             }
         };
         let what = if http2 {
-            match request.what.and_then(|meta| meta.path.as_deref()) {
-                Some(path) => printable(path),
+            match request.what.and_then(stream_name) {
+                Some(name) => name,
                 None => format!("HTTP/2 stream {} on :{}", event.stream_id, event.lport),
             }
         } else {

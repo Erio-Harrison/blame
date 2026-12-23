@@ -17,7 +17,7 @@ use crate::wire::{
 
 use crate::{
     hist::{Fine, Summary, fmt_opt, fmt_us},
-    proto::h2meta::Meta,
+    proto::h2meta::{Answer, Meta},
 };
 
 /// Paths summed up separately per service; the rest share one row. A gRPC
@@ -257,10 +257,10 @@ impl Stats {
         } else if event.flags & REQ_F_RESET_SERVER != 0 {
             self.reset_server += 1;
         } else if event.flags & REQ_F_HTTP2 != 0 {
-            match what.and_then(|meta| meta.grpc_status) {
-                Some(0) => self.ok += 1,
-                Some(_) => self.errors += 1,
-                None => self.status_unknown += 1,
+            match what.map_or(Answer::NotKnown, Meta::answer) {
+                Answer::Ok => self.ok += 1,
+                Answer::Error => self.errors += 1,
+                Answer::NotKnown => self.status_unknown += 1,
             }
         } else {
             // HTTP/1: 1xx to 3xx answered, 4xx and 5xx errors.
@@ -381,14 +381,20 @@ impl Methods {
     /// Count one finished request.
     pub fn add(&mut self, event: &RequestEvent, what: Option<&Meta>) {
         let cgroup = event.hdr.cgroup_id;
-        // An HTTP/2 path with ids in it is a route as an HTTP/1 one is; the
-        // others (every gRPC method) are used as they are, shared.
+        // An HTTP/2 request that is not gRPC is a route as an HTTP/1 one
+        // is: its method, and its path with the ids put together. A gRPC
+        // method (and a path that may be one) is used as it is, shared.
         let own: Option<Rc<str>> = if event.flags & REQ_F_HTTP2 == 0 {
             Some(route(event).into())
         } else {
-            what.and_then(|meta| meta.path.as_deref())
-                .filter(|path| path.split('/').any(is_id))
-                .map(|path| route_of(path, false).into())
+            what.and_then(|meta| {
+                let path = meta.path.as_deref()?;
+                let ids = path.split('/').any(is_id);
+                match meta.verb() {
+                    Some(verb) => Some(format!("{verb} {}", route_of(path, false)).into()),
+                    None => ids.then(|| route_of(path, false).into()),
+                }
+            })
         };
         let path = if own.is_some() {
             own.as_ref()
@@ -588,6 +594,7 @@ mod tests {
             path: Some(path.into()),
             trace: None,
             grpc_status: status,
+            ..Meta::default()
         }
     }
 
@@ -635,6 +642,31 @@ mod tests {
         assert_eq!(get.no_trace, 3);
         let post = &total[&(9, Method::Path("POST /order".into()))];
         assert_eq!((post.calls, post.status_unknown), (1, 1));
+    }
+
+    #[test]
+    fn http2_requests_that_are_not_grpc_are_summed_as_http1_ones_are() {
+        let plain = |path: &str, status: u16| Meta {
+            method: Some("GET".into()),
+            grpc: Some(false),
+            http_status: Some(status),
+            ..meta(path, None)
+        };
+        let mut methods = Methods::default();
+        methods.add(&call(9, 10, 0, 1), Some(&plain("/order/1", 200)));
+        methods.add(&call(9, 10, 0, 1), Some(&plain("/order/2", 404)));
+        methods.add(&http1("GET /order/3", 503), None);
+        // May be gRPC: its path alone, and 200 does not say how it went.
+        let unsure = Meta {
+            grpc: None,
+            ..plain("/order/4", 200)
+        };
+        methods.add(&call(9, 10, 0, 1), Some(&unsure));
+        let total = methods.total();
+        let get = &total[&(9, Method::Path("GET /order/{id}".into()))];
+        assert_eq!((get.calls, get.ok, get.errors), (3, 1, 2));
+        let bare = &total[&(9, Method::Path("/order/{id}".into()))];
+        assert_eq!((bare.calls, bare.status_unknown), (1, 1));
     }
 
     #[test]

@@ -1,5 +1,6 @@
-//! What an HTTP/2 request is: its path (for gRPC, the method), the trace it
-//! belongs to and the gRPC status it ended with.
+//! What an HTTP/2 request is: its method and path (for gRPC the path is the
+//! method called), the trace it belongs to and the status it ended with
+//! (`:status`, and for gRPC `grpc-status`).
 //!
 //! These are in the header blocks, compressed with HPACK against a table
 //! that both ends build up over the life of the connection. The kernel side
@@ -72,9 +73,59 @@ pub struct Meta {
     pub trace: Option<[u8; 32]>,
     /// `grpc-status`.
     pub grpc_status: Option<u32>,
+    /// `:method`.
+    pub method: Option<Rc<str>>,
+    /// Whether the request is gRPC (its `content-type` begins with
+    /// `application/grpc`). `None`: not known, when the request's header
+    /// block could not be read in full and what was read of it had no
+    /// `content-type`.
+    pub grpc: Option<bool>,
+    /// `:status` of the response (not of an interim 1xx one).
+    pub http_status: Option<u16>,
+}
+
+/// How a request was answered, as far as its statuses say.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Answer {
+    Ok,
+    Error,
+    NotKnown,
 }
 
 impl Meta {
+    /// The method to show before the path: that of a request known not to
+    /// be gRPC. A gRPC call is named by its path alone (its method is always
+    /// POST), and so is a request that may be one.
+    pub fn verb(&self) -> Option<&str> {
+        match self.grpc {
+            Some(false) => self.method.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// `GET /path`, or the path alone (see `verb`), as it is.
+    pub fn name(&self) -> Option<String> {
+        let path = self.path.as_deref()?;
+        Some(match self.verb() {
+            Some(verb) => format!("{verb} {path}"),
+            None => path.to_string(),
+        })
+    }
+
+    /// The `grpc-status` says where there is one. Without it a 4xx or 5xx
+    /// `:status` is an error whatever the request was; a lower one says the
+    /// request was answered well only if it is known not to be gRPC, whose
+    /// calls fail with `:status` 200.
+    pub fn answer(&self) -> Answer {
+        match (self.grpc_status, self.http_status, self.grpc) {
+            (Some(0), _, _) => Answer::Ok,
+            (Some(_), _, _) => Answer::Error,
+            (None, Some(400..), _) => Answer::Error,
+            (None, Some(_), Some(false)) => Answer::Ok,
+            _ => Answer::NotKnown,
+        }
+    }
+
     pub fn trace(&self) -> Option<&str> {
         self.trace
             .as_ref()
@@ -164,6 +215,22 @@ fn trace_id(traceparent: &[u8]) -> Option<[u8; 32]> {
 /// A trace or span id as the header spells it: hex digits, not all zero.
 fn valid_id(id: &[u8]) -> bool {
     id.iter().all(u8::is_ascii_hexdigit) && id.iter().any(|&b| b != b'0')
+}
+
+/// A method name: a token, and not longer than any in use.
+fn method(value: &[u8]) -> Option<&[u8]> {
+    let ok = (1..=24).contains(&value.len())
+        && value
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(b));
+    ok.then_some(value)
+}
+
+/// A status code: three digits.
+fn http_status(value: &[u8]) -> Option<u16> {
+    let ok = value.len() == 3 && value.iter().all(u8::is_ascii_digit);
+    ok.then(|| std::str::from_utf8(value).ok()?.parse().ok())
+        .flatten()
 }
 
 /// One string per path: services have a handful of methods and call them
@@ -268,9 +335,25 @@ impl H2Meta {
         let ends = tx && dir.block_ends_stream;
         let meta = conn.streams.entry(sid).or_default();
         let paths = &mut self.paths;
+        // The block is a request's first: it has the method.
+        let mut first = false;
         let decoded = dir
             .decoder
             .decode(&dir.block, |name, value| match (tx, name) {
+                (false, b":method") => {
+                    first = true;
+                    meta.method = method(value).map(|_| shared_path(paths, value));
+                }
+                (false, b"content-type") => {
+                    meta.grpc = Some(value.starts_with(b"application/grpc"));
+                }
+                // The response's own: an interim one (100, 103) is followed
+                // by it.
+                (true, b":status") => {
+                    if let Some(status) = http_status(value).filter(|s| *s >= 200) {
+                        meta.http_status = Some(status);
+                    }
+                }
                 // Without its query, as the kernel side leaves an HTTP/1
                 // path: a query is not which method was called (each one
                 // was a row of its own) and is not for showing (tokens).
@@ -284,6 +367,11 @@ impl H2Meta {
                 }
                 _ => {}
             });
+        // All of a request's first block was read and it has no
+        // content-type: not gRPC.
+        if matches!(decoded, Ok(true)) && first && meta.grpc.is_none() {
+            meta.grpc = Some(false);
+        }
         if decoded.is_err() {
             // What the block said before it broke is not to be trusted
             // either, nor the table after it: start over from the next block.
@@ -471,6 +559,7 @@ mod tests {
             let block = client.encode(vec![
                 (&b":method"[..], &b"POST"[..]),
                 (&b":path"[..], &b"/x.S/U"[..]),
+                (&b"content-type"[..], &b"application/grpc+proto"[..]),
                 (
                     &b"traceparent"[..],
                     &b"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"[..],
@@ -515,6 +604,9 @@ mod tests {
                 path: Some("/x.S/U".into()),
                 trace: Some(*b"4bf92f3577b34da6a3ce929d0e0e4736"),
                 grpc_status: Some(5),
+                method: Some("POST".into()),
+                grpc: Some(true),
+                http_status: None,
             })
         );
         // The other stream has not ended: what its request said.
@@ -690,6 +782,99 @@ mod tests {
             &again,
         );
         assert_eq!(meta.take(1, 11).and_then(|m| m.path), Some("/b".into()));
+    }
+
+    /// One request and its response on a connection followed from its start.
+    fn answered(request: &[(&str, &str)], responses: &[&[(&str, &str)]]) -> Meta {
+        let mut client = TestEncoder::new();
+        let mut server = TestEncoder::new();
+        let mut meta = H2Meta::default();
+        meta.on_headers(
+            &head(1, 0, 1, false, FLAG_END_HEADERS, WHOLE, 0),
+            &client.encode(request),
+        );
+        for (seq, response) in responses.iter().enumerate() {
+            meta.on_headers(
+                &head(1, seq as u32, 1, true, FLAG_END_HEADERS, WHOLE, 0),
+                &server.encode(response),
+            );
+        }
+        meta.take(1, 1).unwrap()
+    }
+
+    #[test]
+    fn a_request_that_is_not_grpc_has_its_method_and_the_response_s_status() {
+        let get = [(":method", "GET"), (":path", "/users/7?full=1")];
+        let got = answered(
+            &get,
+            &[&[(":status", "404"), ("content-type", "text/plain")]],
+        );
+        assert_eq!(got.name().as_deref(), Some("GET /users/7"));
+        assert_eq!((got.http_status, got.answer()), (Some(404), Answer::Error));
+        // An interim response is not the answer; a method the static table
+        // does not have is spelled out.
+        let put = [
+            (":method", "PUT"),
+            (":path", "/users/7"),
+            ("content-type", "application/json"),
+        ];
+        let got = answered(&put, &[&[(":status", "103")], &[(":status", "201")]]);
+        assert_eq!(got.name().as_deref(), Some("PUT /users/7"));
+        assert_eq!((got.http_status, got.answer()), (Some(201), Answer::Ok));
+        // Not a method, not a status: not taken.
+        let odd = [(":method", "GE T"), (":path", "/x")];
+        let got = answered(&odd, &[&[(":status", "20")]]);
+        assert_eq!(got.name().as_deref(), Some("/x"));
+        assert_eq!((got.http_status, got.answer()), (None, Answer::NotKnown));
+    }
+
+    #[test]
+    fn a_grpc_call_is_named_by_its_path_and_judged_by_its_grpc_status() {
+        let call = [
+            (":method", "POST"),
+            (":path", "/x.S/U"),
+            ("content-type", "application/grpc"),
+        ];
+        // Failed with :status 200, as gRPC calls do.
+        let got = answered(&call, &[&[(":status", "200")], &[("grpc-status", "13")]]);
+        assert_eq!(got.name().as_deref(), Some("/x.S/U"));
+        assert_eq!(got.answer(), Answer::Error);
+        // 200 alone does not say it went well; a 503 from in front does say
+        // it did not.
+        assert_eq!(
+            answered(&call, &[&[(":status", "200")]]).answer(),
+            Answer::NotKnown
+        );
+        assert_eq!(
+            answered(&call, &[&[(":status", "503")]]).answer(),
+            Answer::Error
+        );
+    }
+
+    #[test]
+    fn a_request_that_may_be_grpc_is_not_given_a_method_nor_called_answered_well() {
+        let mut client = TestEncoder::new();
+        let mut server = TestEncoder::new();
+        let mut meta = H2Meta::default();
+        // Before the agent: the content-type is in the client's table.
+        client.encode(&[(":path", "/x.S/U"), ("content-type", "application/grpc")]);
+        let block = client.encode(&[
+            (":method", "POST"),
+            (":path", "/x.S/V"),
+            ("content-type", "application/grpc"),
+        ]);
+        meta.on_headers(
+            &head(1, 0, 3, false, FLAG_END_HEADERS, H2H_FRAME_START, 0),
+            &block,
+        );
+        meta.on_headers(
+            &head(1, 0, 3, true, FLAG_END_HEADERS, WHOLE, 0),
+            &server.encode(&[(":status", "200")]),
+        );
+        let got = meta.take(1, 3).unwrap();
+        assert_eq!((got.method.as_deref(), got.grpc), (Some("POST"), None));
+        assert_eq!(got.name().as_deref(), Some("/x.S/V"));
+        assert_eq!(got.answer(), Answer::NotKnown);
     }
 
     #[test]

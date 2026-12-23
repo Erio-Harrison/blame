@@ -315,15 +315,16 @@ pub fn call(
     }
     if http2 {
         fields.insert("stream".into(), json!(event.stream_id));
-        fields.insert(
-            "method".into(),
-            json!(what.and_then(|meta| meta.path.as_deref())),
-        );
+        fields.insert("method".into(), json!(what.and_then(Meta::name)));
         fields.insert("trace_id".into(), json!(what.and_then(Meta::trace)));
         if answered {
             fields.insert(
                 "grpc_status".into(),
                 json!(what.and_then(|meta| meta.grpc_status)),
+            );
+            fields.insert(
+                "http_status".into(),
+                json!(what.and_then(|meta| meta.http_status)),
             );
         }
     } else {
@@ -563,11 +564,11 @@ pub fn fields() -> Value {
                 "time.waited_to_run_ns": "Only with `--where`: of the waits of the request's goroutine or task, what came after it was woken (Go: made runnable), until it ran again, and, waiting for a tokio timer, after the timer was due until the runtime fired it: it waited for a thread of its runtime, whatever it had waited for before. In none of `waited_at` and `waited_elsewhere_ns`. Long where the runtime's threads are all busy or blocked (a tokio worker in a blocking call, more runnable goroutines than GOMAXPROCS lets run).",
                 "kernel": "What the kernel side recorded, to join a call with other data: {req_id, start_boot_ns, end_boot_ns, ready_boot_ns (CLOCK_BOOTTIME; ready: when the request's bytes arrived, 0 if not seen), tid (the thread that read the first byte), last_tid (the one that wrote the last), cgroup_id, conn (the connection's number for this run), flags (bits: http2 4, reset by client 8, by server 16), status (the response status as read, http2 too), unit_kind and unit_id (the first unit bound: 1 thread, 2 the runtime's own code, 3 goroutine, 5 tokio task), observed_ns and retro_ns (of the time, what was followed as it happened and what was put together afterwards; both 0: nothing was followed)}.",
                 "stream": "http2: the stream id on its connection.",
-                "method": "http2: the request's :path; for gRPC `/package.Service/Method`. null: not known. On a connection older than the agent the header blocks cannot be decoded; the method then comes from the process itself where it is read there (see `process.note`: grpc-go, and tonic with symbols), else once the client spells it out again.",
+                "method": "http2: what was asked for. A gRPC call: its :path, `/package.Service/Method`. Any other request: its method and :path without the query, `GET /order/17`, as `request` is for http1. A request that may be gRPC (on a connection older than the agent, when its content-type could not be read) has the path alone. null: not known. On a connection older than the agent the header blocks cannot be decoded; the method then comes from the process itself where it is read there (see `process.note`: grpc-go, and tonic with symbols), else once the client spells it out again.",
                 "trace_id": "The trace id of the request's W3C `traceparent` header: the 32 hex digits after the two of the version, where the value is laid out so (`vv-<32 hex>-...`), not all zero; otherwise not taken. null: the request had none, or it is not known. http1: read from the request's headers as they arrive. http2: on a connection older than the agent only a process whose headers are read (see `process.note`) gives it, and not for a request whose headers were read before the agent was attached.",
                 "grpc_status": "http2, answered calls: the `grpc-status` the server sent. null: none was sent (not gRPC) or it is not known (on a connection older than the agent, only where the process's headers are read: see `trace_id`; with tonic, only for a call whose handler is followed: not for one whose handler task was spawned before the agent had found where such tasks keep their stream id, in its first calls, which has no `time` either). Absent for calls that were reset.",
                 "request": "http1: method and path, without the query string, up to 64 bytes.",
-                "http_status": "http1: the response status. null: not seen.",
+                "http_status": "The response status. http1: null when not seen. http2: the `:status` of answered calls (of the response itself, not an interim 1xx); null: not known (on a connection older than the agent a status the server sent before may not be readable). Absent for http2 calls that were reset.",
                 "downstream": "http1, only if downstream calls were seen to be the request's: {calls, wait_ns (first write to last read), first_byte_ns, transfer_ns}. A call is the request's when its own thread, goroutine or task wrote it, or woke the one that did (net/http's and hyper's pooled clients, where the connection has a goroutine or task of its own; needs `why goroutines park` / `why tasks wait` followed, see `process.note`). Not seen so: a call written by a tokio task that was woken for it while it was still running (frequent under load: the count is then short, never another request's), and one whose connection carried another request's call at the same time (`req_down_mixed` in `health`). The time itself is in `time` either way.",
                 "spawned": "Only if the request spawned goroutines or tasks (the units bound to it spawned them while they were; what those spawned counts too): {count, on_cpu_ns, on_cpu_reclaim_ns, runq_ns, blocked_downstream_ns, blocked_client_ns, blocked_disk_ns, blocked_memory_ns, blocked_file_service_ns, blocked_file_service_lock_ns, blocked_other_ns}, as in `time` but for them. Not part of `time`: they run side by side with the handler and with each other, so the sum can exceed `duration_ns`. Their time after the request ended is not counted. tokio's `spawn_blocking` closures (and so `tokio::fs` calls) count as spawned tasks. In a process attributed by thread that opens OpenMP parallel regions (GNU libgomp) for a request, the threads of the team that take up the regions' work count here too: `count` is the pieces of work they took up (a thread takes one per region), their time is from the start of a piece to its end, and `runq_ns` also has what a thread waited for a CPU, woken for a region, before it got to its piece. What a team's threads do between pieces (spinning for the next region) is not counted.",
             },
@@ -589,12 +590,12 @@ pub fn fields() -> Value {
                 "window_s": "As in `service`.",
                 "over_ns": "As in `service`.",
                 "service": "As in `call.service`.",
-                "method": "HTTP/2: as in `call.method`. HTTP/1: the request line's method and path with ids put together: a path segment of digits only, a UUID, or 16 or more hex digits becomes `{id}` (`GET /order/{id}`); nothing else is changed; `...` at the end: the line was longer than the agent keeps. null when `method_group` says why.",
+                "method": "A gRPC call: as in `call.method`. Any other request, HTTP/1 or HTTP/2: its method and path with ids put together: a path segment of digits only, a UUID, or 16 or more hex digits becomes `{id}` (`GET /order/{id}`); nothing else is changed; `...` at the end: the line was longer than the agent keeps. null when `method_group` says why.",
                 "method_group": "null for a row about one path. `path_not_known`: the requests whose path could not be decoded, together. `other_paths`: paths beyond the 256 kept apart per service, together.",
                 "calls": "Requests that ended: answered or reset. Those the agent was told of: all of them unless records were lost on the way (`health.lost.ringbuf_full`), when `service.requests`, which the kernel side counts, has the ones this is short of.",
-                "ok": "Answered with gRPC status 0; HTTP/1: with a 1xx to 3xx status.",
-                "errors": "Answered with another gRPC status; HTTP/1: with a 4xx or 5xx status.",
-                "status_not_known": "Answered, status not known (see `call.grpc_status`; HTTP/1: no status line seen).",
+                "ok": "Answered with gRPC status 0; not gRPC, HTTP/1 or HTTP/2: with a 1xx to 3xx status.",
+                "errors": "Answered with another gRPC status, or with a 4xx or 5xx status (HTTP/2: where no gRPC status was sent).",
+                "status_not_known": "Answered, status not known: HTTP/1, no status line seen; HTTP/2, neither status read, or a status below 400 without a gRPC status on a request not known not to be gRPC (a gRPC call fails with `:status` 200). See `call.grpc_status`, `call.http_status`.",
                 "reset_by_client": "As in `call.outcome`.",
                 "reset_by_server": "As in `call.outcome`.",
                 "without_trace_id": "Requests whose trace id is not known (see `call.trace_id`).",
@@ -702,6 +703,7 @@ mod tests {
             path: Some("/order.Orders/Create".into()),
             trace: None,
             grpc_status: Some(5),
+            ..Meta::default()
         };
         let call = call(
             &e,

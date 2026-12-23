@@ -399,6 +399,16 @@ pub(super) fn printable(text: &str) -> String {
         .collect()
 }
 
+/// What an HTTP/2 request is, on one line: `GET /path` when it is known
+/// not to be gRPC, else its path.
+pub(super) fn stream_name(meta: &Meta) -> Option<String> {
+    let path = printable(meta.path.as_deref()?);
+    Some(match meta.verb() {
+        Some(verb) => format!("{} {path}", printable(verb)),
+        None => path,
+    })
+}
+
 /// An HTTP/2 stream for a person.
 ///
 /// What it is comes from its header blocks, when the connection's could be
@@ -413,12 +423,22 @@ fn render_stream(
     label: &str,
     wall_offset: i128,
 ) -> String {
-    let name = match what.and_then(|meta| meta.path.as_deref()) {
-        Some(path) => printable(path),
+    let name = match what.and_then(stream_name) {
+        Some(name) => name,
         None => format!("HTTP/2 stream {} on :{}", event.stream_id, event.lport),
     };
+    let reset = event.flags & (REQ_F_RESET_CLIENT | REQ_F_RESET_SERVER) != 0;
+    let http_status = what.and_then(|meta| meta.http_status).filter(|_| !reset);
+    // A request known not to be gRPC is laid out as an HTTP/1 one is, its
+    // status before it.
+    let plain = what.is_some_and(|meta| meta.verb().is_some());
+    let before = match (plain, http_status) {
+        (false, _) => String::new(),
+        (true, Some(status)) => format!("{status}  "),
+        (true, None) => "-  ".to_string(),
+    };
     let mut first = format!(
-        "  {}  {}  {name}",
+        "  {}  {}  {before}{name}",
         format_wall_clock(event.hdr.ts_boot_ns, wall_offset),
         fmt_ns(b.latency_ns),
     );
@@ -430,6 +450,9 @@ fn render_stream(
         first += "  reset by server";
     } else if let Some(status) = what.and_then(|meta| meta.grpc_status) {
         first += &format!("  grpc_status={status}");
+    } else if let Some(status) = http_status.filter(|_| !plain) {
+        // No gRPC status came: what was sent instead (a 503 from in front).
+        first += &format!("  http_status={status}");
     }
     first += &format!("  {label}  pid={}", event.hdr.pid);
     let followed = event.observed_ns > 0;
@@ -553,6 +576,7 @@ mod tests {
             path: Some("/order.Orders/Create new".into()),
             trace: Some(*b"4bf92f3577b34da6a3ce929d0e0e4736"),
             grpc_status: Some(5),
+            ..Meta::default()
         };
         let out = render_request(&e, Some(&what), "shop.service", 0);
         let lines: Vec<&str> = out.lines().collect();
@@ -567,6 +591,32 @@ mod tests {
     }
 
     #[test]
+    fn an_http2_request_that_is_not_grpc_is_shown_as_an_http1_one_is() {
+        let mut e = event("");
+        e.flags = REQ_F_HTTP2;
+        e.stream_id = 41;
+        e.status = 0;
+        let mut what = Meta {
+            path: Some("/order/7".into()),
+            method: Some("GET".into()),
+            grpc: Some(false),
+            http_status: Some(404),
+            ..Meta::default()
+        };
+        let first = |what: &Meta| {
+            let out = render_request(&e, Some(what), "shop.service", 0);
+            out.lines().next().unwrap().to_string()
+        };
+        assert!(first(&what).contains("500.0ms  404  GET /order/7  shop.service  pid=812"));
+        what.http_status = None;
+        assert!(first(&what).contains("500.0ms  -  GET /order/7  shop.service"));
+        // May be gRPC: its path, and the status it was sent in place of one.
+        what.grpc = None;
+        what.http_status = Some(503);
+        assert!(first(&what).contains("500.0ms  /order/7  http_status=503  shop.service"));
+    }
+
+    #[test]
     fn a_call_that_was_reset_says_by_whom_and_gives_no_status() {
         let mut e = event("");
         e.flags = REQ_F_HTTP2 | REQ_F_RESET_CLIENT;
@@ -577,6 +627,7 @@ mod tests {
             trace: None,
             // The stream's trailers never came; whatever is here is not shown.
             grpc_status: Some(0),
+            ..Meta::default()
         };
         let out = render_request(&e, Some(&what), "shop.service", 0);
         assert!(
