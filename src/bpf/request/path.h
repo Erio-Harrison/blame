@@ -77,7 +77,24 @@ struct unit_path {
 	u8 park_why;
 	/* It read rd_sk since it last left its thread to wait. */
 	u8 rd_run;
-	u8 _pad[3];
+	/*
+	 * It was waiting when the runtime's thread woke it for data that had
+	 * come on a socket meanwhile (data_clip: when), and has not left its
+	 * thread since.
+	 */
+	u8 io_data;
+	u8 _pad[2];
+	/*
+	 * What its wake goes back to, until it leaves its thread to wait again:
+	 * data that came at ans_ns on the socket ans_sk, read by the unit the
+	 * runtime's thread woke for it, which woke this one or the one that did
+	 * (0: none known). For the request whose call is out on that socket
+	 * (req_state.call_sk), the wait of what is woken from here on was for
+	 * that answer (path_takeover). In the unit woken for the data itself
+	 * (io_data), ans_ns alone: the socket is the one it reads (rd_sk).
+	 */
+	u64 ans_sk;
+	u64 ans_ns;
 	/* The stretches it was stopped so, the latest PATH_GCS (to 0: none). */
 	u64 gfrom[PATH_GCS];
 	u64 gto[PATH_GCS];
@@ -457,9 +474,21 @@ static __always_inline void path_park(const struct unit_key *unit, u64 now, u64 
 	p->for_req = p->for_next;
 	p->for_next = 0;
 	p->rd_run = 0;
+	p->io_data = 0;
+	p->ans_sk = 0;
+	p->ans_ns = 0;
 	p->park_ns = now;
 	p->woken_ns = 0;
-	p->parked_sk = sk;
+	/*
+	 * A run that used no socket, of a unit whose runtime does not say what
+	 * it waits for: the one it used before stands. tokio asks a socket once
+	 * and stays registered on it, so the task that owns a connection, woken
+	 * to pass something on that needs no write, still waits for that
+	 * connection's data when it leaves again. A guess as before: taken only
+	 * if data arrived on it after this wait began.
+	 */
+	if (sk || !guess || !p->sk_guess)
+		p->parked_sk = sk;
 	p->sk_guess = guess;
 	p->data_clip = 0;
 }
@@ -692,6 +721,30 @@ static __noinline int tl_credit(const struct unit_key *unit, u32 kind, u64 start
 }
 
 /*
+ * Data came at `at` on the socket `sk`, and the wake of `wakee`, waiting
+ * since `t0`, goes back to it. If the request `wakee` is bound to has its
+ * latest call out on that socket (written by its own unit or by one that
+ * worked for it, http1.h: on_down_write), how long it waited for the answer:
+ * from the later of `t0` and the call's last write (`*from`) to `at`.
+ */
+static __noinline u64 path_answer(const struct unit_key *wakee, u64 sk, u64 at, u64 *from, u64 t0)
+{
+	struct binding *b = bpf_map_lookup_elem(&UNIT_BINDING, wakee);
+	struct req_state *req = b && b->req_id ? bpf_map_lookup_elem(&REQ_TABLE, &b->req_id) : NULL;
+	struct conn *c;
+
+	if (!req || req->call_sk != sk || !req->call_ns)
+		return 0;
+	c = bpf_map_lookup_elem(&REQ_CONNS, &sk);
+	if (!c || c->cls != CONN_DOWN)
+		return 0;
+	if (req->call_ns > t0)
+		t0 = req->call_ns;
+	*from = t0;
+	return at > t0 ? at - t0 : 0;
+}
+
+/*
  * `wakee` is woken at `now` after waiting since p->park_ns: what the thread
  * passing the wake on (current) and the unit `waker` it runs (kind 0: none)
  * waited for in that time, by kind and by their timelines, is what the wakee
@@ -706,7 +759,7 @@ static __noinline int path_takeover(struct unit_path *p, const struct unit_key *
 	struct carrier *self = bpf_task_storage_get(&REQ_CARRIER, bpf_get_current_task_btf(), 0, 0);
 	struct unit_path *w = waker && waker->kind ? path_of(waker, false) : NULL;
 	struct tl_ask ask = {};
-	u64 t0, left;
+	u64 t0, left, answer = 0, afrom = 0;
 
 	if (!p || !wakee)
 		return 0;
@@ -725,6 +778,28 @@ static __noinline int path_takeover(struct unit_path *p, const struct unit_key *
 	left = now - t0;
 	p->dfrom = t0;
 	p->dto = now;
+	/*
+	 * What the wake goes back to: the waker was itself waiting when data
+	 * came on a socket, was woken for it by the runtime's thread and has
+	 * read that socket since; or it was woken by one that had. If the
+	 * wakee's request has a call out on that socket, the wakee waited for
+	 * its answer from when the call was last written to when the data was
+	 * there, whatever else the waker waited for meanwhile: the task that
+	 * owns an HTTP/2 client connection is woken for every call to send as
+	 * well as for every answer, and of its waits only those an answer
+	 * ended are on its timeline, with what the senders had waited for
+	 * (their clients) taken over at the others. Not from before the call
+	 * was written: what the waker did before it called out (computing, a
+	 * lock, a timer) was no wait for the answer.
+	 */
+	if (w) {
+		u64 sk = w->io_data && w->rd_run && w->rd_sk ? w->rd_sk : w->ans_sk;
+
+		p->ans_sk = sk;
+		p->ans_ns = w->ans_ns;
+		if (sk)
+			answer = path_answer(wakee, sk, w->ans_ns, &afrom, t0);
+	}
 #pragma unroll
 	for (int k = 0; k < TL_KINDS; k++) {
 		bool thr = self && self->self_tid && self->tl_last[k] > t0;
@@ -734,16 +809,20 @@ static __noinline int path_takeover(struct unit_path *p, const struct unit_key *
 		 * blocking pool), by what the thread it is on noted of it.
 		 */
 		bool unit = waker && waker->kind && ((w && w->tl_last[k] > t0) || (self && self->utl_last > t0));
-		u64 d, from;
+		u64 d = 0, from = now;
 
-		if (!thr && !unit)
-			continue;
-		ask.kind = k;
-		ask.has_thr = thr;
-		ask.has_unit = unit;
-		tl_window(&ask);
-		d = ask.d;
-		from = ask.from;
+		if (thr || unit) {
+			ask.kind = k;
+			ask.has_thr = thr;
+			ask.has_unit = unit;
+			tl_window(&ask);
+			d = ask.d;
+			from = ask.from;
+		}
+		if (k == TL_DOWN && answer > d) {
+			d = answer;
+			from = afrom;
+		}
 		if (d > left)
 			d = left;
 		if (!d)
@@ -754,6 +833,12 @@ static __noinline int path_takeover(struct unit_path *p, const struct unit_key *
 		/* From where what was counted began: what is passed on is cut by less. */
 		tl_credit_here(wakee, k, from < now ? from : t0, now, d);
 	}
+	/*
+	 * Nobody asks for what this returns, the compiler knows it, and leaves
+	 * in the register whatever was there last: an address on the stack on
+	 * some paths, which the verifier does not let a function return.
+	 */
+	asm volatile("r0 = 0" ::: "r0");
 	return 0;
 }
 
@@ -790,6 +875,13 @@ static __always_inline struct unit_path *path_wake(const struct unit_key *wakee,
 			p->n = 0;
 	} else if (cr) {
 		path_from_thread(p, cr, p->park_ns, now);
+		/*
+		 * As it was at the wake: what it reads may raise data_clip to a
+		 * later arrival, which what it wakes first did not wait for.
+		 */
+		p->io_data = p->data_clip != 0;
+		p->ans_sk = 0;
+		p->ans_ns = p->data_clip;
 	} else {
 		p->n = 0;
 	}

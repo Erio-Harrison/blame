@@ -44,7 +44,9 @@ worker, a blocking pool or a helper reads or flushes the disk for it, also
 through a lock the reader held and when it is queued behind other requests'
 work), an answer on a connection the process called out on (`waker_down`: a
 handler waiting on a channel for a pooled HTTP client, a raft round to the
-peers), a timer (`waker_sleep`: a task that waits out a timeout), the client
+peers; where all requests share one connection, as with hyper's HTTP/2 client
+and tonic's channel, from when the request's own call was written to when
+the answer's data was there), a timer (`waker_sleep`: a task that waits out a timeout), the client
 to send (`waker_client`). Each is a lower bound. For Go this costs
 some 10-13% of throughput on light requests.
 

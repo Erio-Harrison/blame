@@ -301,6 +301,13 @@ struct req_state {
 	u64 down_service_ns;
 	u64 down_transfer_ns;
 	u64 down_calls;
+	/*
+	 * Its latest call out: the downstream socket last written for it, and
+	 * when that write began (0: none). A request with calls out on two
+	 * sockets at once has only the later one here.
+	 */
+	u64 call_sk;
+	u64 call_ns;
 	char line[REQ_LINE_LEN];
 	/* HTTP/2: the connection (conn.ref.id), as header events name it. */
 	u64 conn;

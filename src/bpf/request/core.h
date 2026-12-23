@@ -20,7 +20,15 @@ static __always_inline u64 req_start(struct conn *c, struct carrier *cr, u64 now
 
 	if (!req)
 		return 0;
-	__builtin_memset(req, 0, sizeof(*req));
+	/*
+	 * In two halves: the compiler writes out a clearing of up to 1024 bytes
+	 * and calls a function for more, which a BPF program has none of.
+	 */
+	_Static_assert(sizeof(*req) > 1024 && sizeof(*req) <= 2048, "req_state is cleared in two halves");
+	__builtin_memset(req, 0, 1024);
+	/* Kept apart, or it makes one of the two again. */
+	asm volatile("");
+	__builtin_memset((char *)req + 1024, 0, sizeof(*req) - 1024);
 	req->start_ns = now;
 	req->ready_ns = ready;
 	req->cgroup_id = bpf_get_current_cgroup_id();
