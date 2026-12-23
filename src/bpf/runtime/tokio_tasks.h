@@ -542,6 +542,69 @@ int up_tokio_wake(struct pt_regs *ctx)
 			p = path_wake(&unit, NULL, cr, now);
 		else if (!cr->drv && cr->unit.kind == UNIT_TOKIO_TASK && cr->unit.id)
 			p = path_wake(&unit, &cr->unit, NULL, now);
+/*
+ * A place a task leaves its waker at for whoever has something for it: the
+ * AtomicWaker of a channel (tokio's own, and those of the `atomic-waker` and
+ * `futures` crates, all of one shape), by its address -> the task that last
+ * registered there.
+ */
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, 16384);
+	__type(key, struct transport_key);
+	__type(value, u64);
+} TOKIO_LISTENERS SEC(".maps");
+
+/*
+ * AtomicWaker::register(&self, waker) / register_by_ref: the task this thread
+ * polls found the channel empty and says where it is to be woken.
+ */
+SEC("uprobe")
+int up_tokio_aw_register(struct pt_regs *ctx)
+{
+	struct carrier *cr = carrier_of_current(false);
+	struct transport_key key = {};
+	u64 id;
+
+	if (!cr || !(cr->rt.flags & PROC_F_PARK) || cr->drv || cr->unit.kind != UNIT_TOKIO_TASK ||
+	    !cr->unit.id)
+		return 0;
+	key.addr = c_arg(ctx, 0);
+	key.tgid = cr->unit.tgid;
+	id = cr->unit.id;
+	bpf_map_update_elem(&TOKIO_LISTENERS, &key, &id, BPF_ANY);
+	return 0;
+}
+
+/*
+ * AtomicWaker::wake(&self): a task has put something into the channel, for
+ * the task that listens there. The waker itself is there only if that task
+ * is waiting: one that is awake already (woken for an earlier message, or
+ * running) takes this message without being woken, and nothing is scheduled
+ * for it (up_tokio_wake). So whose work the listener does next is noted
+ * here, by the channel, whether a wake follows or not.
+ */
+SEC("uprobe")
+int up_tokio_aw_wake(struct pt_regs *ctx)
+{
+	struct carrier *cr = carrier_of_current(false);
+	struct transport_key key = {};
+	struct unit_key unit;
+	u64 *id;
+
+	if (!cr || !(cr->rt.flags & PROC_F_PARK) || cr->drv || cr->unit.kind != UNIT_TOKIO_TASK ||
+	    !cr->unit.id)
+		return 0;
+	key.addr = c_arg(ctx, 0);
+	key.tgid = cr->unit.tgid;
+	id = bpf_map_lookup_elem(&TOKIO_LISTENERS, &key);
+	if (!id || *id == cr->unit.id)
+		return 0;
+	unit = tokio_task(cr->unit.tgid, *id);
+	path_woken_for(path_of(&unit, false), cr, &unit);
+	return 0;
+}
+
 		else
 			p = path_wake(&unit, NULL, NULL, now);
 		/*

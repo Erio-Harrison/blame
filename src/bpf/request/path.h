@@ -40,6 +40,11 @@
 /* The waits for the garbage collector a path keeps (the latest). */
 #define PATH_GCS 3
 
+/* How many requests a unit is known to work for in one run. */
+#define FOR_MAX 16
+/* How far the way from a unit to the one that writes is followed (unit_path.via). */
+#define FOR_HOPS 3
+
 struct unit_path {
 	u64 from[PATH_IVLS];
 	u64 to[PATH_IVLS];
@@ -83,7 +88,9 @@ struct unit_path {
 	 * thread since.
 	 */
 	u8 io_data;
-	u8 _pad[2];
+	/* It has requests it works for (UNIT_FOR), or had. */
+	u8 has_for;
+	u8 _pad[1];
 	/*
 	 * What its wake goes back to, until it leaves its thread to wait again:
 	 * data that came at ans_ns on the socket ans_sk, read by the unit the
@@ -95,6 +102,22 @@ struct unit_path {
 	 */
 	u64 ans_sk;
 	u64 ans_ns;
+	/* When what it last read from rd_sk had arrived. */
+	u64 rd_at;
+	/*
+	 * The socket the process calls out on that it last wrote on while it
+	 * worked for others, and when (0: none): what it is handed may be in
+	 * what it has written already (path_woken_for).
+	 */
+	u64 wr_sk;
+	u64 wr_ns;
+	/*
+	 * Where the work it is handed goes on to: the unit it last handed
+	 * work to that writes on such a socket or hands on to one that does
+	 * (0: none known), and in how many hands from here (path_woken_for).
+	 */
+	u64 via;
+	u8 hops;
 	/* The stretches it was stopped so, the latest PATH_GCS (to 0: none). */
 	u64 gfrom[PATH_GCS];
 	u64 gto[PATH_GCS];
@@ -114,16 +137,38 @@ struct unit_path {
 	 * it may go on on another thread before it acts on what it read.
 	 */
 	u64 rd_sk;
-	/*
-	 * The request the unit that woke it worked for (0: none, or no unit woke
-	 * it), until it leaves its thread to wait again: what it does meanwhile
-	 * on a connection the process calls out on is that request's call
-	 * (works_for). for_next: woken so while it ran, which is for its next
-	 * run.
-	 */
-	u64 for_req;
-	u64 for_next;
 };
+
+/*
+ * The requests the units that woke a unit worked for, the latest first (0:
+ * no more), until it leaves its thread to wait again: what it does meanwhile
+ * on a connection the process calls out on is their call (works_for,
+ * call_mark). More than one: the task that owns a connection all requests
+ * share is woken by several before it runs, and writes the calls of all of
+ * them in that run; with more than FOR_MAX the earliest are forgotten, and
+ * their waits are told as before (by what the units that passed the wake on
+ * waited for). `next`: woken so while it ran, which is for its next run too.
+ * Kept apart from the path: few units work for others.
+ */
+struct unit_for {
+	u64 cur[FOR_MAX];
+	u64 next[FOR_MAX];
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, 4096);
+	__type(key, struct unit_key);
+	__type(value, struct unit_for);
+} UNIT_FOR SEC(".maps");
+
+/* All zeroes, never written: what a new one starts as. */
+struct {
+	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, u32);
+	__type(value, struct unit_for);
+} UNIT_FOR_ZERO SEC(".maps");
 
 /*
  * A thread's or a unit's waits of one kind over time (enum tl_kind;
@@ -254,46 +299,244 @@ static __noinline u64 works_for(struct carrier *cr)
 		return cr->req_id;
 	id = 0;
 	if (unit_moves(&cr->unit)) {
-		struct unit_path *p = path_of(&cr->unit, false);
+		struct unit_for *f = bpf_map_lookup_elem(&UNIT_FOR, &cr->unit);
 
-		id = p ? p->for_req : 0;
+		id = f ? f->cur[0] : 0;
 	}
 	return id ? id : cr->req_id;
 }
 
-/*
- * `p`'s unit was woken by the unit on `cr`'s thread: whose work it does when
- * it runs next. The latest such wake says, also one that comes after the
- * runtime's own (for a socket, a timer), which says nothing; one that finds
- * it running is for its run after this one.
- */
-static __always_inline void path_woken_for(struct unit_path *p, struct carrier *cr, const struct unit_key *wakee)
+/* `id` is one of `set`, and its latest. */
+static __always_inline void for_add(u64 *set, u64 id)
 {
-	struct binding *b;
+	u64 put = id;
+
+	for (u32 i = 0; i < FOR_MAX; i++) {
+		u64 was = set[i];
+
+		set[i] = put;
+		if (!was || was == id)
+			return;
+		put = was;
+	}
+}
+
+static __always_inline void for_drop(u64 *set, u64 id)
+{
+	bool found = false;
+
+	for (u32 i = 0; i < FOR_MAX; i++) {
+		if (set[i] == id)
+			found = true;
+		if (found)
+			set[i] = i + 1 < FOR_MAX ? set[i + 1] : 0;
+	}
+}
+
+/*
+ * The unit on `cr`'s thread writes on the socket `sk` the process calls out
+ * on, at `at`: the requests it works for have a call out there from now
+ * (req_state.call_sk; path_answer).
+ */
+static __noinline int call_mark(struct carrier *cr, u64 sk, u64 at)
+{
+	struct unit_for *f;
+	struct req_state *req;
 	u64 id;
 
-	if (!p || p->gc_park)
-		return;
-	id = works_for(cr);
-	if (!id)
-		return;
+	if (!cr)
+		return 0;
+	if (unit_moves(&cr->unit)) {
+		struct unit_path *p = bpf_map_lookup_elem(&UNIT_PATH, &cr->unit);
+
+		if (p && p->has_for) {
+			p->wr_sk = sk;
+			p->wr_ns = at;
+		}
+	}
+	f = !(cr->req_id && cr->source != SRC_SPAWN) && unit_moves(&cr->unit) ?
+		bpf_map_lookup_elem(&UNIT_FOR, &cr->unit) : NULL;
+	if (!f || !f->cur[0]) {
+		id = cr->req_id;
+		req = id ? bpf_map_lookup_elem(&REQ_TABLE, &id) : NULL;
+		if (req) {
+			req->call_sk = sk;
+			req->call_ns = at;
+		}
+		return 0;
+	}
+	for (u32 i = 0; i < FOR_MAX; i++) {
+		id = f->cur[i];
+		if (!id)
+			break;
+		req = bpf_map_lookup_elem(&REQ_TABLE, &id);
+		if (req) {
+			req->call_sk = sk;
+			req->call_ns = at;
+		}
+	}
+	return 0;
+}
+
+/* Whom `unit` works for, made if asked. */
+static __always_inline struct unit_for *for_of(const struct unit_key *unit, bool create)
+{
+	struct unit_for *f = bpf_map_lookup_elem(&UNIT_FOR, unit), *zero;
+	u32 z = 0;
+
+	if (f || !create)
+		return f;
+	zero = bpf_map_lookup_elem(&UNIT_FOR_ZERO, &z);
+	if (!zero)
+		return NULL;
+	bpf_map_update_elem(&UNIT_FOR, unit, zero, BPF_NOEXIST);
+	return bpf_map_lookup_elem(&UNIT_FOR, unit);
+}
+
+/* The request `id` has a call out from `p`'s unit's last write, unless a later one says otherwise. */
+static __always_inline void call_written(const struct unit_path *p, u64 id)
+{
+	struct req_state *req = bpf_map_lookup_elem(&REQ_TABLE, &id);
+
+	if (req && (req->call_sk != p->wr_sk || req->call_ns < p->wr_ns)) {
+		req->call_sk = p->wr_sk;
+		req->call_ns = p->wr_ns;
+	}
+}
+
+/*
+ * A request's own unit hands work to the unit `first`: the units that work
+ * goes on to from there, as far as the one that writes it out, work for the
+ * request `id` from now. Each of them is told only after the work was put
+ * where it finds it, and one that is awake is not told at all by some (a
+ * waker left with the receiver is taken by whoever hands over first, and
+ * nobody calls anything for the next): the work runs ahead of the word of
+ * it, and has as often been written when the word arrives.
+ */
+static __noinline int for_route(const struct unit_key *first, u64 id)
+{
+	struct unit_key unit;
+	struct unit_path *p;
+	struct unit_for *f;
+
+	if (!first || !id)
+		return 0;
+	unit = *first;
+	for (u32 h = 0; h < FOR_HOPS; h++) {
+		p = bpf_map_lookup_elem(&UNIT_PATH, &unit);
+		if (!p)
+			break;
+		if (h) {
+			f = for_of(&unit, true);
+			if (!f)
+				break;
+			p->has_for = 1;
+			for_add(f->cur, id);
+			if (!p->park_ns)
+				for_add(f->next, id);
+		}
+		if (p->wr_sk) {
+			call_written(p, id);
+			break;
+		}
+		if (!p->via)
+			break;
+		unit.id = p->via;
+	}
+	return 0;
+}
+
+/*
+ * `p`'s unit was woken by the unit on `cr`'s thread: whose work it does when
+ * it runs next, which is whose work the waker does, all of them. Such wakes
+ * add up until it has run, also ones that come after the runtime's own (for
+ * a socket, a timer), which says nothing; one that finds it running is for
+ * the rest of that run and for the one after.
+ */
+static __noinline int path_woken_for(struct unit_path *p, struct carrier *cr, const struct unit_key *wakee)
+{
+	struct unit_for *w = NULL, *f;
+	struct binding *b;
+	u64 own, one = 0;
+	bool back = false;
+
+	if (!p || !cr || !wakee || p->gc_park)
+		return 0;
+	if (cr->req_id && cr->source != SRC_SPAWN) {
+		one = cr->req_id;
+	} else {
+		if (unit_moves(&cr->unit))
+			w = bpf_map_lookup_elem(&UNIT_FOR, &cr->unit);
+		if (!w || !w->cur[0]) {
+			w = NULL;
+			one = cr->req_id;
+		}
+	}
+	if (!one && !w)
+		return 0;
 	/*
-	 * It wakes that request's own unit: the work is handed back, and what
-	 * it does next is not that request's (the next job off a channel,
-	 * taken without leaving its thread).
+	 * It wakes the own unit of a request it works for: that work is handed
+	 * back, and what it does next is not that request's (the next job off
+	 * a channel, taken without leaving its thread).
 	 */
 	b = cr->req_id ? NULL : bpf_map_lookup_elem(&UNIT_BINDING, wakee);
-	if (b && b->req_id == id && b->source != SRC_SPAWN) {
-		struct unit_path *w = path_of(&cr->unit, false);
+	own = b && b->source != SRC_SPAWN ? b->req_id : 0;
+	if (one == own && !w)
+		return 0;
+	f = for_of(wakee, true);
+	if (!f)
+		return 0;
+	p->has_for = 1;
+	for (u32 i = 0; i < FOR_MAX; i++) {
+		u64 id = w ? w->cur[i] : i ? 0 : one;
 
-		if (w)
-			w->for_req = w->for_next = 0;
-		return;
+		if (!id)
+			break;
+		if (id == own) {
+			back = true;
+			continue;
+		}
+		/*
+		 * Running: the wake is for what it has yet to pick up, in this
+		 * run (it takes jobs off a channel until there are none) or
+		 * the next.
+		 */
+		for_add(f->cur, id);
+		if (!p->park_ns)
+			for_add(f->next, id);
+		/*
+		 * It has written on a socket the process calls out on: the one
+		 * who hands over puts the work where the unit finds it and only
+		 * then says so, and a unit that was awake has as often taken and
+		 * written it by now (the word of it comes through every hand on
+		 * the way, each as late). The call is out from its last write,
+		 * unless it writes again with this request at hand (call_mark).
+		 */
+		if (p->wr_sk)
+			call_written(p, id);
 	}
-	if (p->park_ns)
-		p->for_req = id;
-	else
-		p->for_next = id;
+	if (back && w) {
+		for_drop(w->cur, own);
+		for_drop(w->next, own);
+	}
+	if (own)
+		return 0;
+	if (one && !w) {
+		for_route(wakee, one);
+	} else if (p->wr_sk || p->hops) {
+		/*
+		 * A unit that works for others hands on to one from which the
+		 * way to a writer is known: its own way, if none shorter is.
+		 */
+		struct unit_path *wp = bpf_map_lookup_elem(&UNIT_PATH, &cr->unit);
+		u8 hops = p->wr_sk ? 1 : p->hops + 1;
+
+		if (wp && !wp->wr_sk && hops < FOR_HOPS && (!wp->hops || hops <= wp->hops)) {
+			wp->via = wakee->id;
+			wp->hops = hops;
+		}
+	}
+	return 0;
 }
 
 /* Add the stretch [from, to): the oldest is dropped when full. */
@@ -444,6 +687,18 @@ static __always_inline void path_from_thread(struct unit_path *dst, const struct
 	}
 }
 
+/* A unit that works for others leaves its thread: what it was woken for while it ran is for its next run. */
+static __noinline int for_turn(const struct unit_key *unit)
+{
+	struct unit_for *f = unit ? bpf_map_lookup_elem(&UNIT_FOR, unit) : NULL;
+
+	if (!f)
+		return 0;
+	__builtin_memcpy(f->cur, f->next, sizeof(f->cur));
+	__builtin_memset(f->next, 0, sizeof(f->next));
+	return 0;
+}
+
 /*
  * `unit` leaves its thread to wait, at `now`, on the socket `sk` (0: none
  * known; `guess`: the one it used last, not one it found nothing on). Its
@@ -471,8 +726,8 @@ static __always_inline void path_park(const struct unit_key *unit, u64 now, u64 
 	for (int i = 0; i < PATH_GCS; i++)
 		p->gfrom[i] = p->gto[i] = 0;
 	p->n = 0;
-	p->for_req = p->for_next;
-	p->for_next = 0;
+	if (p->has_for)
+		for_turn(unit);
 	p->rd_run = 0;
 	p->io_data = 0;
 	p->ans_sk = 0;
@@ -779,9 +1034,13 @@ static __noinline int path_takeover(struct unit_path *p, const struct unit_key *
 	p->dfrom = t0;
 	p->dto = now;
 	/*
-	 * What the wake goes back to: the waker was itself waiting when data
-	 * came on a socket, was woken for it by the runtime's thread and has
-	 * read that socket since; or it was woken by one that had. If the
+	 * What the wake goes back to: the waker has read a socket in this run
+	 * of it, and the data was there when the runtime's thread woke it for
+	 * it or, woken by something else (the task that owns a connection is
+	 * as often woken to send as for an answer, and reads what has come
+	 * either way), when what it last read had arrived, in this run or, if
+	 * it read nothing in this one, an earlier one; or it was woken by one
+	 * that had. If the
 	 * wakee's request has a call out on that socket, the wakee waited for
 	 * its answer from when the call was last written to when the data was
 	 * there, whatever else the waker waited for meanwhile: the task that
@@ -793,12 +1052,25 @@ static __noinline int path_takeover(struct unit_path *p, const struct unit_key *
 	 * lock, a timer) was no wait for the answer.
 	 */
 	if (w) {
-		u64 sk = w->io_data && w->rd_run && w->rd_sk ? w->rd_sk : w->ans_sk;
+		u64 sk = w->ans_sk, at = w->ans_ns;
 
+		if (w->rd_run && w->rd_sk) {
+			sk = w->rd_sk;
+			if (!w->io_data)
+				at = w->rd_at;
+		} else if (!sk && w->rd_sk) {
+			/*
+			 * Nothing read in this run: what it hands on now it read
+			 * before (many answers in one read, handed on over more
+			 * than one run of it).
+			 */
+			sk = w->rd_sk;
+			at = w->rd_at;
+		}
 		p->ans_sk = sk;
-		p->ans_ns = w->ans_ns;
+		p->ans_ns = at;
 		if (sk)
-			answer = path_answer(wakee, sk, w->ans_ns, &afrom, t0);
+			answer = path_answer(wakee, sk, at, &afrom, t0);
 	}
 #pragma unroll
 	for (int k = 0; k < TL_KINDS; k++) {

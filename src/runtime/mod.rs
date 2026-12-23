@@ -66,6 +66,12 @@ pub enum ProbeAt {
     /// to `spawn_blocking` (and so every `tokio::fs` call) becomes a task.
     TokioSpawnBlocking,
     /// Go: `runtime.newproc1`, where a goroutine is created; probed at entry
+    /// tokio: `AtomicWaker::register`, where a task says where it is to be
+    /// woken for what a channel gets.
+    TokioListen,
+    /// tokio: `AtomicWaker::wake`, where a task has put something into a
+    /// channel, whether or not the listener is then woken.
+    TokioHandOver,
     /// and at return.
     GoSpawn,
     /// Go: `runtime.gopark`, where a goroutine parks, and why.

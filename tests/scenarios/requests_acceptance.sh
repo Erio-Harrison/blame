@@ -1802,10 +1802,12 @@ if [[ -n "${GO_CMD:=${GO:-$(command -v go || true)}}" ]] \
         # call's wait is for its answer all the same, from when the call was
         # written, while short calls come and go beside it. (Taken from that
         # task's own waits for the socket alone, it was a third of it, with
-        # the other requests' waits for their clients in its place. What is
-        # still short: a call written in the same run as another request's,
-        # which tokio's single wake of a task already scheduled does not
-        # tell apart.) And not
+        # the other requests' waits for their clients in its place; and by
+        # the wakes alone, one long call in three to seven fell short by
+        # half: a task that is awake takes what it is handed without being
+        # woken, so the call was written with nobody known to have asked for
+        # it. What is still short: the calls made before the connection is
+        # there.) And not
         # what came before the call: a helper that computes first, then
         # reads the answer off its own connection and wakes the handler,
         # made the handler wait for the answer only as long as the call took.
@@ -1821,9 +1823,12 @@ if [[ -n "${GO_CMD:=${GO:-$(command -v go || true)}}" ]] \
             run_checker CHECK "$WORKLOADS/front_check.py" "$WORK/front.front" "$WORK/front.log"
             if [[ -n "$CHECK" ]]; then
                 note "$CHECK"
-                (( $(val c_n) > 500 )) && ge "$(val c_down_pct)" 70 \
+                (( $(val c_n) > 500 )) && ge "$(val c_down_pct)" 93 \
                     && ok "tokio-front: a call over the shared connection is a wait for its answer ($(val c_down_pct)% of $(val c_call_us)us, $(val c_n) requests)" \
-                    || bad "tokio-front: waker_down $(val c_down_pct)% of the calls' $(val c_call_us)us, $(val c_n) requests (wanted 70%)"
+                    || bad "tokio-front: waker_down $(val c_down_pct)% of the calls' $(val c_call_us)us, $(val c_n) requests (wanted 93%)"
+                (( $(val c_long_n) > 100 && $(val c_long_low) * 20 <= $(val c_long_n) )) \
+                    && ok "tokio-front: a long call beside short ones is counted whole ($(val c_long_low) of $(val c_long_n) under 80%)" \
+                    || bad "tokio-front: $(val c_long_low) of $(val c_long_n) long calls have under 80% of the call as the wait for its answer"
                 (( $(val k_n) > 200 )) && ge "$(val k_down_pct)" 85 \
                     && ok "tokio-front: so is a helper's call that wakes the handler ($(val k_down_pct)% of $(val k_call_us)us, $(val k_n) requests)" \
                     || bad "tokio-front: a helper's call: waker_down $(val k_down_pct)% of $(val k_call_us)us, $(val k_n) requests (wanted 85%)"

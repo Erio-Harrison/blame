@@ -15,6 +15,8 @@ Prints key=value, for each of the two paths (c_, k_):
   over      requests where waker_down is more than the call took, 300 us of
             slack: time counted as the wait for the answer that was not
   k_pre_us  mean time the helper computed before it called
+  c_long_n  /c requests whose call took 50 ms or more
+  c_long_low  of them, those with waker_down under 80% of the call
 """
 import re
 import sys
@@ -26,6 +28,7 @@ for line in open(front_log):
     if len(f) == 5 and f[0] == "F" and f[2] in ("/c", "/k"):
         front[f[1]] = (f[2][1], int(f[3]), int(f[4]))
 s = {p: dict(n=0, call=0, down=0, over=0, pre=0) for p in "ck"}
+long_n = long_low = 0
 for line in open(agent_log, errors="replace"):
     if not line.startswith("req "):
         continue
@@ -43,6 +46,9 @@ for line in open(agent_log, errors="replace"):
     a["down"] += down
     a["pre"] += pre
     a["over"] += down > call + 300_000
+    if path == "c" and call >= 50_000_000:
+        long_n += 1
+        long_low += down * 10 < call * 8
 if not s["c"]["n"] and not s["k"]["n"]:
     sys.exit("no request joined")
 out = [f"calls={len(front)}"]
@@ -50,5 +56,5 @@ for p, a in s.items():
     n = max(a["n"], 1)
     out.append(f"{p}_n={a['n']} {p}_call_us={a['call'] // n // 1000} {p}_down_us={a['down'] // n // 1000} "
                f"{p}_down_pct={100 * a['down'] / max(a['call'], 1):.1f} {p}_over={a['over']}")
-out.append(f"k_pre_us={s['k']['pre'] // max(s['k']['n'], 1) // 1000}")
+out.append(f"k_pre_us={s['k']['pre'] // max(s['k']['n'], 1) // 1000} c_long_n={long_n} c_long_low={long_low}")
 print(" ".join(out))

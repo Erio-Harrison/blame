@@ -171,6 +171,7 @@ static __always_inline void path_read(const struct carrier *cr, u64 sk)
 	arrived = sk_arrived(sk);
 	if (!arrived)
 		arrived = bpf_ktime_get_boot_ns();
+	p->rd_at = arrived;
 	if (arrived > p->data_clip)
 		p->data_clip = arrived;
 }

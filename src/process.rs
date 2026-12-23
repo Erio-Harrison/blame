@@ -120,6 +120,8 @@ fn attach_probes(skel: &Skel, opt: &Opt, pid: u32, probes: &[Probe]) -> Result<V
             ProbeAt::TokioWake => at(&progs.up_tokio_wake, false)?,
             ProbeAt::TokioWakerClone => {
                 if opt.wait_places {
+            ProbeAt::TokioListen => at(&progs.up_tokio_aw_register, false)?,
+            ProbeAt::TokioHandOver => at(&progs.up_tokio_aw_wake, false)?,
                     at(&progs.up_tokio_waker_clone, false)?;
                 }
             }

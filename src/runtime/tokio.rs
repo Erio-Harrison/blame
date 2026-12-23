@@ -168,6 +168,38 @@ fn waker_clones(elf: &Elf) -> Vec<Probe> {
         .collect()
 }
 
+/// Where a task says where it listens and where another hands it something:
+/// `AtomicWaker::register` (`register_by_ref` in tokio) and `AtomicWaker::wake`
+/// of tokio's `sync::task::atomic_waker`, and of the `atomic-waker` and
+/// `futures-core` crates, which channels are built on. A channel's address
+/// ties the two (`bpf/runtime/tokio_tasks.h`); both of a kind or neither.
+fn listener_probes(elf: &Elf) -> Vec<Probe> {
+    let mut probes = Vec::new();
+    for (register, wake) in [("15register_by_ref", "4wake"), ("8register", "4wake")] {
+        let of = |name: &str| -> Vec<u64> {
+            elf.functions(&["12atomic_waker", "11AtomicWaker", name])
+                .into_iter()
+                .filter_map(|addr| elf.file_offset(addr))
+                .collect()
+        };
+        let (listens, hands) = (of(register), of(wake));
+        if listens.is_empty() || hands.is_empty() {
+            continue;
+        }
+        for (at, offsets) in [
+            (ProbeAt::TokioListen, listens),
+            (ProbeAt::TokioHandOver, hands),
+        ] {
+            for offset in offsets {
+                if !probes.iter().any(|p: &Probe| p.offset == offset) {
+                    probes.push(Probe { at, offset });
+                }
+            }
+        }
+    }
+    probes
+}
+
 /// Where the time driver says when a task's timer is due and when it is no
 /// longer the task's (`bpf/runtime/tokio_tasks.h`): `Handle::reregister` and
 /// `Handle::clear_entry`, in `runtime::time` (tokio 1.22 and later; before
@@ -553,6 +585,7 @@ pub(super) fn inspect(elf: &Elf) -> Option<Inspected> {
                 // Where a task waits (`--where`): only where why it waits is
                 // followed, whose time it is the place of.
                 if park_flag != 0 {
+                    probes.extend(listener_probes(elf));
                     probes.extend(waker_clones(elf));
                     probes.extend(timer_probes(elf));
                 }

@@ -351,12 +351,8 @@ static __always_inline void on_down_write(struct sock *sk, struct conn *c, struc
 {
 	/* Whose call it is: the writer's request, or the one it writes for. */
 	u64 owner = works_for(cr);
-	struct req_state *req = owner ? bpf_map_lookup_elem(&REQ_TABLE, &owner) : NULL;
 
-	if (req) {
-		req->call_sk = (u64)sk;
-		req->call_ns = start;
-	}
+	call_mark(cr, (u64)sk, start);
 	if (c->sent_ns) {
 		struct tcp_sock *tp = (struct tcp_sock *)sk;
 		u32 unread = BPF_CORE_READ(tp, rcv_nxt) - BPF_CORE_READ(tp, copied_seq);
