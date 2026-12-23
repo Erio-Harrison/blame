@@ -429,22 +429,23 @@ static __noinline int wait_back(const struct unit_key *unit, u64 now, u64 woken,
 {
 	struct req_state *req;
 	struct binding *b;
-	u64 own, run = 0;
+	u64 own, off, run = 0;
 
 	if (!req_where || !unit)
 		return 0;
 	b = bpf_map_lookup_elem(&UNIT_BINDING, unit);
-	if (!b || b->source == SRC_SPAWN || !b->off_ns || now <= b->off_ns)
+	off = b ? off_since(b) : 0;
+	if (!b || b->source == SRC_SPAWN || !off || now <= off)
 		return 0;
 	if (parks_only && b->off_why == PARK_QUEUE)
 		return 0;
 	req = bpf_map_lookup_elem(&REQ_TABLE, &b->req_id);
 	if (!req)
 		return 0;
-	own = park_own(req, b, now - b->off_ns);
+	own = park_own(req, b, now - off);
 	if (b->woke)
 		run = own;
-	else if (woken > b->off_ns && woken < now)
+	else if (woken > off && woken < now)
 		run = now - woken;
 	if (run > own)
 		run = own;

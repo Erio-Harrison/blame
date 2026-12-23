@@ -206,7 +206,7 @@ static __always_inline void go_run_path(struct carrier *cr, const struct unit_ke
 	struct unit_path *p = path_of(unit, false);
 	struct req_state *req;
 	struct binding *b;
-	u64 woken, waker;
+	u64 woken, waker, off;
 	u8 why;
 
 	if (p && p->park_ns && !p->woken_ns)
@@ -216,21 +216,28 @@ static __always_inline void go_run_path(struct carrier *cr, const struct unit_ke
 	if (!p || !woken)
 		return;
 	b = bpf_map_lookup_elem(&UNIT_BINDING, unit);
-	if (!b || b->source == SRC_SPAWN || !b->off_ns || woken <= b->off_ns ||
+	off = b ? off_since(b) : 0;
+	if (!b || b->source == SRC_SPAWN || !off || woken <= off ||
 	    b->off_why == PARK_QUEUE || b->off_why == PARK_GC)
 		return;
 	req = bpf_map_lookup_elem(&REQ_TABLE, &b->req_id);
-	waker = path_waker(req, p, b->off_ns, woken, req ? park_own(req, b, now - b->off_ns) : 0);
-	/* Counted already: not what another unit did meanwhile (units.h: park_own). */
-	b->off_ns += waker;
+	waker = path_waker(req, p, off, woken, req ? park_own(req, b, now - off) : 0);
+	/*
+	 * Counted already: not what another unit did meanwhile (units.h:
+	 * park_own). Unless the leave was taken back meanwhile (unit_off): then
+	 * it was off no thread, and stays so.
+	 */
+	if (__sync_val_compare_and_swap(&b->off_ns, off, off + waker) != off)
+		return;
+	off += waker;
 	b->cov0 += waker;
 	/*
 	 * Woken for data that had arrived (its arrival is known): its wait to be
 	 * run since is its process not getting to it either, not its reason's.
 	 */
 	why = b->off_why;
-	if (req && p->data_clip && now > woken && b->off_ns <= woken && why < PARK_MAX) {
-		u64 own = park_own(req, b, now - b->off_ns), busy = now - woken;
+	if (req && p->data_clip && now > woken && off <= woken && why < PARK_MAX) {
+		u64 own = park_own(req, b, now - off), busy = now - woken;
 
 		if (busy > own)
 			busy = own;
@@ -243,7 +250,7 @@ static __always_inline void go_run_path(struct carrier *cr, const struct unit_ke
 			if (w < PARK_MAX)
 				__sync_fetch_and_add(&req->park[w], own - busy);
 		}
-		b->off_ns = now;
+		__sync_val_compare_and_swap(&b->off_ns, off, now);
 	}
 }
 

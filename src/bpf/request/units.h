@@ -142,6 +142,17 @@ static __always_inline u64 req_cov(const struct req_state *req)
 	return sum;
 }
 
+/*
+ * Since when a unit has been off every thread (0: it is on one), read once.
+ * The thread that left it takes that back when it finds the unit was taken
+ * meanwhile (unit_off), on another CPU than a reader's: a reader that looks
+ * at it twice can find a time first and 0 after, and count a wait from 0.
+ */
+static __always_inline u64 off_since(struct binding *b)
+{
+	return __sync_fetch_and_add(&b->off_ns, 0);
+}
+
 /* Of a unit's wait of `gone` ns that ends now, what no other unit of its request accounted for. */
 static __always_inline u64 park_own(const struct req_state *req, const struct binding *b, u64 gone)
 {
@@ -541,6 +552,7 @@ static __always_inline void irq_leave(void)
 static __always_inline void unit_on(const struct carrier *cr, struct binding *b, u64 now)
 {
 	struct req_state *req;
+	u64 off;
 	u8 why;
 
 	if (!b)
@@ -586,20 +598,28 @@ static __always_inline void unit_on(const struct carrier *cr, struct binding *b,
 		if (req && !req->handler_on_ns)
 			req->handler_on_ns = now;
 	}
-	if (!b->off_ns)
+	off = off_since(b);
+	b->woke = 0;
+	/*
+	 * Its wait since it left is counted by whoever ends it: here, or by
+	 * the thread that left it, which takes the leave back when the unit
+	 * was taken before it had said so (unit_off) and counts the wait up to
+	 * the take itself. One of the two, by who changes off_ns first.
+	 */
+	if (!off || __sync_val_compare_and_swap(&b->off_ns, off, 0) != off)
 		return;
+	/* The leave stands: what it wrote before it (unit_off), this run comes after. */
+	b->doing = BIND_RUNNING;
 	why = b->off_why;
-	if (park_followed(cr) && now > b->off_ns && why < PARK_MAX) {
+	if (park_followed(cr) && now > off && why < PARK_MAX) {
 		req = bpf_map_lookup_elem(&REQ_TABLE, &b->req_id);
 		if (req) {
-			u64 own = park_own(req, b, now - b->off_ns);
+			u64 own = park_own(req, b, now - off);
 
 			if (own)
 				__sync_fetch_and_add(&req->park[why], own);
 		}
 	}
-	b->off_ns = 0;
-	b->woke = 0;
 }
 
 /*
@@ -696,9 +716,13 @@ static __always_inline void unit_set(struct carrier *cr, const struct unit_key *
 	 * the unit was still on the other thread meanwhile. It is this one's
 	 * from then on.
 	 */
-	if (b && b->off_ns > now && cr->on_ns) {
-		cr->on_ns = b->off_ns;
-		irq_skip(cr, now);
+	if (b && cr->on_ns) {
+		u64 off = off_since(b);
+
+		if (off > now) {
+			cr->on_ns = off;
+			irq_skip(cr, now);
+		}
 	}
 	unit_on(cr, b, now);
 }
@@ -879,9 +903,13 @@ static __always_inline void unit_sync(struct carrier *cr, struct task_struct *ta
 	 * the unit was still on the other thread meanwhile. It is this one's
 	 * from then on.
 	 */
-	if (b && b->off_ns > now && cr->on_ns) {
-		cr->on_ns = b->off_ns;
-		irq_skip(cr, now);
+	if (b && cr->on_ns) {
+		u64 off = off_since(b);
+
+		if (off > now) {
+			cr->on_ns = off;
+			irq_skip(cr, now);
+		}
 	}
 	unit_on(cr, b, now);
 }

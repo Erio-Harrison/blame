@@ -523,7 +523,7 @@ int up_tokio_wake(struct pt_regs *ctx)
 	struct req_state *req;
 	struct binding *b;
 	struct unit_key unit;
-	u64 now, id;
+	u64 now, id, off;
 	u32 tgid = cur_pid_tgid() >> 32;
 	u8 why;
 
@@ -560,7 +560,8 @@ int up_tokio_wake(struct pt_regs *ctx)
 	}
 	b = bpf_map_lookup_elem(&UNIT_BINDING, &unit);
 	/* Only a request's own task, while it is off every thread. */
-	if (!b || b->source == SRC_SPAWN || !b->off_ns || b->woke)
+	off = b ? off_since(b) : 0;
+	if (!b || b->source == SRC_SPAWN || !off || b->woke)
 		return 0;
 	if (!cr)
 		why = PARK_OTHER;
@@ -577,9 +578,16 @@ int up_tokio_wake(struct pt_regs *ctx)
 	 * Of the wait, what its waker's path waited for a CPU is not `why`'s,
 	 * nor what another unit of the request did meanwhile (units.h: park_own).
 	 */
-	if (req && now > b->off_ns) {
-		u64 own = park_own(req, b, now - b->off_ns);
-		u64 waker = p && p->woken_ns == now ? path_waker(req, p, b->off_ns, now, own) : 0;
+	/*
+	 * Off from now, waiting to be run. Unless the leave was taken back
+	 * meanwhile (unit_off): it was polled again before its thread had said
+	 * it left, and is on a thread.
+	 */
+	if (__sync_val_compare_and_swap(&b->off_ns, off, now) != off)
+		return 0;
+	if (req && now > off) {
+		u64 own = park_own(req, b, now - off);
+		u64 waker = p && p->woken_ns == now ? path_waker(req, p, off, now, own) : 0;
 		u64 rest = own > waker ? own - waker : 0, late = 0;
 
 		/* A timer that fired late: the wait since it was due is the runtime not getting to it. */
@@ -618,7 +626,6 @@ int up_tokio_wake(struct pt_regs *ctx)
 		}
 		b->cov0 = req_cov(req);
 	}
-	b->off_ns = now;
 	b->off_why = PARK_QUEUE;
 	b->woke = 1;
 	return 0;
