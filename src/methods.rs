@@ -367,6 +367,27 @@ impl Stats {
 /// Sums by (cgroup, method).
 pub type Sums = HashMap<(u64, Method), Stats>;
 
+/// The name a request is summed under where it is not its path as it is:
+/// an HTTP/1 route, or an HTTP/2 one (see `Methods::add`).
+fn own_route(event: &RequestEvent, what: Option<&Meta>) -> Option<Rc<str>> {
+    if event.flags & REQ_F_HTTP2 == 0 {
+        return Some(route(event).into());
+    }
+    let meta = what?;
+    let path = meta.path.as_deref()?;
+    let ids = path.split('/').any(is_id);
+    match meta.verb() {
+        Some(verb) => Some(format!("{verb} {}", route_of(path, false)).into()),
+        None => ids.then(|| route_of(path, false).into()),
+    }
+}
+
+/// The method a request is summed under, as its row is named. `None`: its
+/// path is not known.
+pub fn method_of(event: &RequestEvent, what: Option<&Meta>) -> Option<Rc<str>> {
+    own_route(event, what).or_else(|| what.and_then(|meta| meta.path.clone()))
+}
+
 #[derive(Default)]
 pub struct Methods {
     /// Since the last [`Methods::take_window`].
@@ -384,18 +405,7 @@ impl Methods {
         // An HTTP/2 request that is not gRPC is a route as an HTTP/1 one
         // is: its method, and its path with the ids put together. A gRPC
         // method (and a path that may be one) is used as it is, shared.
-        let own: Option<Rc<str>> = if event.flags & REQ_F_HTTP2 == 0 {
-            Some(route(event).into())
-        } else {
-            what.and_then(|meta| {
-                let path = meta.path.as_deref()?;
-                let ids = path.split('/').any(is_id);
-                match meta.verb() {
-                    Some(verb) => Some(format!("{verb} {}", route_of(path, false)).into()),
-                    None => ids.then(|| route_of(path, false).into()),
-                }
-            })
-        };
+        let own = own_route(event, what);
         let path = if own.is_some() {
             own.as_ref()
         } else if event.flags & REQ_F_HTTP2 != 0 {

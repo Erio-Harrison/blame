@@ -93,6 +93,12 @@ impl Place {
         Some(self.frames.get(self.inside?)?.function.as_str())
     }
 
+    /// The place in a few words: the library call it waited in, or else
+    /// the program's own function it is at.
+    pub fn short(&self) -> Option<&str> {
+        self.inside_name().or(self.at_function.as_deref())
+    }
+
     /// Of the stack of a thread that wakes a task: the call that did it (a
     /// channel's `send`, a lock's release), the first one out from the
     /// waker's own way to the run queue (tokio's runtime) and before the
