@@ -137,7 +137,7 @@ h2_calls() { # NAME COUNT GAP
     stop_agent
     stop_servers
     total=$(grep -c '^req ' "$WORK/h2_$1.log")
-    unnamed=$(grep '^req ' "$WORK/h2_$1.log" | grep -vc ' path=/short\.S/Call ')
+    unnamed=$(grep '^req ' "$WORK/h2_$1.log" | grep -vc ' path=POST?/short\.S/Call ')
     (( total == $2 && unnamed == 0 )) \
         && ok "$1: every call has its name ($total)" \
         || bad "$1: $unnamed of $total calls without their name ($2 made)"
