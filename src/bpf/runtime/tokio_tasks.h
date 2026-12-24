@@ -135,6 +135,7 @@ static __always_inline int tokio_poll_enter(u64 header, bool blocking)
 	if (!id)
 		return 0;
 	cr->poll_hdr = header;
+	cr->deferred = 0;
 	unit = tokio_task(cr->unit.tgid, id);
 	if (!blocking && (cr->rt.flags & PROC_F_TOKIO_BLOCKING) &&
 	    bpf_map_lookup_elem(&TOKIO_BLOCKING, &unit))
@@ -144,6 +145,8 @@ static __always_inline int tokio_poll_enter(u64 header, bool blocking)
 	if (cr->rt.flags & PROC_F_PARK) {
 		struct unit_path *p = path_run(&unit, now, &woken);
 
+		if (p)
+			p->deferred = 0;
 		cr->utl_last = p ? tl_latest(p) : 0;
 		/*
 		 * What it waited since it was woken is its wait to be run; the
@@ -180,8 +183,22 @@ static __always_inline int tokio_poll_leave(void)
 		(user_u64(cr->poll_hdr) & TOKIO_COMPLETE);
 	cr->poll_hdr = 0;
 	/* Done with this poll: it waits for whatever wakes it (request/path.h). */
-	if (!ended && (cr->rt.flags & PROC_F_PARK) && cr->unit.kind == UNIT_TOKIO_TASK && cr->unit.id)
+	if (!ended && (cr->rt.flags & PROC_F_PARK) && cr->unit.kind == UNIT_TOKIO_TASK && cr->unit.id) {
 		path_park(&cr->unit, now, cr->would_block ? cr->wb_sk : cr->last_sk, !cr->would_block, false, 0);
+		/*
+		 * It asked to be run again (up_tokio_defer): from here it waits
+		 * for a thread, whenever the runtime gets to say so.
+		 */
+		if (cr->deferred) {
+			struct unit_path *p = path_of(&cr->unit, false);
+
+			if (p) {
+				p->woken_ns = now;
+				p->deferred = 1;
+			}
+		}
+	}
+	cr->deferred = 0;
 	cr->left_task = cr->unit.kind == UNIT_TOKIO_TASK ? cr->unit.id : 0;
 	gone = cr->unit;
 	unit = tokio_task(cr->unit.tgid, 0);
@@ -614,6 +631,26 @@ int up_tokio_aw_wake(struct pt_regs *ctx)
 	return 0;
 }
 
+/*
+ * runtime::scheduler::defer::Defer::defer(&self, waker): the task this
+ * thread polls leaves its waker with the runtime, to be woken after the
+ * poll: yield_now, and a task that has used up its budget (coop). The
+ * runtime does that when the worker next looks at its drivers, which on a
+ * busy one is dozens of other tasks' polls later; until then nothing says
+ * the task is waiting to be run, and a request that yielded on a server
+ * with no CPU to spare had 21 ms of its 32 put down to no reason at all.
+ * The task waits for its turn from the moment it leaves (tokio_poll_leave).
+ */
+SEC("uprobe")
+int up_tokio_defer(struct pt_regs *ctx)
+{
+	struct carrier *cr = carrier_of_current(false);
+
+	if (cr && cr->unit.kind == UNIT_TOKIO_TASK && cr->unit.id)
+		cr->deferred = 1;
+	return 0;
+}
+
 SEC("uprobe")
 int up_tokio_wake(struct pt_regs *ctx)
 {
@@ -662,7 +699,9 @@ int up_tokio_wake(struct pt_regs *ctx)
 	off = b ? off_since(b) : 0;
 	if (!b || b->source == SRC_SPAWN || !off || b->woke)
 		return 0;
-	if (!cr)
+	if (p && p->deferred)
+		why = PARK_QUEUE;
+	else if (!cr)
 		why = PARK_OTHER;
 	else if (cr->drv == DRV_IO)
 		why = PARK_NET;
@@ -714,7 +753,8 @@ int up_tokio_wake(struct pt_regs *ctx)
 		 */
 		if (req_where && own > late) {
 			bool polls = cr && cr->unit.kind == UNIT_TOKIO_TASK && cr->unit.id;
-			u8 by = why == PARK_SLEEP ? WOKEN_TIMER :
+			u8 by = why == PARK_QUEUE ? WOKEN_ITSELF :
+				why == PARK_SLEEP ? WOKEN_TIMER :
 				why == PARK_NET ? WOKEN_NET :
 				cr && !polls && cr->left_task == id ? WOKEN_ITSELF :
 				why == PARK_TASK ? WOKEN_TASK :

@@ -2177,6 +2177,27 @@ PY
 }
 [[ -x "$WORK/go_truth" ]] && sp_many go "$WORK/go_truth"
 [[ -x "$SP_TT/release/tokio_truth" ]] && sp_many tokio "$SP_TT/release/tokio_truth"
+# No CPU to spare: requests that only compute, more of them than threads.
+# What they wait for is a thread, whichever way that comes about.
+# tokio: a task that gives up its thread (yield_now, a used-up budget) leaves
+# its waker with the runtime, which wakes it when the worker next looks at
+# its drivers, many polls of other tasks later: it waits for its turn from
+# the moment it leaves, not for something unknown until then.
+if [[ -x "$SP_TT/release/tokio_truth" ]]; then
+    spawn "$SP_TT/release/tokio_truth" "$PORT" "$WORK/y_tokio.bin" -p 2
+    SERVER_PID="${_TRACKED[-1]}"
+    sleep 0.5
+    if start_agent "$WORK/y_tokio.log" --pid "$SERVER_PID"; then
+        load 16 "$DUR" 0 "/y?size=64&cpu=2400&yields=1"
+        stop_agent
+        stop_servers
+        read -r n cpu chan other <<<"$(wait_shares "$WORK/y_tokio.log")"
+        note "tokio-yield: requests=$n waiting for a CPU $cpu%, for a channel or a task $chan%, not known $other%"
+        (( n > 500 && cpu >= 90 && other <= 2 )) \
+            && ok "tokio-yield: a task that gave up its thread waits for its turn ($cpu% of the wait of $n requests)" \
+            || bad "tokio-yield: $n requests: $cpu% of their wait is for a CPU, $other% for nothing known"
+    fi
+fi
 }
 
 # --- [12] file services -------------------------------------------------------

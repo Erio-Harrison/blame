@@ -168,6 +168,25 @@ fn waker_clones(elf: &Elf) -> Vec<Probe> {
         .collect()
 }
 
+/// Where a task leaves its waker with the runtime, to be woken after its
+/// poll: `runtime::scheduler::defer::Defer::defer` (tokio 1.29 and later;
+/// `bpf/runtime/tokio_tasks.h`).
+fn defer_probes(elf: &Elf) -> Vec<Probe> {
+    // The method itself: `Defer`, then `defer` (not what drops a `Defer`).
+    elf.functions_where(|name| {
+        find(name, b"5tokio").is_some()
+            && find(name, b"9scheduler").is_some()
+            && find(name, b"5Defer5defer").is_some()
+    })
+    .into_iter()
+    .filter_map(|addr| elf.file_offset(addr))
+    .map(|offset| Probe {
+        at: ProbeAt::TokioDefer,
+        offset,
+    })
+    .collect()
+}
+
 /// Where a task says where it listens and where another hands it something:
 /// `AtomicWaker::register` (`register_by_ref` in tokio) and `AtomicWaker::wake`
 /// of tokio's `sync::task::atomic_waker`, and of the `atomic-waker` and
@@ -586,6 +605,7 @@ pub(super) fn inspect(elf: &Elf) -> Option<Inspected> {
                 // followed, whose time it is the place of.
                 if park_flag != 0 {
                     probes.extend(listener_probes(elf));
+                    probes.extend(defer_probes(elf));
                     probes.extend(waker_clones(elf));
                     probes.extend(timer_probes(elf));
                 }

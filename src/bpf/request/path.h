@@ -136,6 +136,11 @@ struct unit_path {
 	 * timeline from then on (TL_CPU; path_cpu).
 	 */
 	u8 cpu_asked;
+	/*
+	 * It left its thread asking to be run again (tokio: its waker left with
+	 * the runtime, runtime/tokio_tasks.h): it waits for nothing but its turn.
+	 */
+	u8 deferred;
 	/* When it last left its thread to wait (kept while it runs). */
 	u64 last_park;
 	/*

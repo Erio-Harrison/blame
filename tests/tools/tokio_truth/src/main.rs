@@ -14,7 +14,9 @@
 //! (the same call on a pooled connection, as hyper's client makes it: a task
 //! of its own has the connection, is sent the call and hands the answer
 //! back, and is told when the answer is let go of), cpu2=US spin after
-//! those, in that order.
+//! those, in that order. yields=N, after the first spin: the task gives its
+//! thread up N times (tokio::task::yield_now), to be run again after the
+//! others that wait for one.
 //!
 //! Spawned tasks, before cpu2: kids=N tasks (tokio::spawn), each spinning
 //! kcpu=US and, with kfsync=KB, appending KB to a file and flushing it to
@@ -554,6 +556,9 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
             ..Rec::default()
         };
         let mut computes = spin(param(path, "cpu")) > 0;
+        for _ in 0..param(path, "yields") {
+            tokio::task::yield_now().await;
+        }
         let us = param(path, "sleep");
         if us > 0 {
             let before = Instant::now();

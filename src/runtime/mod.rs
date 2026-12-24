@@ -66,6 +66,9 @@ pub enum ProbeAt {
     /// tokio: `runtime::task::waker::clone_waker`, where a copy of a task's
     /// waker is made for what will wake it. Only with `--where`.
     TokioWakerClone,
+    /// tokio: `scheduler::defer::Defer::defer`, where a task leaves its
+    /// waker with the runtime to be run again (`yield_now`, a used-up budget).
+    TokioDefer,
     /// tokio: `AtomicWaker::register`, where a task says where it is to be
     /// woken for what a channel gets.
     TokioListen,
