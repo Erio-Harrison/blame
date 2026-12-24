@@ -3,9 +3,11 @@
 //! first byte read, last byte written, time spent computing, time parked), so
 //! `blame` can be checked against it with http_check.py.
 //!
-//!     tokio_truth PORT LOGFILE [-b BACKEND_PORT] [-p WORKER_THREADS]
+//!     tokio_truth PORT LOGFILE [-b BACKEND_PORT] [-p WORKER_THREADS] [-t US]
 //!
 //! `-p 0`: the current-thread runtime instead of the multi-thread one.
+//! `-t US`: the worker kept apart (wpin=1, below) also calls the backend
+//! whenever it has had no job for US, for no request.
 //!
 //! One task per connection reads, handles and answers its requests, as hyper
 //! does. Query parameters: size=N body bytes, cpu=US spin, sleep=US (the task
@@ -42,7 +44,14 @@
 //! on a connection of its own. The handler's wait is a wait on a task (in
 //! the type 5 record); a record of type 7 holds how long the task it waited
 //! for was waiting for the write and the flush, asleep and waiting for the
-//! backend.
+//! backend. wpin=1: the job goes to one task kept apart from the others, the
+//! same one for every request that says so. wreuse=US, before those: that
+//! task is handed a job of making a channel, waiting on it until its sender
+//! goes and dropping it; then the handler makes a channel of the same kind
+//! (where that one was: the allocator hands back what was just freed), has a
+//! task of its own receive on it, sends before that task was polled, and
+//! sleeps US. The task kept apart did nothing for this request after its
+//! answer; a call it makes meanwhile is for whoever handed it that job.
 //!
 //! The CPU logged for a request that spins is all its connection's task took
 //! from the request's first data to the response's last write, not the spins
@@ -229,6 +238,7 @@ fn write_and_flush(kb: i64) -> (u64, u64) {
 /// Work for one of the tasks started with the server, and where its answer
 /// goes: how long it waited for the flush, was asleep, waited for the backend.
 struct Job {
+    reuse: bool,
     sleep_us: i64,
     disk_kb: i64,
     down_us: i64,
@@ -239,11 +249,39 @@ struct Job {
 /// never waits for one.
 static WORKERS: Mutex<Vec<tokio::sync::mpsc::UnboundedSender<Job>>> = Mutex::new(Vec::new());
 const WORKER_TASKS: usize = 64;
+/// The worker kept apart (wpin=1).
+static PINNED: Mutex<Option<tokio::sync::mpsc::UnboundedSender<Job>>> = Mutex::new(None);
 
-async fn worker(mut jobs: tokio::sync::mpsc::UnboundedReceiver<Job>, backend: Option<u16>) {
+async fn worker(
+    mut jobs: tokio::sync::mpsc::UnboundedReceiver<Job>,
+    backend: Option<u16>,
+    tick: Option<Duration>,
+) {
     let mut down = None;
-    while let Some(job) = jobs.recv().await {
+    loop {
+        let job = match tick {
+            Some(every) => match tokio::time::timeout(every, jobs.recv()).await {
+                Ok(job) => job,
+                Err(_) => {
+                    if let Some(backend) = backend {
+                        call(&mut down, backend, 1000).await;
+                    }
+                    continue;
+                }
+            },
+            None => jobs.recv().await,
+        };
+        let Some(job) = job else { break };
         let mut did = [0u64; 3];
+        if job.reuse {
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<u64>();
+            tokio::spawn(async move {
+                tokio::task::yield_now().await;
+                drop(tx);
+            });
+            let _ = rx.recv().await;
+            drop(rx);
+        }
         if job.disk_kb > 0 {
             let kb = job.disk_kb;
             did[0] = tokio::task::spawn_blocking(move || write_and_flush(kb).0)
@@ -646,12 +684,22 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
             param(path, "wdisk"),
             param(path, "wdown"),
         );
-        if sleep_us > 0 || disk_kb > 0 || down_us > 0 {
-            let free = WORKERS.lock().unwrap().pop();
+        let (pinned, reuse_us) = (param(path, "wpin") > 0, param(path, "wreuse"));
+        let jobs = [(reuse_us > 0, 0, 0, 0), (false, sleep_us, disk_kb, down_us)];
+        for (reuse, sleep_us, disk_kb, down_us) in jobs {
+            if !reuse && sleep_us <= 0 && disk_kb <= 0 && down_us <= 0 {
+                continue;
+            }
+            let free = if pinned {
+                PINNED.lock().unwrap().clone()
+            } else {
+                WORKERS.lock().unwrap().pop()
+            };
             if let Some(to) = free {
                 let (reply, answer) = tokio::sync::oneshot::channel();
                 let waiting = Instant::now();
                 let _ = to.send(Job {
+                    reuse,
                     sleep_us,
                     disk_kb,
                     down_us,
@@ -659,9 +707,22 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
                 });
                 if let Ok(did) = answer.await {
                     rec.wait_task += waiting.elapsed().as_nanos() as u64;
-                    rec.behind = Some(did);
+                    if !reuse {
+                        rec.behind = Some(did);
+                    }
                 }
-                WORKERS.lock().unwrap().push(to);
+                if !pinned {
+                    WORKERS.lock().unwrap().push(to);
+                }
+            }
+            if reuse {
+                let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<u64>();
+                let receiver = tokio::spawn(async move { rx.recv().await.unwrap_or(0) });
+                let _ = tx.send(1);
+                let _ = receiver.await;
+                let before = Instant::now();
+                tokio::time::sleep(Duration::from_micros(reuse_us as u64)).await;
+                rec.wait_sleep += before.elapsed().as_nanos() as u64;
             }
         }
         let us = param(path, "bg");
@@ -708,7 +769,7 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 3 {
-        eprintln!("usage: tokio_truth PORT LOGFILE [-b BACKEND_PORT] [-p WORKER_THREADS]");
+        eprintln!("usage: tokio_truth PORT LOGFILE [-b BACKEND_PORT] [-p WORKER_THREADS] [-t US]");
         std::process::exit(2);
     }
     let port: u16 = args[1].parse().expect("PORT");
@@ -716,10 +777,12 @@ fn main() {
     *SYNC_DIR.lock().unwrap() = log_path.clone();
     let mut backend = None;
     let mut workers = None;
+    let mut tick = None;
     for pair in args[3..].chunks(2) {
         match (pair[0].as_str(), pair.get(1)) {
             ("-b", Some(value)) => backend = value.parse().ok(),
             ("-p", Some(value)) => workers = value.parse().ok(),
+            ("-t", Some(value)) => tick = value.parse().ok().map(Duration::from_micros),
             _ => {}
         }
     }
@@ -750,8 +813,11 @@ fn main() {
         for _ in 0..WORKER_TASKS {
             let (to, jobs) = tokio::sync::mpsc::unbounded_channel();
             WORKERS.lock().unwrap().push(to);
-            tokio::spawn(worker(jobs, backend));
+            tokio::spawn(worker(jobs, backend, None));
         }
+        let (to, jobs) = tokio::sync::mpsc::unbounded_channel();
+        *PINNED.lock().unwrap() = Some(to);
+        tokio::spawn(worker(jobs, backend, tick));
         let listener = TcpListener::bind(("127.0.0.1", port))
             .await
             .expect("listen");

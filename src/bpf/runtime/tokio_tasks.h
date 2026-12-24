@@ -610,13 +610,25 @@ static __noinline u64 timer_late(const struct unit_key *unit, const struct carri
  * A place a task leaves its waker at for whoever has something for it: the
  * AtomicWaker of a channel (tokio's own, and those of the `atomic-waker` and
  * `futures` crates, all of one shape), by its address -> the task that last
- * registered there.
+ * registered there, and the waker it left (both words, as Waker is laid
+ * out). A channel's memory is given back when it is done with and the next
+ * one made may be where it was: an address alone says only who listened at
+ * some channel there. So the waker is looked for where it was left, and
+ * once it is taken, the one it was for is taken to listen there only until
+ * it leaves its thread to wait (`park`: its path's last_park then).
  */
+struct listener {
+	u64 id;
+	u64 waker[2];
+	u64 park;
+	u64 taken;
+};
+
 struct {
 	__uint(type, BPF_MAP_TYPE_LRU_HASH);
 	__uint(max_entries, 16384);
 	__type(key, struct transport_key);
-	__type(value, u64);
+	__type(value, struct listener);
 } TOKIO_LISTENERS SEC(".maps");
 
 /*
@@ -628,15 +640,18 @@ int up_tokio_aw_register(struct pt_regs *ctx)
 {
 	struct carrier *cr = carrier_of_current(false);
 	struct transport_key key = {};
-	u64 id;
+	struct listener l = {};
 
 	if (!cr || !(cr->rt.flags & PROC_F_PARK) || cr->drv || cr->unit.kind != UNIT_TOKIO_TASK ||
 	    !cr->unit.id)
 		return 0;
+	if (bpf_probe_read_user(l.waker, sizeof(l.waker), (void *)c_arg(ctx, 1)) || !l.waker[0] ||
+	    !l.waker[1])
+		return 0;
 	key.addr = c_arg(ctx, 0);
 	key.tgid = cr->unit.tgid;
-	id = cr->unit.id;
-	bpf_map_update_elem(&TOKIO_LISTENERS, &key, &id, BPF_ANY);
+	l.id = cr->unit.id;
+	bpf_map_update_elem(&TOKIO_LISTENERS, &key, &l, BPF_ANY);
 	return 0;
 }
 
@@ -646,26 +661,48 @@ int up_tokio_aw_register(struct pt_regs *ctx)
  * is waiting: one that is awake already (woken for an earlier message, or
  * running) takes this message without being woken, and nothing is scheduled
  * for it (up_tokio_wake). So whose work the listener does next is noted
- * here, by the channel, whether a wake follows or not.
+ * here, by the channel, whether a wake follows or not: by the waker the
+ * listener left, while it is there (this wake takes it); after, while the
+ * task this wake took it for has not left its thread to wait since, and so
+ * still has the channel it was woken from. Not: a task that left the channel
+ * and went on, and whatever channel was made where that one was, whose own
+ * listener has not been polled yet (its waker slot is empty, as is one taken).
+ * The waker is at the start of the AtomicWaker or after its state word.
  */
 SEC("uprobe")
 int up_tokio_aw_wake(struct pt_regs *ctx)
 {
 	struct carrier *cr = carrier_of_current(false);
 	struct transport_key key = {};
+	struct unit_path *p;
+	struct listener *l;
 	struct unit_key unit;
-	u64 *id;
+	u64 slot[3] = {};
+	bool there;
 
 	if (!cr || !(cr->rt.flags & PROC_F_PARK) || cr->drv || cr->unit.kind != UNIT_TOKIO_TASK ||
 	    !cr->unit.id)
 		return 0;
 	key.addr = c_arg(ctx, 0);
 	key.tgid = cr->unit.tgid;
-	id = bpf_map_lookup_elem(&TOKIO_LISTENERS, &key);
-	if (!id || *id == cr->unit.id)
+	l = bpf_map_lookup_elem(&TOKIO_LISTENERS, &key);
+	if (!l || l->id == cr->unit.id)
 		return 0;
-	unit = tokio_task(cr->unit.tgid, *id);
-	path_woken_for(path_of(&unit, false), cr, &unit);
+	if (bpf_probe_read_user(slot, sizeof(slot), (void *)key.addr))
+		return 0;
+	there = (slot[0] == l->waker[0] && slot[1] == l->waker[1]) ||
+		(slot[1] == l->waker[0] && slot[2] == l->waker[1]);
+	unit = tokio_task(cr->unit.tgid, l->id);
+	p = path_of(&unit, false);
+	if (!p || (!there && (!l->taken || p->last_park != l->park))) {
+		bpf_map_delete_elem(&TOKIO_LISTENERS, &key);
+		return 0;
+	}
+	if (there) {
+		l->taken = 1;
+		l->park = p->last_park;
+	}
+	path_woken_for(p, cr, &unit);
 	return 0;
 }
 

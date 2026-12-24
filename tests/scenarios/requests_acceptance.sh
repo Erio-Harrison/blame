@@ -2429,6 +2429,34 @@ hog_case() {
 TK_PATHS="/n?size=200&cpu=600,/s?size=200&cpu=300&sleep=1500,/d?size=200&cpu=300&d=1500,/k?size=200&cpu=300&kids=2&kcpu=800,/bk?size=200&cpu=300&blk=2&bcpu=800"
 TK_TT="$(dirname "$(dirname "$BIN")")/tokio_truth"
 tk_build() { cargo build --release --quiet "$@" --manifest-path "$SCN_DIR/../tools/tokio_truth/Cargo.toml" --target-dir "$TK_TT"; }
+# A channel's memory is given back when it is done with, and the next one
+# made may be where it was. The worker kept apart (wpin) waits on a channel
+# of its own until its sender goes, and drops it; the handler then makes one
+# of the same kind, there, and sends on it before its receiver ran: who
+# registered there last is not who listens there now. The worker, idle,
+# calls the backend for no request every 3 ms (-t); the handler, asleep
+# 20 ms after, makes no call. (Taken by the address alone, every such
+# request was given the worker's next call.)
+reuse_case() {
+    start_server tpc "$BACKEND_PORT" "$WORK/be.bin"
+    spawn "$TK_TT/release/tokio_truth" "$PORT" "$WORK/p_tokio-reuse.bin" -b "$BACKEND_PORT" -p 0 -t 3000
+    SERVER_PID="${_TRACKED[-1]}"
+    sleep 0.5
+    if start_agent "$WORK/p_tokio-reuse.log" --pid "$SERVER_PID"; then
+        load 1 "$DUR" 0 "/r?size=64&wpin=1&wreuse=20000"
+        stop_agent
+        stop_servers
+        run_checker CHECK "$WORKLOADS/calls_check.py" "$WORK/p_tokio-reuse.log" 15000
+        if [[ -n "$CHECK" ]]; then
+            note "$CHECK"
+            (( $(val long) > 100 && $(val long_with_calls) == 0 )) \
+                && ok "tokio-reuse: a channel made where another was is not its old listener's ($(val long) requests, none given the worker's calls)" \
+                || bad "tokio-reuse: $(val long_with_calls) of $(val long) requests given calls they did not make"
+        fi
+    else
+        stop_servers
+    fi
+}
 if { tk_build --offline 2>/dev/null || tk_build; }; then
     pk_run tokio "$TK_TT/release/tokio_truth" 2 8 2000 "$TK_PATHS" && {
         grep -q "^blame: pid $SERVER_PID: .*; why tasks wait followed" "$WORK/p_tokio.log" \
@@ -2447,6 +2475,7 @@ if { tk_build --offline 2>/dev/null || tk_build; }; then
     }
     hog_case tokio-hogs "$TK_TT/release/tokio_truth"
     pk_run tokio-behind "$TK_TT/release/tokio_truth" 2 8 2000 "$BH_PATHS" && bh_expect tokio-behind task
+    reuse_case
 else
     bad "tokio: the test server did not build"
 fi
