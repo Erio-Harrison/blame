@@ -14,7 +14,7 @@ fn main() -> anyhow::Result<()> {
         .source(SRC)
         .clang_args(["-Wall", "-Werror", "-mcpu=v3"])
         .build_and_generate(out.join("blame.skel.rs"))
-        .context("building the eBPF object; is clang installed?")?;
+        .context("building the eBPF object and its skeleton (needs clang, and rustfmt in the Rust toolchain)")?;
     println!("cargo:rerun-if-changed={SRC_DIR}");
     Ok(())
 }
