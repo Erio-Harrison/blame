@@ -14,7 +14,7 @@ at which function and line the request waited.
 
 ## Quick start
 
-It needs root, Linux 5.17 or newer (6.0 on arm64) and a kernel with BTF
+It needs root, Linux 5.17 or newer (6.4 on arm64) and a kernel with BTF
 (`/sys/kernel/btf/vmlinux` is there). On Ubuntu or Debian:
 
 ```shell

@@ -5,7 +5,7 @@ is taken is in [measures.md](measures.md).
 
 ## Running it
 
-blame needs root, Linux 5.17 or newer (6.0 on arm64) and a kernel with BTF
+blame needs root, Linux 5.17 or newer (6.4 on arm64) and a kernel with BTF
 (`/sys/kernel/btf/vmlinux`). On a kernel built without BTF, pass a BTF file
 for it (e.g. from BTFHub) with `--btf PATH`. blame also needs tracefs
 (`/sys/kernel/tracing`), where its tracepoints are found.

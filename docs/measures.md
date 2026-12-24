@@ -6,7 +6,7 @@ options are in [usage.md](usage.md); what the JSON fields mean is printed by
 
 ## What it needs and what it follows
 
-blame needs Linux 5.17 or newer (6.0 on arm64).
+blame needs Linux 5.17 or newer (6.4 on arm64).
 Processes built with Go 1.18–1.27, or with tokio 1.48–1.54 and a symbol table,
 are attributed by goroutine or task instead of by thread; `--threads-only`
 turns that off. gRPC calls (plaintext HTTP/2) are shown by method, status and
