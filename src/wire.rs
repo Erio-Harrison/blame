@@ -357,7 +357,8 @@ pub struct RequestEvent {
     pub helper_other_ns: u64,
     /// Units spawned for the request.
     pub helpers: u32,
-    pub _pad3: u32,
+    /// `REQ_B_*`: what more is known of the fields.
+    pub bits: u32,
     /// Asleep waiting for a file service (NFS, SMB, FUSE, virtiofs): the
     /// request's, and its spawned units'.
     pub blocked_fsvc_ns: u64,
@@ -432,7 +433,16 @@ pub struct RequestEvent {
     /// Of the same waits, what came after the unit was woken, until it was
     /// run again: at no place, and in neither of the two above.
     pub waited_to_run_ns: u64,
+    /// With [`REQ_B_HANDLER_RUNNABLE`]: of [`Self::before_handler_ns`], from
+    /// when the handler was made runnable (spawned to run, or woken) to its
+    /// first run for the request: it waited for a thread. The rest of it the
+    /// request was not the handler's yet (the runtime's own units had not
+    /// read it or handed it over).
+    pub before_handler_runnable_ns: u64,
 }
+
+/// [`RequestEvent::bits`]: [`RequestEvent::before_handler_runnable_ns`] is known.
+pub const REQ_B_HANDLER_RUNNABLE: u32 = 1;
 
 /// The places a request's unit waited at that are kept.
 pub const WAIT_PLACES: usize = 8;
@@ -962,7 +972,8 @@ const _: () = {
     assert!(offset_of!(ProcCfg, tokio_task_id) == 12);
     assert!(size_of::<UnitKey>() == 16);
     assert!(offset_of!(UnitKey, id) == 8);
-    assert!(size_of::<RequestEvent>() == 976);
+    assert!(size_of::<RequestEvent>() == 984);
+    assert!(offset_of!(RequestEvent, before_handler_runnable_ns) == 976);
     assert!(offset_of!(RequestEvent, waited_at) == 576);
     assert!(offset_of!(RequestEvent, waited_elsewhere_ns) == 960);
     assert!(offset_of!(RequestEvent, waited_to_run_ns) == 968);

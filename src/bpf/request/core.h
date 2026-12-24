@@ -74,7 +74,7 @@ static __always_inline void req_abort(u64 id)
  * been had it come back in time.
  */
 static __always_inline u8 handler_times(u64 id, const struct req_state *req, u64 end_ns,
-					u64 *before, u64 *after)
+					u64 *before, u64 *after, u64 *runnable)
 {
 	struct binding *b;
 	u64 on = req->handler_on_ns;
@@ -83,6 +83,7 @@ static __always_inline u8 handler_times(u64 id, const struct req_state *req, u64
 
 	*before = 0;
 	*after = 0;
+	*runnable = (u64)-1;
 	if (!on || !unit_moves(&req->first_unit))
 		return 0;
 	b = bpf_map_lookup_elem(&UNIT_BINDING, &req->first_unit);
@@ -94,6 +95,9 @@ static __always_inline u8 handler_times(u64 id, const struct req_state *req, u64
 	else
 		return 0;
 	*before = on > req->start_ns ? on - req->start_ns : 0;
+	/* Of that, what the handler waited for a thread (units.h: unit_on). */
+	if (req->handler_queued_known)
+		*runnable = req->handler_queued_ns < *before ? req->handler_queued_ns : *before;
 	if (!req->handler_waiting && left && left >= on && left < end_ns)
 		*after = end_ns - left;
 	return REQ_F_HANDLER_TIMED;
@@ -181,7 +185,7 @@ __noinline int req_end_of(u64 id)
 {
 	struct req_state *req;
 	struct request_event *event;
-	u64 end_ns, latency, unread, before, after;
+	u64 end_ns, latency, unread, before, after, runnable;
 	u8 timed;
 	bool answered;
 
@@ -191,7 +195,7 @@ __noinline int req_end_of(u64 id)
 	end_ns = req->end_ns;
 	answered = req->end_answered;
 	latency = end_ns > req->start_ns ? end_ns - req->start_ns : 0;
-	timed = handler_times(id, req, end_ns, &before, &after);
+	timed = handler_times(id, req, end_ns, &before, &after, &runnable);
 	if (answered)
 		hist_add(&REQ_GROUP_HIST, req->cgroup_id, runq_bucket(latency),
 			 REQ_GROUP_INSERT_FAILED);
@@ -308,7 +312,8 @@ __noinline int req_end_of(u64 id)
 			event->waited_elsewhere_ns = req->at_other_ns;
 			event->waited_to_run_ns = req->at_run_ns;
 			event->helpers = (u32)req->helpers;
-			event->_pad3 = 0;
+			event->bits = timed && runnable != (u64)-1 ? REQ_B_HANDLER_RUNNABLE : 0;
+			event->before_handler_runnable_ns = event->bits ? runnable : 0;
 			event->before_handler_ns = before;
 			event->after_handler_ns = after;
 			__builtin_memcpy(event->trace, req->trace, 16);

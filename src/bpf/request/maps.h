@@ -317,6 +317,14 @@ struct req_state {
 	 */
 	u64 handler_on_ns;
 	/*
+	 * With handler_queued_known: of the time to handler_on_ns, what the
+	 * handler waited for a thread: since it was spawned, if that was seen,
+	 * every time it was runnable; otherwise from when it was made runnable
+	 * (no sooner than the request's start) to that run of it.
+	 */
+	u64 handler_queued_ns;
+	u64 handler_queued_known;
+	/*
 	 * When that handler was given another request while this one was in
 	 * flight (a pooled handler moves on before the response is written): it
 	 * left this one then. 0 = it did not.
@@ -455,6 +463,18 @@ struct carrier {
 	u64 deferred;
 	/* tokio: the scheduler let go of the task this thread polls, inside the poll (up_tokio_release): it is over. */
 	u64 poll_over;
+	/*
+	 * Go and tokio, with PROC_F_PARK: the unit this thread was put on at
+	 * run_at (its id, run_unit) had been made runnable at run_woken (0:
+	 * when, not seen) and, if it was seen spawned (at run_spawned; 0: not
+	 * seen), had waited run_queued for a thread since, this wait included
+	 * (request/path.h: path_run).
+	 */
+	u64 run_at;
+	u64 run_woken;
+	u64 run_unit;
+	u64 run_queued;
+	u64 run_spawned;
 	/*
 	 * Go: the runtime's m of this thread, once one was found that names
 	 * the thread (runtime/go.h), and the thread's number as its process

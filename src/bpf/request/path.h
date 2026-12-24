@@ -96,6 +96,8 @@ struct unit_path {
 	 * waited for a CPU before was for other calls (path_cpu).
 	 */
 	u8 clip_answer;
+	/* It was seen spawned (path_spawned): queued_ns is all of its waits for a thread since. */
+	u8 spawn_seen;
 	/*
 	 * What its wake goes back to, until it leaves its thread to wait again:
 	 * data that came at ans_ns on the socket ans_sk, read by the unit the
@@ -115,6 +117,13 @@ struct unit_path {
 	 * before was not for it (path_cpu).
 	 */
 	u64 answer_at;
+	/*
+	 * With spawn_seen: of its life so far, what it waited for a thread, each
+	 * time from when it was made runnable to its run (path_run).
+	 */
+	u64 queued_ns;
+	/* With spawn_seen: when it was spawned. */
+	u64 spawn_ns;
 	/*
 	 * The socket the process calls out on that it last wrote on while it
 	 * worked for others, and when (0: none): what it is handed may be in
@@ -1168,6 +1177,9 @@ static __always_inline void path_spawned(const struct unit_key *unit, u64 now, b
 		return;
 	p->park_ns = now;
 	p->last_park = now;
+	p->spawn_seen = 1;
+	p->spawn_ns = now;
+	p->queued_ns = 0;
 	if (runnable)
 		p->woken_ns = now;
 }
@@ -1336,6 +1348,8 @@ static __always_inline struct unit_path *path_run(const struct unit_key *unit, u
 		return NULL;
 	if (p->woken_ns) {
 		*woken = p->woken_ns;
+		if (p->spawn_seen && now > p->woken_ns)
+			p->queued_ns += now - p->woken_ns;
 		path_add(p, p->woken_ns, now);
 		if (p->cpu_asked)
 			cpu_credit(unit, p->woken_ns, now, now - p->woken_ns);

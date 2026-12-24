@@ -1343,10 +1343,46 @@ if [[ -n "$GO_CMD" ]]; then
             && ok "$name: with no CPU to spare a handler's wait for its response to be written is a wait for a CPU ($cpu%, channel $chan%, $n requests)" \
             || bad "$name: $n requests: $cpu% of their wait is for a CPU, $chan% for a channel"
     }
+    # Of the time before the handler first ran, its waits for a thread: from
+    # when it was spawned, every time it was runnable, to when it ran (with
+    # no CPU to spare most of the time before it; the rest, the goroutine
+    # reading the connection had not got to it). Against bpftrace timing the
+    # same goroutine in the runtime (tools/go_sched_oracle.sh).
+    go_h2_split() {
+        local name=$1 minor off got
+        minor=$("$GO_CMD" env GOVERSION | grep -oP '(?<=go1\.)[0-9]+')
+        case $minor in 23|24) off=160 ;; *) off=152 ;; esac
+        spawn "$WORK/go_truth" "$PORT" "$WORK/r_$name.txt" -p 4 -h2 1
+        SERVER_PID="${_TRACKED[-1]}"
+        sleep 0.5
+        start_agent "$WORK/r_$name.log" --pid "$SERVER_PID" || return 1
+        sudo -n "$SCN_DIR/../tools/go_sched_oracle.sh" "$WORK/go_truth" "$off" >"$WORK/r_$name.oracle" 2>"$WORK/r_$name.oracle.err" &
+        for _ in $(seq 100); do
+            grep -q 'Attaching' "$WORK/r_$name.oracle" "$WORK/r_$name.oracle.err" 2>/dev/null && break
+            sleep 0.1
+        done
+        sleep 1
+        "$WORK/go_truth" h2load "http://127.0.0.1:$PORT" 2 16 "$DUR" "/n?size=200&cpu=8000" >/dev/null 2>&1
+        sudo -n pkill -INT -x bpftrace
+        for _ in $(seq 50); do pgrep -x bpftrace >/dev/null || break; sleep 0.1; done
+        stop_agent
+        stop_servers
+        run_checker got "$WORKLOADS/h2_split_check.py" "$WORK/r_$name.txt" "$WORK/r_$name.oracle" "$WORK/r_$name.log"
+        sv() { echo "$got " | grep -oP "(?<=\b$1=)-?[0-9.]+"; }
+        note "$name: $got"
+        (( $(sv requests) > 300 && $(sv unknown) == 0 && $(sv compared) > 100 && $(sv over) == 0 )) && ge "$(sv within)" 99 \
+            && ok "$name: the handler's waits for a thread before it ran are the runtime's ($(sv blame_us)us against $(sv oracle_us)us, $(sv within)% within 5%, $(sv compared) requests)" \
+            || bad "$name: before_handler_runnable_ns: $got"
+    }
     if [[ -x "$WORK/go_truth" && "$("$WORK/go_truth" h2load 2>&1)" == usage* ]]; then
         go_h2_case go-h2 http
         go_h2_late go-h2-late http
         go_h2_busy go-h2-busy
+        if command -v bpftrace >/dev/null; then
+            go_h2_split go-h2-split
+        else
+            note "no bpftrace; the handler's waits before it ran not compared"
+        fi
         if [[ -n "$HAVE_TLS" ]]; then
             tls_on
             go_h2_case go-h2-tls https

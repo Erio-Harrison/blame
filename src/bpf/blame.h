@@ -352,7 +352,8 @@ struct request_event {
 	u64 helper_other_ns;
 	/* Units spawned for the request. */
 	u32 helpers;
-	u32 _pad3;
+	/* REQ_B_*: what more is known of the fields. */
+	u32 bits;
 	/*
 	 * Asleep waiting for a file service (NFS, SMB, FUSE, virtiofs): the
 	 * request's, and its spawned units'.
@@ -451,7 +452,18 @@ struct request_event {
 	 * place. In none of the two above.
 	 */
 	u64 waited_to_run_ns;
+	/*
+	 * With REQ_B_HANDLER_RUNNABLE: of before_handler_ns, from when the
+	 * handler was made runnable (spawned to run, or woken) to its first
+	 * run for the request: it waited for a thread. The rest of it the
+	 * request was not the handler's yet (the runtime's own units had not
+	 * read it or handed it over).
+	 */
+	u64 before_handler_runnable_ns;
 };
+
+/* request_event.bits: before_handler_runnable_ns is known. */
+#define REQ_B_HANDLER_RUNNABLE 1
 
 /* h2_headers_event.bits */
 /* The first bytes of the frame's payload. */
@@ -733,7 +745,7 @@ ASSERT_OFFSET(struct proc_cfg, grpc_id_off, 18);
 ASSERT_OFFSET(struct proc_cfg, rs_entries_ptr, 20);
 ASSERT_OFFSET(struct proc_cfg, rs_entries_len, 22);
 ASSERT_OFFSET(struct proc_cfg, go_bin, 24);
-ASSERT_LAYOUT(struct request_event, 976);
+ASSERT_LAYOUT(struct request_event, 984);
 ASSERT_OFFSET(struct request_event, req_id, 40);
 ASSERT_OFFSET(struct request_event, first_unit, 64);
 ASSERT_OFFSET(struct request_event, cpu_ns, 96);
@@ -762,6 +774,7 @@ ASSERT_OFFSET(struct request_event, reclaim_ns, 560);
 ASSERT_OFFSET(struct request_event, waited_at, 576);
 ASSERT_OFFSET(struct request_event, waited_elsewhere_ns, 960);
 ASSERT_OFFSET(struct request_event, waited_to_run_ns, 968);
+ASSERT_OFFSET(struct request_event, before_handler_runnable_ns, 976);
 ASSERT_LAYOUT(struct h2_headers_event, 320);
 ASSERT_OFFSET(struct h2_headers_event, data, 64);
 ASSERT_LAYOUT(struct conn_closed_event, 48);

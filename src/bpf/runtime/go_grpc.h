@@ -212,6 +212,11 @@ static __always_inline void go_run_path(struct carrier *cr, const struct unit_ke
 	if (p && p->park_ns && !p->woken_ns)
 		path_wake(unit, NULL, cr, now);
 	p = path_run(unit, now, &woken);
+	cr->run_at = now;
+	cr->run_woken = woken;
+	cr->run_unit = unit->id;
+	cr->run_queued = p ? p->queued_ns : 0;
+	cr->run_spawned = p && p->spawn_seen ? p->spawn_ns : 0;
 	cr->utl_last = p ? tl_latest(p) : 0;
 	if (!p || !woken)
 		return;

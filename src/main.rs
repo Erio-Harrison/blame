@@ -573,7 +573,7 @@ mod test_event {
             helper_mem_ns: 0,
             helper_other_ns: 0,
             helpers: 0,
-            _pad3: 0,
+            bits: 0,
             blocked_fsvc_ns: 0,
             helper_fsvc_ns: 0,
             parked_ns: [0; 7],
@@ -604,6 +604,7 @@ mod test_event {
             waited_at: Default::default(),
             waited_elsewhere_ns: 0,
             waited_to_run_ns: 0,
+            before_handler_runnable_ns: 0,
         }
     }
 }

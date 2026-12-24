@@ -179,6 +179,11 @@ static __always_inline int tokio_poll_enter(u64 header, bool blocking)
 
 		if (p)
 			p->deferred = 0;
+		cr->run_at = now;
+		cr->run_woken = woken;
+		cr->run_unit = unit.id;
+		cr->run_queued = p ? p->queued_ns : 0;
+		cr->run_spawned = p && p->spawn_seen ? p->spawn_ns : 0;
 		cr->utl_last = p ? tl_latest(p) : 0;
 		/*
 		 * What it waited since it was woken is its wait to be run; the

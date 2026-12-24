@@ -11,7 +11,7 @@
 use std::{collections::HashMap, rc::Rc};
 
 use crate::wire::{
-    REQ_F_HANDLER_TIMED, REQ_F_HTTP2, REQ_F_LINE_TRUNCATED, REQ_F_RESET_CLIENT, REQ_F_RESET_SERVER,
+    REQ_B_HANDLER_RUNNABLE, REQ_F_HANDLER_TIMED, REQ_F_HTTP2, REQ_F_LINE_TRUNCATED, REQ_F_RESET_CLIENT, REQ_F_RESET_SERVER,
     RequestEvent,
 };
 
@@ -103,6 +103,9 @@ fn is_id(segment: &str) -> bool {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct OffThread {
     pub before_handler_ns: u64,
+    /// Of `before_handler_ns`, the handler's wait for a thread once it was
+    /// made runnable, where that is known.
+    pub before_handler_runnable_ns: Option<u64>,
     pub after_handler_ns: u64,
     pub parked_ns: u64,
     pub not_seen_ns: u64,
@@ -116,8 +119,12 @@ impl OffThread {
             (0, 0)
         };
         let parked_ns: u64 = event.parked().iter().sum();
+        let before_handler_runnable_ns = (event.flags & REQ_F_HANDLER_TIMED != 0
+            && event.bits & REQ_B_HANDLER_RUNNABLE != 0)
+            .then_some(event.before_handler_runnable_ns.min(before_handler_ns));
         Self {
             before_handler_ns,
+            before_handler_runnable_ns,
             after_handler_ns,
             parked_ns,
             not_seen_ns: off_thread_ns
@@ -181,6 +188,11 @@ pub struct Stats {
     /// `off_thread_ns` in parts (see [`OffThread`]); the by-why part is
     /// `parked_ns` below.
     pub before_handler_ns: u64,
+    /// Of `before_handler_ns`, the handlers' waits for a thread once made
+    /// runnable; and the requests with a `before_handler_ns` where that is
+    /// not known (then the sum is short: not to be shown).
+    pub before_handler_runnable_ns: u64,
+    pub before_handler_unsplit: u64,
     pub after_handler_ns: u64,
     pub not_seen_ns: u64,
     /// Of the timed requests: the goroutines and tasks they spawned, and
@@ -226,6 +238,8 @@ impl Default for Stats {
             blocked_other_ns: 0,
             off_thread_ns: 0,
             before_handler_ns: 0,
+            before_handler_runnable_ns: 0,
+            before_handler_unsplit: 0,
             after_handler_ns: 0,
             not_seen_ns: 0,
             spawned: 0,
@@ -307,6 +321,11 @@ impl Stats {
             let parts = OffThread::of(event, off_thread);
             self.off_thread_ns += off_thread;
             self.before_handler_ns += parts.before_handler_ns;
+            match parts.before_handler_runnable_ns {
+                Some(ns) => self.before_handler_runnable_ns += ns,
+                None if event.flags & REQ_F_HANDLER_TIMED != 0 => self.before_handler_unsplit += 1,
+                None => {}
+            }
             self.after_handler_ns += parts.after_handler_ns;
             self.not_seen_ns += parts.not_seen_ns;
             self.spawned += u64::from(event.helpers);
@@ -348,6 +367,8 @@ impl Stats {
         self.blocked_other_ns += other.blocked_other_ns;
         self.off_thread_ns += other.off_thread_ns;
         self.before_handler_ns += other.before_handler_ns;
+        self.before_handler_runnable_ns += other.before_handler_runnable_ns;
+        self.before_handler_unsplit += other.before_handler_unsplit;
         self.after_handler_ns += other.after_handler_ns;
         self.not_seen_ns += other.not_seen_ns;
         self.spawned += other.spawned;

@@ -617,8 +617,28 @@ static __always_inline void unit_on(const struct carrier *cr, struct binding *b,
 	if (b->source == SRC_RUNTIME && !b->ran && switches_exact(cr)) {
 		b->ran = 1;
 		req = bpf_map_lookup_elem(&REQ_TABLE, &b->req_id);
-		if (req && !req->handler_on_ns)
+		if (req && !req->handler_on_ns) {
+			/*
+			 * This run of it, if the thread is still in the one its
+			 * runtime put it on (it may be named from inside it), and
+			 * when it was made runnable before, as its path says
+			 * (path_run).
+			 */
+			bool run = cr->run_at && cr->run_at <= now && cr->run_unit == cr->unit.id &&
+				   cr->run_woken && cr->run_woken <= cr->run_at;
+
+			/* Spawned for the request: all its waits for a thread are the request's. */
+			if (run && cr->run_spawned && cr->run_spawned >= req->start_ns) {
+				req->handler_queued_ns = cr->run_queued;
+				req->handler_queued_known = 1;
+			} else if (run) {
+				u64 from = cr->run_woken > req->start_ns ? cr->run_woken : req->start_ns;
+
+				req->handler_queued_ns = cr->run_at > from ? cr->run_at - from : 0;
+				req->handler_queued_known = 1;
+			}
 			req->handler_on_ns = now;
+		}
 	}
 	off = off_since(b);
 	b->woke = 0;

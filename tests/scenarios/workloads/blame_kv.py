@@ -77,6 +77,7 @@ def req(r):
         ("blocked_fsvc_lock_ns", t.get("blocked_file_service_lock_ns", 0)),
         ("helper_fsvc_lock_ns", s.get("blocked_file_service_lock_ns", 0)),
         ("before_handler_ns", t.get("before_handler_ns", 0)),
+        ("before_handler_runnable_ns", t.get("before_handler_runnable_ns", -1)),
         ("after_handler_ns", t.get("after_handler_ns", 0)),
         ("irq_ns", t.get("interrupts_ns", 0)), ("helper_irq_ns", s.get("interrupts_ns", 0)),
         ("reclaim_ns", t.get("on_cpu_reclaim_ns", 0)),
@@ -103,7 +104,8 @@ def method(r):
         ("p99_ns", -1 if r["p99_ns"] is None else r["p99_ns"]), ("max_ns", r["max_ns"]),
         ("timed", r["timed"]),
     ]
-    fields += [(f"mean_{key}", value) for key, value in t.items()]
+    # A mean that is not known (null: before_handler_runnable_ns where some were not split): -1.
+    fields += [(f"mean_{key}", -1 if value is None else value) for key, value in t.items()]
     head = " ".join(f"{key}={value}" for key, value in fields)
     return f"method {head} service={text(r['service'])} path={text(path)}"
 
