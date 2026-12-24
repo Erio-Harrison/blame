@@ -71,7 +71,7 @@ enum http_state {
 /* The longest PROXY protocol version 1 line, with its CRLF. */
 #define PROXY_LINE_MAX 107
 /* Version 2's signature from its first NUL on; before it are two CRLF, read as blank lines. */
-static const char PROXY_V2_SIG[8] = "\0\r\nQUIT\n";
+const char PROXY_V2_SIG[8] = "\0\r\nQUIT\n";
 
 #define HF_LENGTH 1
 #define HF_CHUNKED 2
@@ -427,10 +427,15 @@ static __always_inline void http_line_byte(struct http_run *x, u8 ch)
 		h->lpos++;
 }
 
-static const char HTTP_H_LENGTH[16] = "content-length";
-static const char HTTP_H_ENCODING[32] = "transfer-encoding";
-static const char HTTP_CHUNKED[8] = "chunked";
-static const char HTTP_H_TRACE[16] = "traceparent";
+/*
+ * Not static, here and above (PROXY_V2_SIG): clang 14 (Ubuntu 22.04's) leaves a static
+ * array in .rodata without the symbol libbpf places it by, and the kernel
+ * refuses the program's BTF (every one of them at offset 0).
+ */
+const char HTTP_H_LENGTH[16] = "content-length";
+const char HTTP_H_ENCODING[32] = "transfer-encoding";
+const char HTTP_CHUNKED[8] = "chunked";
+const char HTTP_H_TRACE[16] = "traceparent";
 
 /*
  * One byte of a traceparent value; tpos counts the bytes after leading
