@@ -451,7 +451,7 @@ int follow_sleepers(struct bpf_iter__task *ctx)
 	if (!p)
 		return 0;
 	tgid = p->tgid;
-	if (pidns_ino || !p->pid || !proc_bit(tgid) || !traced(tgid) || p->on_cpu || queued(p))
+	if (pidns_ino || !p->pid || !proc_bit(tgid) || !traced(tgid) || task_on_cpu(p) || queued(p))
 		return 0;
 	cr = bpf_task_storage_get(&REQ_CARRIER, p, 0, BPF_LOCAL_STORAGE_GET_F_CREATE);
 	if (!cr) {
@@ -487,7 +487,7 @@ int BPF_PROG(req_waking, struct task_struct *p)
 	if (!queued(p) && cr->runq_ns == 0) {
 		u64 now = bpf_ktime_get_boot_ns();
 
-		cr->runq_ns = now | (p->on_cpu ? RUNQ_RACE : 0);
+		cr->runq_ns = now | (task_on_cpu(p) ? RUNQ_RACE : 0);
 		proc_wait_begin(cr, proc_queue(p), cpu_of(p), now);
 	}
 	if (!cr->off_ns || cr->woken)

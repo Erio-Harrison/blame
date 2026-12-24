@@ -290,6 +290,7 @@ struct task_struct {
 	struct thread_info thread_info;
 	struct thread_struct thread;
 	unsigned int __state;
+	/* An int, or a byte (7.4): read through task_on_cpu() and task_on_rq(). */
 	int on_cpu;
 	int on_rq;
 	struct sched_entity se;

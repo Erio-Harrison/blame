@@ -164,10 +164,21 @@ static __always_inline bool runnable_now(struct task_struct *p)
 	return task_state(p) == 0;
 }
 
+/* Whether the task is on a CPU, and on a run queue. */
+static __always_inline bool task_on_cpu(struct task_struct *task)
+{
+	return BPF_CORE_READ_BITFIELD(task, on_cpu);
+}
+
+static __always_inline bool task_on_rq(struct task_struct *task)
+{
+	return BPF_CORE_READ_BITFIELD(task, on_rq);
+}
+
 /* On the run queue: running, or queued after a preemption. */
 static __always_inline bool queued(struct task_struct *p)
 {
-	if (!p->on_rq)
+	if (!task_on_rq(p))
 		return false;
 	/* With delayed dequeue a sleeping thread can stay on the queue. */
 	if (bpf_core_field_exists(p->se.sched_delayed) && p->se.sched_delayed)
