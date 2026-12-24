@@ -279,7 +279,7 @@ mod tests {
             }
             h
         };
-        let rows = vec![
+        let rows = [
             ("few.service".to_string(), hist(&[(60, 50)])),
             ("quiet.service".to_string(), hist(&[(3, 20_000)])),
             (

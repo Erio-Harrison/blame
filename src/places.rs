@@ -264,7 +264,7 @@ impl Places {
                 }),
             }
         }
-        waited.sort_by(|a, b| b.ns.cmp(&a.ns));
+        waited.sort_by_key(|w| std::cmp::Reverse(w.ns));
         waited
     }
 

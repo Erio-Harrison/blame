@@ -11,8 +11,8 @@
 use std::{collections::HashMap, rc::Rc};
 
 use crate::wire::{
-    REQ_B_HANDLER_RUNNABLE, REQ_F_HANDLER_TIMED, REQ_F_HTTP2, REQ_F_LINE_TRUNCATED, REQ_F_RESET_CLIENT, REQ_F_RESET_SERVER,
-    RequestEvent,
+    REQ_B_HANDLER_RUNNABLE, REQ_F_HANDLER_TIMED, REQ_F_HTTP2, REQ_F_LINE_TRUNCATED,
+    REQ_F_RESET_CLIENT, REQ_F_RESET_SERVER, RequestEvent,
 };
 
 use crate::{
@@ -153,7 +153,7 @@ impl Method {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct Stats {
     pub calls: u64,
     /// Answered with gRPC status 0 ...
@@ -212,49 +212,6 @@ pub struct Stats {
     /// reset, and the longest of them: what a service's latency is of.
     pub answered: Fine,
     pub answered_max_ns: u64,
-}
-
-impl Default for Stats {
-    fn default() -> Self {
-        Self {
-            calls: 0,
-            ok: 0,
-            errors: 0,
-            status_unknown: 0,
-            reset_client: 0,
-            reset_server: 0,
-            no_trace: 0,
-            hist: Fine::default(),
-            max_ns: 0,
-            timed: 0,
-            cpu_ns: 0,
-            irq_ns: 0,
-            runq_ns: 0,
-            disk_ns: 0,
-            memory_ns: 0,
-            file_service_ns: 0,
-            downstream_ns: 0,
-            client_ns: 0,
-            blocked_other_ns: 0,
-            off_thread_ns: 0,
-            before_handler_ns: 0,
-            before_handler_runnable_ns: 0,
-            before_handler_unsplit: 0,
-            after_handler_ns: 0,
-            not_seen_ns: 0,
-            spawned: 0,
-            spawned_cpu_ns: 0,
-            spawned_irq_ns: 0,
-            spawned_runq_ns: 0,
-            spawned_disk_ns: 0,
-            spawned_memory_ns: 0,
-            spawned_file_service_ns: 0,
-            parked_ns: [0; 16],
-            spawned_other_ns: 0,
-            answered: Fine::default(),
-            answered_max_ns: 0,
-        }
-    }
 }
 
 impl Stats {

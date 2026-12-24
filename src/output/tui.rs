@@ -1574,8 +1574,7 @@ fn request_figures(event: &RequestEvent) -> Vec<Group> {
         ));
     }
     let attributed = event.observed_ns + event.retro_ns;
-    if attributed > 0 {
-        let pct = (event.observed_ns * 100 + attributed / 2) / attributed;
+    if let Some(pct) = (event.observed_ns * 100 + attributed / 2).checked_div(attributed) {
         groups.push(Group::new(
             "attributed",
             vec![
@@ -2162,14 +2161,9 @@ fn draw_processes(pen: &mut Pen, state: &State) -> &'static str {
         let end = x + name_w as u16 + 9;
         pen.right(end, y, &fmt_us(row.stats.latency().p50_us), bold());
         let total: u64 = row.parts.iter().sum();
-        if total > 0 {
-            let kind = top_kind(&row.parts);
-            pen.put(
-                end + 2,
-                y,
-                &format!("{} {}%", KINDS[kind], row.parts[kind] * 100 / total),
-                ink(p.dim),
-            );
+        let kind = top_kind(&row.parts);
+        if let Some(pct) = (row.parts[kind] * 100).checked_div(total) {
+            pen.put(end + 2, y, &format!("{} {}%", KINDS[kind], pct), ink(p.dim));
         }
     }
     // What was found out about it, and what these figures are not.
