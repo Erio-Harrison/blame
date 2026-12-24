@@ -131,7 +131,7 @@ pub struct Opt {
     /// TLS library where it hands the plaintext over, in each traced process:
     /// OpenSSL's libssl when it is loaded (`SSL_read`, `SSL_write` and their
     /// `_ex` forms, `SSL_sendfile`), Go's crypto/tls (`(*Conn).Read` and
-    /// `Write`, on arm64), rustls 0.23. Each of those calls then costs a trap
+    /// `Write`), rustls 0.23. Each of those calls then costs a trap
     /// into the kernel, two for Go's: on light requests over TLS that is a
     /// large share of throughput, so it is off unless asked for. Without `--pid`, libssl's
     /// probes are on the file: other programs that use the same libssl pay
