@@ -14,13 +14,22 @@ at which function and line the request waited.
 
 ## Quick start
 
+It needs root, Linux 5.17 or newer (6.0 on arm64) and a kernel with BTF
+(`/sys/kernel/btf/vmlinux` is there). On Ubuntu or Debian:
+
 ```shell
+sudo apt install clang make libelf-dev zlib1g-dev pkg-config curl git
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh   # Rust; skip if you have it
+. "$HOME/.cargo/env"
+git clone https://github.com/Erio-Harrison/blame && cd blame
 cargo build --release
 sudo ./target/release/blame --above 100    # requests slower than 100 ms, and where the time went
 sudo ./target/release/blame --tui          # the same on a screen kept up to date
 ```
 
-It needs root, Linux 5.17 or newer (6.0 on arm64) and a kernel with BTF.
+Requests are followed from when it prints `blame: attached`, a few seconds
+after it starts on a machine with many processes. Stop it with Ctrl-C; it
+prints what it saw over the whole run.
 
 ## Documentation
 
@@ -42,10 +51,13 @@ is Rust. `build.rs` compiles the eBPF programs, generates the Rust skeleton
 and embeds the object in the binary, which links libbpf statically and
 libelf, zlib and zstd dynamically.
 
-1. stable rust toolchain: `rustup toolchain install stable`
+1. stable rust toolchain with rustfmt, which formats the generated skeleton:
+   `rustup toolchain install stable` (rustup's default profile has rustfmt;
+   with the minimal one, `rustup component add rustfmt`)
 1. clang with the BPF target, libelf and zlib headers, e.g. on Ubuntu:
    `apt install clang make libelf-dev zlib1g-dev pkg-config`
-   (add `libbpf-dev` for editor navigation in the C code; the build does not use it)
+   (add `libbpf-dev` for editor navigation in the C code; the build does not use it).
+   Built so and run on Ubuntu 22.04 (clang 14) and 24.04 (clang 18).
 
 Use `cargo build`, `cargo check`, etc. as normal (`CARGO_TARGET_DIR` may
 point elsewhere). `cargo run` runs blame as your user, which cannot load eBPF
