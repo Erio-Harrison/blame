@@ -85,8 +85,9 @@ live_agents() {
 # child stops sudo too, and a stopped sudo never reaps the child once it ends.
 resume_agents() {
     local pid
-    for pid in $(live_agents) $(pgrep -f "^sudo -n $BIN( |$)"); do
-        sudo -n kill -CONT "$pid" 2>/dev/null
+    # The sudo is the agent's parent, however it was invoked.
+    for pid in $(live_agents); do
+        sudo -n kill -CONT "$pid" "$(ps -o ppid= -p "$pid")" 2>/dev/null
     done
 }
 
