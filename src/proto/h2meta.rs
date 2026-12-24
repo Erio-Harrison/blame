@@ -34,7 +34,7 @@ use crate::wire::{
     H2F_PATH_LEN, H2F_REQUEST, H2F_RESPONSE, H2Fields, H2H_FRAME_START, H2H_FROM_START, H2Headers,
 };
 
-use super::hpack::Decoder;
+use super::hpack::{Decoder, Seen};
 
 const FRAME_HEADERS: u8 = 1;
 const FLAG_END_STREAM: u8 = 0x1;
@@ -337,9 +337,12 @@ impl H2Meta {
         let paths = &mut self.paths;
         // The block is a request's first: it has the method.
         let mut first = false;
-        let decoded = dir
-            .decoder
-            .decode(&dir.block, |name, value| match (tx, name) {
+        // A field whose name is not known may be the content-type, if its
+        // value is one a gRPC request's has.
+        let mut maybe_grpc = false;
+        let decoded = dir.decoder.decode_seen(
+            &dir.block,
+            |name, value| match (tx, name) {
                 (false, b":method") => {
                     first = true;
                     meta.method = method(value).map(|_| shared_path(paths, value));
@@ -366,10 +369,18 @@ impl H2Meta {
                     meta.grpc_status = std::str::from_utf8(value).ok().and_then(|v| v.parse().ok());
                 }
                 _ => {}
-            });
+            },
+            |value| maybe_grpc |= value.starts_with(b"application/grpc"),
+        );
         // All of a request's first block was read and it has no
-        // content-type: not gRPC.
-        if matches!(decoded, Ok(true)) && first && meta.grpc.is_none() {
+        // content-type that says gRPC, under a name that is known or one
+        // that is not: not gRPC.
+        let read = match decoded {
+            Ok(Seen::All) => true,
+            Ok(Seen::Values) => !maybe_grpc,
+            _ => false,
+        };
+        if read && first && meta.grpc.is_none() {
             meta.grpc = Some(false);
         }
         if decoded.is_err() {
@@ -782,6 +793,69 @@ mod tests {
             &again,
         );
         assert_eq!(meta.take(1, 11).and_then(|m| m.path), Some("/b".into()));
+    }
+
+    /// On a connection picked up late, a header sent with a new value each
+    /// time keeps a name from before: its value still says it is not the
+    /// content-type of a gRPC call, so the request has its method and its
+    /// answer is known. Not when such a value could be that content-type.
+    #[test]
+    fn a_field_without_its_name_does_not_hide_what_a_request_is() {
+        let mut client = TestEncoder::new();
+        let mut server = TestEncoder::new();
+        let mut meta = H2Meta::default();
+        // Before the agent: the names are in the client's table.
+        client.encode(&[
+            (":method", "GET"),
+            (":path", "/a"),
+            (
+                "traceparent",
+                "00-11111111111111111111111111111111-1111111111111111-01",
+            ),
+            ("content-type", "text/plain"),
+        ]);
+        server.encode(&[(":status", "200")]);
+        let late = H2H_FRAME_START;
+        let mut seq = 0;
+        let mut call = |meta: &mut H2Meta, sid: u32, fields: &[(&str, &str)]| {
+            let block = client.encode(fields);
+            meta.on_headers(&head(1, seq, sid, false, FLAG_END_HEADERS, late, 0), &block);
+            let status = server.encode(&[(":status", "200")]);
+            meta.on_headers(&head(1, seq, sid, true, FLAG_END_HEADERS, late, 0), &status);
+            seq += 1;
+            meta.take(1, sid).unwrap()
+        };
+        let got = call(
+            &mut meta,
+            3,
+            &[
+                (":method", "GET"),
+                (":path", "/b"),
+                (
+                    "traceparent",
+                    "00-22222222222222222222222222222222-2222222222222222-01",
+                ),
+            ],
+        );
+        // The trace id is under a name that is not known: not taken for one.
+        assert_eq!(got.trace, None);
+        assert_eq!(got.name().as_deref(), Some("GET /b"));
+        assert_eq!(got.answer(), Answer::Ok);
+        // A field of which nothing is known (/a, from before): may be anything.
+        let got = call(&mut meta, 5, &[(":method", "GET"), (":path", "/a")]);
+        assert_eq!(got.verb(), None);
+        assert_eq!(got.answer(), Answer::NotKnown);
+        // A value a gRPC call's content-type has, under a name not known
+        // (that of the newest entry, the trace id of the first call here).
+        let mut block = vec![0x83, 0x7e, 16];
+        block.extend_from_slice(b"application/grpc");
+        block.extend_from_slice(&[0x44, 2, b'/', b'c']);
+        meta.on_headers(
+            &head(1, 2, 7, false, FLAG_END_HEADERS, H2H_FRAME_START, 0),
+            &block,
+        );
+        let got = meta.take(1, 7).unwrap();
+        assert_eq!((got.path.as_deref(), got.verb()), (Some("/c"), None));
     }
 
     /// One request and its response on a connection followed from its start.

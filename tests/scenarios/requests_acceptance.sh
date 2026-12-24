@@ -1268,8 +1268,47 @@ if [[ -n "$GO_CMD" ]]; then
             && ok "$name: the goroutines a handler spawned are its request's ($(val kids_exact_pct)% counted, CPU $(val kid_cpu_ok_pct)%, total $(val kid_cpu_err_pct)%)" \
             || bad "$name: spawned: $(val kids_exact_pct)% of $(val kids_n) counted, CPU ok $(val kid_cpu_ok_pct)%, total $(val kid_cpu_err_pct)%"
     }
+    # Attached while the load runs, its connections open. The server reads a
+    # frame's header and its payload in two reads, so no read of it is whole
+    # frames: the connection gets in step over several reads. What its header
+    # blocks say is known as far as it can be: the client's table from before
+    # is not, and a trace id goes under a name from it for good, but a field
+    # with only its name missing still tells the request is no gRPC call, so
+    # its status says how it went.
+    # go_h2_late NAME BASE [agent options]
+    go_h2_late() {
+        local name=$1 base=$2 load reqs calls okd timed
+        shift 2
+        spawn "$WORK/go_truth" "$PORT" "$WORK/r_$name.txt" -p 4 -h2 1
+        SERVER_PID="${_TRACKED[-1]}"
+        sleep 0.5
+        "$WORK/go_truth" h2load "$base://127.0.0.1:$PORT" 2 2 "$((DUR + 12))" \
+            "/n?size=200&cpu=2400,/s?size=200&cpu=1200&sleep=3000&cpu2=1200" >/dev/null 2>&1 &
+        load=$!
+        sleep 1
+        if ! start_agent "$WORK/r_$name.log" --pid "$SERVER_PID" "$@"; then
+            kill "$load" 2>/dev/null
+            return 1
+        fi
+        wait "$load"
+        stop_agent
+        stop_servers
+        reqs=$(grep -c '^req ' "$WORK/r_$name.log")
+        # The run's totals by method, added up.
+        calls=$(grep '^method ' "$WORK/r_$name.log" | grep -oP '(?<= calls=)[0-9]+' | paste -sd+ | bc)
+        okd=$(grep '^method ' "$WORK/r_$name.log" | grep -oP '(?<= ok=)[0-9]+' | paste -sd+ | bc)
+        timed=$(grep '^method ' "$WORK/r_$name.log" | grep -oP '(?<= timed=)[0-9]+' | paste -sd+ | bc)
+        note "requests=$reqs calls=$calls ok=$okd timed=$timed"
+        (( reqs > 500 && ${timed:-0} == ${calls:-0} )) \
+            && ok "$name: requests on connections that were open are reported with their time ($reqs)" \
+            || bad "$name: $reqs requests reported on connections that were open, $timed of $calls with their time"
+        (( ${calls:-0} > 500 && ${okd:-0} * 10 >= ${calls:-0} * 9 )) \
+            && ok "$name: and with how they were answered ($okd of $calls)" \
+            || bad "$name: $okd of $calls requests on connections that were open have a known answer"
+    }
     if [[ -x "$WORK/go_truth" && "$("$WORK/go_truth" h2load 2>&1)" == usage* ]]; then
         go_h2_case go-h2 http
+        go_h2_late go-h2-late http
         if [[ -n "$HAVE_TLS" ]]; then
             tls_on
             go_h2_case go-h2-tls https

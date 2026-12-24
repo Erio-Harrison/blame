@@ -138,6 +138,17 @@ fn entry_cost((name, value): &Entry) -> usize {
     name.as_ref().map_or(0, |name| name.len()) + value.len() + ENTRY_OVERHEAD
 }
 
+/// How much of a block a decoder gave.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Seen {
+    /// Every field, name and value.
+    All,
+    /// Every field's value, some without their names.
+    Values,
+    /// Not every field: of some nothing is known.
+    Part,
+}
+
 pub struct Decoder {
     /// Newest first.
     table: VecDeque<Entry>,
@@ -234,23 +245,44 @@ impl Decoder {
     /// header field in it, in order. `Ok(true)`: every field of the block
     /// was given; `Ok(false)`: some were not (a decoder that joined late did
     /// not know them), so a header that was not given may still be there.
+    #[cfg(test)]
     pub fn decode(
         &mut self,
         block: &[u8],
-        mut field: impl FnMut(&[u8], &[u8]),
+        field: impl FnMut(&[u8], &[u8]),
     ) -> Result<bool, Broken> {
+        self.decode_seen(block, field, |_| {})
+            .map(|seen| seen == Seen::All)
+    }
+
+    /// As `decode`, with `unnamed(value)` called for each field whose value
+    /// is known and whose name is not: a decoder that joined late meets a
+    /// header sent with a new value every time (a trace id) so for as long
+    /// as the connection lives, its name taken from the entry of the time
+    /// before, back to one added before the decoder started. What such a
+    /// field says is not known, but what it does not say is: a value tells
+    /// which headers it cannot be the value of.
+    pub fn decode_seen(
+        &mut self,
+        block: &[u8],
+        mut field: impl FnMut(&[u8], &[u8]),
+        mut unnamed: impl FnMut(&[u8]),
+    ) -> Result<Seen, Broken> {
         let mut at = 0;
-        let mut all = true;
+        let mut seen = Seen::All;
         while at < block.len() {
             let first = block[at];
             if first & 0x80 != 0 {
                 // Indexed header field (6.1).
                 let (index, used) = integer(&block[at..], 7)?;
                 at += used;
-                if let Some((Some(name), value)) = self.entry(index)? {
-                    field(name, value);
-                } else {
-                    all = false;
+                match self.entry(index)? {
+                    Some((Some(name), value)) => field(name, value),
+                    Some((None, value)) => {
+                        unnamed(value);
+                        seen = seen.max(Seen::Values);
+                    }
+                    None => seen = Seen::Part,
                 }
                 continue;
             }
@@ -302,7 +334,8 @@ impl Decoder {
                 if named {
                     field(&name, &value);
                 } else {
-                    all = false;
+                    unnamed(&value);
+                    seen = seen.max(Seen::Values);
                 }
                 if indexed {
                     self.insert(named.then_some(&name[..]), &value);
@@ -312,7 +345,7 @@ impl Decoder {
             self.value = value;
             done?;
         }
-        Ok(all)
+        Ok(seen)
     }
 
     /// The entry at an index of the combined address space (2.3.3): its
@@ -387,8 +420,17 @@ impl TestEncoder {
                 continue;
             }
             // Literal with incremental indexing; the name by reference to
-            // the static table when it is there.
-            match STATIC_TABLE.iter().position(|&(n, _)| n == name) {
+            // the static table when it is there, or to an entry that has it.
+            let named = STATIC_TABLE
+                .iter()
+                .position(|&(n, _)| n == name)
+                .or_else(|| {
+                    self.table
+                        .iter()
+                        .position(|(n, _)| n == name)
+                        .map(|i| i + STATIC_TABLE.len())
+                });
+            match named {
                 Some(i) => Self::integer(&mut out, 0x40, 6, i + 1),
                 None => {
                     out.push(0x40);
@@ -602,8 +644,10 @@ mod tests {
                     "round {round}: {field:?} not in {all:?}"
                 );
             }
-            // The trace id is new on every call: always spelled out.
-            assert!(some.iter().any(|(name, _)| name == "traceparent"));
+            // The trace id is new on every call, its name each time a
+            // reference to the entry of the call before, back to one from
+            // before the decoder joined: never one it knows.
+            assert!(!some.iter().any(|(name, _)| name == "traceparent"));
             if !some.iter().any(|(name, _)| name == ":path") {
                 unknown_paths += 1;
                 last_unknown = round;
