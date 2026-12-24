@@ -20,6 +20,7 @@ mod hist;
 mod identity;
 mod inbox;
 mod methods;
+mod needs;
 mod output;
 mod places;
 mod proc_cpu;

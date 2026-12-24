@@ -11,7 +11,7 @@ use std::{
     ptr::NonNull,
 };
 
-use anyhow::{Context as _, Result, bail};
+use anyhow::{Context as _, Result, anyhow, bail};
 use libbpf_rs::{
     AsRawLibbpf as _, Link, MapCore, MapFlags,
     skel::{OpenSkel as _, Skel as _},
@@ -24,7 +24,7 @@ use super::{
 };
 use crate::{
     bpf::{self, Skel},
-    procfs,
+    needs, procfs,
 };
 
 /// The request programs all carry this prefix.
@@ -40,9 +40,6 @@ const PROBE_PREFIX: &str = "up_";
 /// kilobyte; this holds what tens of thousands of calls a second produce
 /// while the agent is kept from running for a few hundred milliseconds.
 const RING_BYTES: u32 = 8 << 20;
-
-/// The parser runs in `bpf_loop`, which arrived in this kernel version.
-const KERNEL_MIN: (u32, u32) = (5, 17);
 
 impl Attached {
     /// From here on the kernel side ends no request: those that would end
@@ -273,16 +270,6 @@ fn load_programs(opt: &Opt, fsvc: bool) -> Result<Skel> {
 }
 
 pub(super) fn attach(opt: &Opt) -> Result<Attached> {
-    let release = std::fs::read_to_string("/proc/sys/kernel/osrelease")
-        .context("reading the kernel release")?;
-    if !kernel_at_least(&release, KERNEL_MIN) {
-        bail!(
-            "`blame` needs Linux {}.{} or newer; this is {}",
-            KERNEL_MIN.0,
-            KERNEL_MIN.1,
-            release.trim()
-        );
-    }
     for &pid in &opt.pids {
         check_process(Path::new("/proc"), pid)?;
     }
@@ -292,7 +279,7 @@ pub(super) fn attach(opt: &Opt) -> Result<Attached> {
         // An fentry program on a file-service function that could not be
         // loaded (not traceable in this kernel): the rest without them.
         Err(err) => {
-            let skel = load_programs(opt, false).map_err(|_| err)?;
+            let skel = load_programs(opt, false).map_err(|_| not_loaded(err))?;
             eprintln!(
                 "blame: waits for a file service (NFS, FUSE, ...) are not told apart from disk \
                  waits: their hooks did not load"
@@ -386,7 +373,7 @@ pub(super) fn attach(opt: &Opt) -> Result<Attached> {
         let link = unsafe { libbpf_sys::bpf_program__attach(program.as_ptr()) };
         let link = NonNull::new(link)
             .ok_or_else(std::io::Error::last_os_error)
-            .with_context(|| format!("attaching {name}{}", tracefs_hint()))?;
+            .map_err(|err| not_attached(&name, program, err))?;
         // SAFETY: a link libbpf just made, owned by no one else.
         links.push(unsafe { Link::from_ptr(link) });
     }
@@ -465,33 +452,48 @@ fn check_process(proc: &Path, pid: u32) -> Result<()> {
     }
 }
 
-/// Whether `release` (as in `/proc/sys/kernel/osrelease`) is at least `min`.
-/// A release that cannot be read as `major.minor` is let through: the load
-/// itself will say what is missing.
-fn kernel_at_least(release: &str, min: (u32, u32)) -> bool {
-    let mut parts = release
-        .trim()
-        .split(|c: char| !c.is_ascii_digit())
-        .map(str::parse::<u32>);
-    match (parts.next(), parts.next()) {
-        (Some(Ok(major)), Some(Ok(minor))) => (major, minor) >= min,
-        _ => true,
+/// The error for programs that did not load: what the kernel lacks, when
+/// it says so (`needs.rs`), or the loader's own error.
+fn not_loaded(err: anyhow::Error) -> anyhow::Error {
+    match needs::lacking() {
+        Some(lacking) => anyhow!("`blame` cannot run on this kernel{}: {lacking}", release()),
+        None => err,
+    }
+}
+
+/// The error for a program that did not attach. For a program on a kernel
+/// function that the kernel answers "not supported", that in words.
+fn not_attached(
+    name: &str,
+    program: NonNull<libbpf_sys::bpf_program>,
+    err: std::io::Error,
+) -> anyhow::Error {
+    // SAFETY: a loaded program of the object.
+    let attach_type = unsafe { libbpf_sys::bpf_program__expected_attach_type(program.as_ptr()) };
+    let on_function =
+        attach_type == libbpf_sys::BPF_TRACE_FENTRY || attach_type == libbpf_sys::BPF_TRACE_FEXIT;
+    if on_function && err.raw_os_error() == Some(needs::ENOTSUPP) {
+        anyhow!(
+            "`blame` cannot run on this kernel{}: it does not attach programs to its own \
+             functions on this machine (`{name}` was refused as not supported)",
+            release()
+        )
+    } else {
+        anyhow::Error::from(err).context(format!("attaching {name}{}", tracefs_hint()))
+    }
+}
+
+/// The running kernel's release, to go after "this kernel".
+fn release() -> String {
+    match std::fs::read_to_string("/proc/sys/kernel/osrelease") {
+        Ok(release) => format!(" ({})", release.trim()),
+        Err(_) => String::new(),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn kernel_release_is_compared_by_major_and_minor() {
-        assert!(kernel_at_least("6.8.0-147-generic\n", (5, 17)));
-        assert!(kernel_at_least("5.17.0", (5, 17)));
-        assert!(!kernel_at_least("5.15.0-91-generic", (5, 17)));
-        assert!(!kernel_at_least("4.19.1", (5, 17)));
-        // Unreadable: let the load decide.
-        assert!(kernel_at_least("weird", (5, 17)));
-    }
 
     #[test]
     fn a_pid_must_be_a_running_process() {
