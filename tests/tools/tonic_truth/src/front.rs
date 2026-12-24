@@ -5,6 +5,9 @@
 //! after US, over one channel all requests share: one HTTP/2 connection, whose
 //! task hyper wakes for every call to send and for every answer.
 //!
+//! GET /c2?d=US the same, of a second backend on BACKEND2 (the environment;
+//! BACKEND_PORT when unset), over a channel of its own.
+//!
 //! GET /k?pre=US&d=US has a task spawned for the request compute for `pre`,
 //! then ask the front's own listener on PORT + 1 (a line "US", answered after
 //! that long) over a connection of its own, which that very task reads and
@@ -28,6 +31,13 @@ pub async fn serve(port: u16, backend: u16) {
     let channel = Channel::from_shared(format!("http://127.0.0.1:{backend}"))
         .unwrap()
         .connect_lazy();
+    let second = std::env::var("BACKEND2")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(backend);
+    let other = Channel::from_shared(format!("http://127.0.0.1:{second}"))
+        .unwrap()
+        .connect_lazy();
     let delay = TcpListener::bind(("127.0.0.1", port + 1)).await.unwrap();
     tokio::spawn(async move {
         loop {
@@ -43,7 +53,7 @@ pub async fn serve(port: u16, backend: u16) {
             continue;
         };
         let _ = stream.set_nodelay(true);
-        tokio::spawn(connection(stream, channel.clone(), port));
+        tokio::spawn(connection(stream, channel.clone(), other.clone(), port));
     }
 }
 
@@ -65,7 +75,7 @@ async fn answer_late(mut stream: TcpStream) {
     }
 }
 
-async fn connection(mut stream: TcpStream, channel: Channel, port: u16) {
+async fn connection(mut stream: TcpStream, channel: Channel, other: Channel, port: u16) {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
     loop {
@@ -105,6 +115,7 @@ async fn connection(mut stream: TcpStream, channel: Channel, port: u16) {
         };
         let (call, pre) = match path {
             "/c" => (call_backend(&channel, arg("d")).await, 0),
+            "/c2" => (call_backend(&other, arg("d")).await, 0),
             "/k" => helper(arg("pre"), arg("d"), port).await,
             _ => (0, 0),
         };
