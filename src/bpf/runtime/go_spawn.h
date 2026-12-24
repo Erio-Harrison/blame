@@ -94,16 +94,22 @@ int up_go_newproc_ret(struct pt_regs *ctx)
 	struct unit_key unit;
 	u64 newg, goid, req_id;
 
-	if (!cr || !cr->spawn_req)
+	if (!cr)
 		return 0;
 	req_id = cr->spawn_req;
 	cr->spawn_req = 0;
+	/* For a request, or where the waits of every goroutine are followed (path_spawned). */
+	if (!req_id && !(cr->rt.flags & PROC_F_PARK))
+		return 0;
 	newg = go_arg(ctx, 0);
 	goid = newg ? user_u64(newg + cr->rt.go_g_goid) : 0;
 	if (!goid)
 		return 0;
 	unit = goroutine(cr->unit.tgid, goid);
-	bind_spawned(&unit, req_id);
+	if (req_id)
+		bind_spawned(&unit, req_id);
+	if (cr->rt.flags & PROC_F_PARK)
+		path_spawned(&unit, bpf_ktime_get_boot_ns(), true);
 	return 0;
 }
 

@@ -433,8 +433,10 @@ static __always_inline void h2c_handle(const struct unit_key *reader, u64 sk, u3
 	/* Not known: the socket's latest arrival, which is no earlier than the frame's. */
 	if (!at)
 		at = sk_arrived(sk);
-	if (p)
+	if (p) {
 		p->data_clip = at;
+		p->clip_answer = 1;
+	}
 	/* First seen: followed from its next reads on. */
 	if (!h)
 		h2c_new(sk, false, BPF_NOEXIST);

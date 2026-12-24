@@ -231,6 +231,15 @@ int up_tokio_spawn(struct pt_regs *ctx)
 	if (!cr || cr->unit.kind != UNIT_TOKIO_TASK)
 		return 0;
 	header = c_arg(ctx, 1);
+	carrier_cfg(cr);
+	if (cr->rt.flags & PROC_F_PARK) {
+		/* It waits to be polled from where it is scheduled, next (up_tokio_wake). */
+		child = tokio_header_id(header, NULL);
+		if (child) {
+			unit = tokio_task(cr->unit.tgid, child);
+			path_spawned(&unit, bpf_ktime_get_boot_ns(), false);
+		}
+	}
 	ref = bpf_map_lookup_elem(&UNIT_READS, &cr->unit);
 	if (!ref) {
 		/*

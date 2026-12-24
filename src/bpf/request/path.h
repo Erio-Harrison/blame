@@ -90,7 +90,12 @@ struct unit_path {
 	u8 io_data;
 	/* It has requests it works for (UNIT_FOR), or had. */
 	u8 has_for;
-	u8 _pad[1];
+	/*
+	 * Its data_clip is when the answer of a stream it hands on was there
+	 * (request/h2c.h), not merely when what it read had arrived: what it
+	 * waited for a CPU before was for other calls (path_cpu).
+	 */
+	u8 clip_answer;
 	/*
 	 * What its wake goes back to, until it leaves its thread to wait again:
 	 * data that came at ans_ns on the socket ans_sk, read by the unit the
@@ -105,6 +110,12 @@ struct unit_path {
 	/* When what it last read from rd_sk had arrived. */
 	u64 rd_at;
 	/*
+	 * Its latest wake was the answer to its request's call, there at this
+	 * time (path_takeover; 0: it was not): what its waker waited for a CPU
+	 * before was not for it (path_cpu).
+	 */
+	u64 answer_at;
+	/*
 	 * The socket the process calls out on that it last wrote on while it
 	 * worked for others, and when (0: none): what it is handed may be in
 	 * what it has written already (path_woken_for).
@@ -118,6 +129,21 @@ struct unit_path {
 	 */
 	u64 via;
 	u8 hops;
+	/*
+	 * A unit woken by this one had waited since before this one last left
+	 * its thread: its path, which begins anew each time it leaves, does
+	 * not reach back that far, and its waits for a CPU are kept on a
+	 * timeline from then on (TL_CPU; path_cpu).
+	 */
+	u8 cpu_asked;
+	/* When it last left its thread to wait (kept while it runs). */
+	u64 last_park;
+	/*
+	 * Of the wait that just ended, what the unit that woke it had on that
+	 * timeline: its own waits for a CPU and those of what it waited for in
+	 * turn, over the whole of this wait (0: none, or not kept).
+	 */
+	u64 cpu_ns;
 	/* The stretches it was stopped so, the latest PATH_GCS (to 0: none). */
 	u64 gfrom[PATH_GCS];
 	u64 gto[PATH_GCS];
@@ -603,6 +629,7 @@ static __always_inline void path_inherit(struct unit_path *dst, const struct uni
 		path_add(dst, f, src->to[i]);
 	}
 	dst->data_clip = clip;
+	dst->clip_answer = 0;
 #pragma unroll
 	for (int i = 0; i < PATH_GCS; i++) {
 		u64 f = src->gfrom[i] > clip ? src->gfrom[i] : clip;
@@ -641,6 +668,7 @@ static __always_inline void path_from_thread(struct unit_path *dst, const struct
 
 	dst->n = 0;
 	dst->data_clip = 0;
+	dst->clip_answer = 0;
 	dst->bfrom[0] = dst->bto[0] = dst->bfrom[1] = dst->bto[1] = 0;
 #pragma unroll
 	for (int i = 0; i < PATH_GCS; i++)
@@ -726,6 +754,8 @@ static __always_inline void path_park(const struct unit_key *unit, u64 now, u64 
 	for (int i = 0; i < PATH_GCS; i++)
 		p->gfrom[i] = p->gto[i] = 0;
 	p->n = 0;
+	p->last_park = now;
+	p->cpu_ns = 0;
 	if (p->has_for)
 		for_turn(unit);
 	p->rd_run = 0;
@@ -746,6 +776,7 @@ static __always_inline void path_park(const struct unit_key *unit, u64 now, u64 
 		p->parked_sk = sk;
 	p->sk_guess = guess;
 	p->data_clip = 0;
+	p->clip_answer = 0;
 }
 
 /* The timeline of `kind` of a thread or a unit (struct wait_tl), made if asked. */
@@ -1019,6 +1050,7 @@ static __noinline int path_takeover(struct unit_path *p, const struct unit_key *
 	if (!p || !wakee)
 		return 0;
 	t0 = p->park_ns;
+	p->answer_at = 0;
 #pragma unroll
 	for (int k = 0; k < TL_KINDS; k++)
 		p->tl_ns[k] = 0;
@@ -1071,6 +1103,8 @@ static __noinline int path_takeover(struct unit_path *p, const struct unit_key *
 		p->ans_ns = at;
 		if (sk)
 			answer = path_answer(wakee, sk, at, &afrom, t0);
+		if (answer)
+			p->answer_at = at;
 	}
 #pragma unroll
 	for (int k = 0; k < TL_KINDS; k++) {
@@ -1115,6 +1149,107 @@ static __noinline int path_takeover(struct unit_path *p, const struct unit_key *
 }
 
 /*
+ * `unit` was made at `now`, to run when a thread takes it (`runnable`), or
+ * once its runtime is told to (not: the wake that follows says when). Until
+ * it runs it waits for a CPU like one that was woken, and that wait is on
+ * its path for what it wakes: a goroutine started to do one thing and wake
+ * its maker spends, where there is no CPU to spare, most of its life so.
+ */
+static __always_inline void path_spawned(const struct unit_key *unit, u64 now, bool runnable)
+{
+	struct unit_path *p = path_of(unit, true);
+
+	if (!p || p->park_ns || p->woken_ns)
+		return;
+	p->park_ns = now;
+	p->last_park = now;
+	if (runnable)
+		p->woken_ns = now;
+}
+
+/* The timeline of a unit's waits for a CPU: no kind of wait a request is shown, a key of WAIT_TL only. */
+#define TL_CPU TL_KINDS
+
+/* `unit` waited `dur` for a CPU between `start` and `end`, itself or what it waited for: on its timeline, if one is kept. */
+static __noinline int cpu_credit(const struct unit_key *unit, u64 start, u64 end, u64 dur)
+{
+	struct wait_tl *tl;
+
+	if (!unit || !dur || end <= start)
+		return 0;
+	tl = tl_of(unit, TL_CPU, true);
+	if (tl)
+		tl_add(tl, start, end, dur > end - start ? end - start : dur);
+	return 0;
+}
+
+/*
+ * `wakee` (path `p`) is woken at `now` by the unit `waker` (path `w`), after
+ * a wait since p->park_ns. A path holds the waits for a CPU that led to its
+ * unit's latest run, and is begun anew when the unit leaves its thread: it
+ * says nothing of the runs before. A unit others queue on runs many times
+ * during the wait of one of them (the goroutine that serves an HTTP/2
+ * connection writes one stream's frames after another's, each write by a
+ * goroutine of its own it waits for; on a machine with no CPU to spare every
+ * one of those waits to run, and a handler that waited 35 ms for its turn
+ * was told it waited for a channel, 3 ms of it for a CPU). So a waker that
+ * has left its thread since the wakee began to wait keeps a timeline of its
+ * waits for a CPU from then on: its own (path_run), and what its path took
+ * over of its wakers' at each wake (here). The wakee is given what that
+ * timeline has of its wait (p->cpu_ns; path_waker).
+ *
+ * A wake that is the answer to the wakee's request's call (path_takeover:
+ * p->answer_at) counts from when that answer was there: before it, the
+ * waker's waits were for others' (a goroutine that reads the answers of all
+ * calls on one connection waits for a CPU for each of them, and a call whose
+ * answer was not there yet did not wait with it; counted from the wait's
+ * start, the time the backend took was put down as waits for a CPU). Not
+ * from when whatever the waker read last arrived: what a connection's
+ * reader hands on to the goroutine that writes for every stream is other
+ * streams' frames, not what a handler waiting for its write waits for. The
+ * same for a wake by the reader of an HTTP/2 client connection, which says
+ * when the answer it hands on was there (w->clip_answer).
+ */
+static __noinline int path_cpu(struct unit_path *p, const struct unit_key *wakee,
+			       const struct unit_key *waker, struct unit_path *w, u64 now)
+{
+	struct tl_ask ask = {};
+	u64 t0, own;
+
+	if (!p || !wakee)
+		return 0;
+	t0 = p->park_ns;
+	p->cpu_ns = 0;
+	if (p->answer_at > t0)
+		t0 = p->answer_at;
+	if (w && w->clip_answer && w->data_clip > t0)
+		t0 = w->data_clip;
+	if (!t0 || now <= t0)
+		return 0;
+	if (w && waker && waker->kind) {
+		if (w->last_park > t0)
+			w->cpu_asked = 1;
+		if (w->cpu_asked) {
+			ask.unit = *waker;
+			ask.t0 = t0;
+			ask.now = now;
+			ask.kind = TL_CPU;
+			ask.has_unit = 1;
+			tl_window(&ask);
+			p->cpu_ns = ask.d > now - t0 ? now - t0 : ask.d;
+		}
+	}
+	if (p->cpu_asked) {
+		/* What its own wait was made of, for those that wait for it in turn. */
+		own = path_sum(p, t0, now);
+		if (own < p->cpu_ns)
+			own = p->cpu_ns;
+		cpu_credit(wakee, t0, now, own);
+	}
+	return 0;
+}
+
+/*
  * `wakee` is made runnable at `now`, by the unit `waker` (kind 0: by the
  * thread `cr` of the runtime itself, or none known). Only after it was seen
  * to leave its thread: a wait older than the agent is not cut where it began.
@@ -1123,7 +1258,7 @@ static __always_inline struct unit_path *path_wake(const struct unit_key *wakee,
 						   const struct unit_key *waker,
 						   const struct carrier *cr, u64 now)
 {
-	struct unit_path *p = path_of(wakee, false), *w;
+	struct unit_path *p = path_of(wakee, false), *w = NULL;
 
 	if (!p || !p->park_ns || p->woken_ns)
 		return p;
@@ -1158,6 +1293,7 @@ static __always_inline struct unit_path *path_wake(const struct unit_key *wakee,
 		p->n = 0;
 	}
 	path_takeover(p, wakee, waker, now);
+	path_cpu(p, wakee, waker, w, now);
 	/*
 	 * Its own wait, where what it waited for is known, for what it wakes in
 	 * turn: an answer on a socket the process called out on or the client
@@ -1196,6 +1332,8 @@ static __always_inline struct unit_path *path_run(const struct unit_key *unit, u
 	if (p->woken_ns) {
 		*woken = p->woken_ns;
 		path_add(p, p->woken_ns, now);
+		if (p->cpu_asked)
+			cpu_credit(unit, p->woken_ns, now, now - p->woken_ns);
 	}
 	p->woken_ns = 0;
 	p->park_ns = 0;
@@ -1207,7 +1345,8 @@ static __always_inline struct unit_path *path_run(const struct unit_key *unit, u
  * that wait, what its waker's path waited for a CPU (PARK_WAKER), what the
  * runtime had not looked for the data yet (PARK_BUSY), and what the thread
  * and the unit that passed the wake on waited for meanwhile, by kind
- * (PARK_WAKER_DISK and on; path_takeover). All are taken out of the wait's
+ * (PARK_WAKER_DISK and on; path_takeover), and what the waker's earlier runs
+ * waited for a CPU (path_cpu). All are taken out of the wait's
  * reason: what is returned. `room`: what of the wait is the unit's own.
  */
 static __always_inline u64 path_waker(struct req_state *req, const struct unit_path *p, u64 off,
@@ -1263,6 +1402,21 @@ static __always_inline u64 path_waker(struct req_state *req, const struct unit_p
 		if (d)
 			__sync_fetch_and_add(&req->park[PARK_WAKER_DISK + k], d);
 		taken += d;
+	}
+	/*
+	 * What the waker's timeline has of waits for a CPU beyond its path's
+	 * (the runs of it before its last), of what nothing else accounts for:
+	 * a wait known to be for an answer or a disk is that, whatever else
+	 * the one that passed it on had to wait for besides.
+	 */
+	if (p->cpu_ns > waker) {
+		u64 more = p->cpu_ns - waker;
+
+		if (more > room - taken)
+			more = room - taken;
+		if (more)
+			__sync_fetch_and_add(&req->park[PARK_WAKER], more);
+		taken += more;
 	}
 	return taken;
 }

@@ -210,6 +210,22 @@ run_checker() {
 }
 val() { echo "$CHECK" | grep -oP "(?<=\b$1=)-?[0-9.]+"; }
 
+# wait_shares LOG: requests, and what percent of the time their unit was
+# off its thread was a wait for a CPU (its own or its wakers'), for a channel
+# or another task, for nothing known.
+wait_shares() {
+    python3 - "$WORKLOADS" "$1" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+import http_check
+reqs = http_check.load_kernel(sys.argv[2])
+keys = [k for r in reqs[:1] for k in r if k.startswith("parked_")]
+total = sum(r.get(k, 0) for r in reqs for k in keys) or 1
+share = lambda names: 100 * sum(r.get("parked_" + n + "_ns", 0) for r in reqs for n in names) // total
+print(len(reqs), share(["runnable", "waker_cpu"]), share(["channel", "task", "sync"]), share(["other"]))
+PY
+}
+
 # Idle time the server reported, in microseconds (label 1 = idle).
 truth_idle_us() {
     python3 - "$1" <<'EOF'
@@ -1306,9 +1322,31 @@ if [[ -n "$GO_CMD" ]]; then
             && ok "$name: and with how they were answered ($okd of $calls)" \
             || bad "$name: $okd of $calls requests on connections that were open have a known answer"
     }
+    # No CPU to spare: sixty-four requests at a time that only compute, on
+    # four scheduler threads. A handler waits for the goroutine that serves
+    # its connection to write its response, which writes one stream's frames
+    # after another's, each by a goroutine of its own that has to wait for a
+    # thread like everything else: the handler's wait is for a CPU, through
+    # them, more than for a channel.
+    go_h2_busy() {
+        local name=$1 n cpu chan other
+        spawn "$WORK/go_truth" "$PORT" "$WORK/r_$name.txt" -p 4 -h2 1
+        SERVER_PID="${_TRACKED[-1]}"
+        sleep 0.5
+        start_agent "$WORK/r_$name.log" --pid "$SERVER_PID" || return 1
+        "$WORK/go_truth" h2load "http://127.0.0.1:$PORT" 2 32 "$DUR" "/n?size=200&cpu=2400" >/dev/null 2>&1
+        stop_agent
+        stop_servers
+        read -r n cpu chan other <<<"$(wait_shares "$WORK/r_$name.log")"
+        note "$name: requests=$n waiting for a CPU $cpu%, for a channel $chan%, not known $other%"
+        (( n > 500 && cpu > chan )) \
+            && ok "$name: with no CPU to spare a handler's wait for its response to be written is a wait for a CPU ($cpu%, channel $chan%, $n requests)" \
+            || bad "$name: $n requests: $cpu% of their wait is for a CPU, $chan% for a channel"
+    }
     if [[ -x "$WORK/go_truth" && "$("$WORK/go_truth" h2load 2>&1)" == usage* ]]; then
         go_h2_case go-h2 http
         go_h2_late go-h2-late http
+        go_h2_busy go-h2-busy
         if [[ -n "$HAVE_TLS" ]]; then
             tls_on
             go_h2_case go-h2-tls https

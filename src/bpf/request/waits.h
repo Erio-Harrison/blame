@@ -485,7 +485,8 @@ static __always_inline void unit_gone(const struct unit_key *unit)
 	bpf_map_delete_elem(&UNIT_READS, unit);
 	bpf_map_delete_elem(&UNIT_FOR, unit);
 	tl.unit = *unit;
-	for (u32 k = 0; k < TL_KINDS; k++) {
+	/* And the one of its waits for a CPU (TL_CPU, the kind after the last). */
+	for (u32 k = 0; k <= TL_KINDS; k++) {
 		tl.kind = k;
 		bpf_map_delete_elem(&WAIT_TL, &tl);
 	}
