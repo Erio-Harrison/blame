@@ -370,6 +370,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_arch = "x86_64")]
     fn this_test_binary_has_a_table() {
         let image = std::fs::read("/proc/self/exe").expect("read");
         let elf = Elf::parse(&image).expect("ELF");
