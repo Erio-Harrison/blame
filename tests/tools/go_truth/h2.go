@@ -11,13 +11,15 @@ package main
 // connection as it is over HTTP/1. The handler logs what it did itself, by
 // the trace id the load gives every request, one line a request:
 //
-//	H TRACE PATH cpu=NS sleep=NS chan=NS sync=NS wg=NS kids=N kidcpu=NS
+//	H TRACE PATH cpu=NS sleep=NS chan=NS sync=NS wg=NS kids=N kidcpu=NS body=NS goid=N
 //
 // cpu: what the handler's goroutine took up to its response (see meter),
 // sleep/chan/sync: how long it was in time.Sleep, waited on a channel a
 // timer closes and for a mutex a timer unlocks (sleep=US, pch=US, pmu=US),
 // wg: how long it waited for the goroutines it spawned (kids=N, each
-// spinning kcpu=US), kidcpu: what those took.
+// spinning kcpu=US), kidcpu: what those took, body: how long it read the
+// request's body, after the first spin, goid: the handler goroutine's number. The body is size=N bytes,
+// rep=N times over.
 
 import (
 	"crypto/tls"
@@ -26,6 +28,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -34,8 +37,8 @@ import (
 )
 
 type h2rec struct {
-	trace, path                         string
-	cpu, sleep, ch, sync, wg, kids, kid uint64
+	trace, path                                     string
+	cpu, sleep, ch, sync, wg, kids, kid, body, goid uint64
 }
 
 // What the handlers did: handed over without waiting, kept by one goroutine.
@@ -48,11 +51,18 @@ var (
 func handleH2(w http.ResponseWriter, r *http.Request) {
 	own := new(meter)
 	own.resume()
-	rec := h2rec{path: r.URL.Path}
+	rec := h2rec{path: r.URL.Path, goid: goid()}
 	if tp := r.Header.Get("traceparent"); len(tp) >= 35 {
 		rec.trace = tp[3:35]
 	}
 	spin(param(r, "cpu"))
+	if r.ContentLength != 0 {
+		own.pause()
+		t0 := time.Now()
+		io.Copy(io.Discard, r.Body)
+		rec.body = uint64(time.Since(t0))
+		own.resume()
+	}
 	if us := param(r, "sleep"); us > 0 {
 		own.pause()
 		t0 := time.Now()
@@ -104,14 +114,18 @@ func handleH2(w http.ResponseWriter, r *http.Request) {
 	if size > len(body) {
 		size = len(body)
 	}
-	w.Header().Set("Content-Length", strconv.Itoa(size))
+	// rep=N: the body N times over (past what a client lets be sent unread).
+	reps := max(param(r, "rep"), 1)
+	w.Header().Set("Content-Length", strconv.Itoa(size*reps))
 	own.pause()
 	rec.cpu = own.total
 	select {
 	case h2recs <- rec:
 	default:
 	}
-	w.Write(body[:size])
+	for range reps {
+		w.Write(body[:size])
+	}
 }
 
 func serveH2(l net.Listener) {
@@ -139,8 +153,8 @@ func writeH2Log(path string) {
 	h2mu.Lock()
 	var out strings.Builder
 	for _, r := range h2kept {
-		fmt.Fprintf(&out, "H %s %s cpu=%d sleep=%d chan=%d sync=%d wg=%d kids=%d kidcpu=%d\n",
-			r.trace, r.path, r.cpu, r.sleep, r.ch, r.sync, r.wg, r.kids, r.kid)
+		fmt.Fprintf(&out, "H %s %s cpu=%d sleep=%d chan=%d sync=%d wg=%d kids=%d kidcpu=%d body=%d goid=%d\n",
+			r.trace, r.path, r.cpu, r.sleep, r.ch, r.sync, r.wg, r.kids, r.kid, r.body, r.goid)
 	}
 	os.WriteFile(path, []byte(out.String()), 0o644)
 }
@@ -157,6 +171,13 @@ func h2load(args []string) {
 	streams, _ := strconv.Atoi(args[2])
 	secs, _ := strconv.ParseFloat(args[3], 64)
 	paths := strings.Split(args[4], ",")
+	// H2_READ_SLEEP=US: a slow client, that reads each response 16 KB at a
+	// time with a sleep between.
+	nap, _ := strconv.Atoi(os.Getenv("H2_READ_SLEEP"))
+	// H2_BODY_KB=N, H2_BODY_SLEEP=US: each request a POST whose body is N KB,
+	// sent 16 KB at a time with a sleep between.
+	bodyKB, _ := strconv.Atoi(os.Getenv("H2_BODY_KB"))
+	bodyNap, _ := strconv.Atoi(os.Getenv("H2_BODY_SLEEP"))
 	end := time.Now().Add(time.Duration(secs * float64(time.Second)))
 	run := uint64(time.Now().UnixNano())
 	var n, ok uint64
@@ -179,13 +200,29 @@ func h2load(args []string) {
 				defer all.Done()
 				for time.Now().Before(end) {
 					i := atomic.AddUint64(&n, 1)
-					req, _ := http.NewRequest("GET", base+paths[i%uint64(len(paths))], nil)
+					var req *http.Request
+					if bodyKB > 0 {
+						req, _ = http.NewRequest("POST", base+paths[i%uint64(len(paths))], &slowBody{left: bodyKB << 10, nap: bodyNap})
+						req.ContentLength = int64(bodyKB << 10)
+					} else {
+						req, _ = http.NewRequest("GET", base+paths[i%uint64(len(paths))], nil)
+					}
 					req.Header.Set("traceparent", fmt.Sprintf("00-%016x%016x-0000000000000001-01", run, i))
 					resp, err := cl.Do(req)
 					if err != nil {
 						continue
 					}
-					io.Copy(io.Discard, resp.Body)
+					if nap > 0 {
+						chunk := make([]byte, 16<<10)
+						for {
+							if _, err := io.ReadFull(resp.Body, chunk); err != nil {
+								break
+							}
+							time.Sleep(time.Duration(nap) * time.Microsecond)
+						}
+					} else {
+						io.Copy(io.Discard, resp.Body)
+					}
 					resp.Body.Close()
 					if resp.StatusCode == 200 && resp.ProtoMajor == 2 {
 						atomic.AddUint64(&ok, 1)
@@ -196,4 +233,37 @@ func h2load(args []string) {
 	}
 	all.Wait()
 	fmt.Printf("sent=%d answered_h2=%d\n", n, ok)
+}
+
+// A request body handed over 16 KB at a time, with a sleep before each but the first.
+type slowBody struct {
+	left, nap int
+	started   bool
+}
+
+func (b *slowBody) Read(p []byte) (int, error) {
+	if b.left == 0 {
+		return 0, io.EOF
+	}
+	if b.started && b.nap > 0 {
+		time.Sleep(time.Duration(b.nap) * time.Microsecond)
+	}
+	b.started = true
+	n := min(len(p), 16<<10, b.left)
+	clear(p[:n])
+	b.left -= n
+	return n, nil
+}
+
+// The number of the goroutine that calls it, as runtime.Stack spells it
+// ("goroutine N [...").
+func goid() uint64 {
+	var buf [64]byte
+	n := runtime.Stack(buf[:], false)
+	f := strings.Fields(string(buf[:n]))
+	if len(f) < 2 {
+		return 0
+	}
+	id, _ := strconv.ParseUint(f[1], 10, 64)
+	return id
 }
