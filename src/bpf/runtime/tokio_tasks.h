@@ -120,6 +120,37 @@ static __always_inline void task_gone(const struct unit_key *unit)
 	bpf_map_delete_elem(&TOKIO_BLOCKING, unit);
 }
 
+/*
+ * <Arc<Handle> as task::Schedule>::release(&self, task): the scheduler lets
+ * go of a task that is over (its future returned, it was cancelled, the
+ * runtime shuts down), every task once, while it is still there. Inside its
+ * own last poll the poll's end takes it as over (tokio_poll_leave), after
+ * what it did in that poll is settled; anywhere else its records go now.
+ * The state the poll's end reads otherwise is in memory the poll may have
+ * given back: a task nobody waits for is freed inside it, and the allocator
+ * writes over where it was (glibc keeps its free lists there), as often
+ * without the bit as with it. Tasks that ended so stayed in the tables until
+ * newer ones pushed them out: a third of those of a front that has a task of
+ * its own call out for each request.
+ */
+SEC("uprobe")
+int up_tokio_release(struct pt_regs *ctx)
+{
+	struct carrier *cr = carrier_of_current(false);
+	u64 header = user_u64(c_arg(ctx, 1)), id = tokio_header_id(header, NULL);
+	struct unit_key unit;
+
+	if (!id)
+		return 0;
+	if (cr && cr->poll_hdr == header) {
+		cr->poll_over = 1;
+		return 0;
+	}
+	unit = tokio_task((u32)(bpf_get_current_pid_tgid() >> 32), id);
+	task_gone(&unit);
+	return 0;
+}
+
 /* A thread starts polling the task whose header is `header` (`blocking`: of the blocking pool). */
 static __always_inline int tokio_poll_enter(u64 header, bool blocking)
 {
@@ -135,6 +166,7 @@ static __always_inline int tokio_poll_enter(u64 header, bool blocking)
 	if (!id)
 		return 0;
 	cr->poll_hdr = header;
+	cr->poll_over = 0;
 	cr->deferred = 0;
 	unit = tokio_task(cr->unit.tgid, id);
 	if (!blocking && (cr->rt.flags & PROC_F_TOKIO_BLOCKING) &&
@@ -173,15 +205,16 @@ static __always_inline int tokio_poll_leave(void)
 	cr->in_blocking = 0;
 	now = bpf_ktime_get_boot_ns();
 	/*
-	 * Its last poll, if its state (the first word of its header) says it
-	 * is complete: it waits for nothing and is not polled again, and its
-	 * records go (request/waits.h: unit_gone). A task nobody waits for is
-	 * freed inside that poll; whatever is read from where it was, the task
-	 * is over, and only a task that is over can be read as complete.
+	 * Its last poll, if the scheduler let go of it inside it
+	 * (up_tokio_release) or, where that is not probed, its state (the
+	 * first word of its header) says it is complete: it waits for nothing
+	 * and is not polled again, and its records go (request/waits.h:
+	 * unit_gone).
 	 */
 	ended = cr->poll_hdr && cr->unit.kind == UNIT_TOKIO_TASK && cr->unit.id &&
-		(user_u64(cr->poll_hdr) & TOKIO_COMPLETE);
+		(cr->poll_over || (user_u64(cr->poll_hdr) & TOKIO_COMPLETE));
 	cr->poll_hdr = 0;
+	cr->poll_over = 0;
 	/* Done with this poll: it waits for whatever wakes it (request/path.h). */
 	if (!ended && (cr->rt.flags & PROC_F_PARK) && cr->unit.kind == UNIT_TOKIO_TASK && cr->unit.id) {
 		path_park(&cr->unit, now, cr->would_block ? cr->wb_sk : cr->last_sk, !cr->would_block, false, 0);

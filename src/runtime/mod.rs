@@ -66,6 +66,10 @@ pub enum ProbeAt {
     /// tokio: `runtime::task::waker::clone_waker`, where a copy of a task's
     /// waker is made for what will wake it. Only with `--where`.
     TokioWakerClone,
+    /// tokio: `<Arc<Handle> as task::Schedule>::release` (one per scheduler
+    /// flavour), where the scheduler lets go of a task that is over, however
+    /// it ended (the task the second argument).
+    TokioRelease,
     /// tokio: `scheduler::defer::Defer::defer`, where a task leaves its
     /// waker with the runtime to be run again (`yield_now`, a used-up budget).
     TokioDefer,

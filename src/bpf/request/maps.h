@@ -453,6 +453,8 @@ struct carrier {
 	u64 poll_hdr;
 	/* tokio: the task this thread polls has left its waker with the runtime, to be woken once the poll is over (up_tokio_defer). */
 	u64 deferred;
+	/* tokio: the scheduler let go of the task this thread polls, inside the poll (up_tokio_release): it is over. */
+	u64 poll_over;
 	/*
 	 * Go: the runtime's m of this thread, once one was found that names
 	 * the thread (runtime/go.h), and the thread's number as its process

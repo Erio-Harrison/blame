@@ -50,6 +50,21 @@ fn task_probes(elf: &Elf) -> Vec<Probe> {
     };
     let mut polls = poll_fns(false);
     polls.extend(poll_fns(true));
+    // Where the scheduler lets go of a task that is over: tokio's own impls
+    // of `task::Schedule::release` (each scheduler's, the blocking pool's),
+    // in the v0 mangling and in the legacy one, which spells a trait impl's
+    // path out with `..`.
+    let releases = elf
+        .functions_where(|name| {
+            (find(name, b"5tokio").is_some() && find(name, b"4task8Schedule7release").is_some())
+                || find(name, b"tokio..runtime..task..Schedule$GT$7release").is_some()
+        })
+        .into_iter()
+        .filter_map(|addr| elf.file_offset(addr))
+        .map(|offset| Probe {
+            at: ProbeAt::TokioRelease,
+            offset,
+        });
     let spawns = at(
         ProbeAt::TokioSpawn,
         &["5tokio", "OwnedTasks", "10bind_inner"],
@@ -57,7 +72,7 @@ fn task_probes(elf: &Elf) -> Vec<Probe> {
     if polls.is_empty() || spawns.is_empty() {
         return Vec::new();
     }
-    polls.into_iter().chain(spawns).collect()
+    polls.into_iter().chain(spawns).chain(releases).collect()
 }
 
 /// What tells why a task waits (`bpf/runtime/tokio_tasks.h`): where each

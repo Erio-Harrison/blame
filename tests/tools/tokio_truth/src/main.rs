@@ -18,7 +18,8 @@
 //! thread up N times (tokio::task::yield_now), to be run again after the
 //! others that wait for one.
 //!
-//! Spawned tasks, before cpu2: kids=N tasks (tokio::spawn), each spinning
+//! Spawned tasks, before cpu2: dkids=N tasks let go of as they are spawned,
+//! each spinning kcpu=US; kids=N tasks (tokio::spawn), each spinning
 //! kcpu=US and, with kfsync=KB, appending KB to a file and flushing it to
 //! disk (blocking its thread); with knest=1 each spawns one more that does
 //! the same. The handler waits for them all. blk=N closures run on the
@@ -585,6 +586,19 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
                 rec.tdown = answered;
                 rec.blk += now() - before;
             }
+        }
+        // dkids=N: N tasks spawned and let go of (their join handles
+        // dropped), each spinning kcpu=US; nobody waits for them, and tokio
+        // frees each one inside its last poll.
+        let detached = param(path, "dkids");
+        if detached > 0 {
+            let cpu = param(path, "kcpu");
+            for _ in 0..detached {
+                drop(tokio::spawn(async move {
+                    spin(cpu);
+                }));
+            }
+            rec.spawned += detached as u64;
         }
         let kids = param(path, "kids");
         if kids > 0 {

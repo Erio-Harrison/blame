@@ -2139,21 +2139,26 @@ sp_tt_build() { cargo build --release --quiet "$@" --manifest-path "$SCN_DIR/../
 # in all and more than the agent's tables hold: were the records of units
 # that are over left in them, the ones pushed out would be those untouched
 # longest, the sleeping requests' own, and their wait would be known to
-# nobody when it ends.
+# nobody when it ends. tokio again with tasks let go of as they are spawned,
+# which tokio frees inside their last poll, and requests whose wait is a
+# worker's (it sleeps): that worker's records are the ones untouched longest
+# then. (What told such a task was over was read after that poll, from
+# memory given back by then: a third of them stayed, and the requests' wait
+# was put down to the worker task, not its timer.)
 SP_LONG_US=8000000
-# sp_many RT SERVER
+# sp_many NAME SERVER [LONG_PATH LOAD_PATH]
 sp_many() {
-    local rt=$1 server=$2 pids=() got
+    local rt=$1 server=$2 long=${3:-/l?size=64&sleep=$SP_LONG_US} churn=${4:-/k?size=64&kids=4} pids=() got
     spawn "$server" "$PORT" "$WORK/m_$rt.bin" -p 2
     SERVER_PID="${_TRACKED[-1]}"
     sleep 0.5
     start_agent "$WORK/m_$rt.log" --pid "$SERVER_PID" || return 1
     for _ in 1 2 3 4; do
-        curl -s -o /dev/null --max-time 30 "http://127.0.0.1:$PORT/l?size=64&sleep=$SP_LONG_US" &
+        curl -s -o /dev/null --max-time 30 "http://127.0.0.1:$PORT$long" &
         pids+=($!)
     done
     sleep 0.3
-    load 8 6 0 "/k?size=64&kids=4"
+    load 8 6 0 "$churn"
     wait "${pids[@]}" 2>/dev/null
     stop_agent
     stop_servers
@@ -2165,7 +2170,7 @@ reqs = http_check.load_kernel(sys.argv[2])
 want = int(sys.argv[3]) * 1000
 long = [r for r in reqs if r["end_ns"] - r["start_ns"] >= want]
 units = sum(r.get("helpers", 0) for r in reqs)
-slept = sum(r.get("parked_sleep_ns", 0) for r in long)
+slept = sum(r.get("parked_sleep_ns", 0) + r.get("parked_waker_sleep_ns", 0) for r in long)
 print(len(long), units, 100 * slept // (want * len(long)) if long else 0)
 PY
     )
@@ -2177,6 +2182,9 @@ PY
 }
 [[ -x "$WORK/go_truth" ]] && sp_many go "$WORK/go_truth"
 [[ -x "$SP_TT/release/tokio_truth" ]] && sp_many tokio "$SP_TT/release/tokio_truth"
+[[ -x "$SP_TT/release/tokio_truth" ]] \
+    && sp_many tokio-detached "$SP_TT/release/tokio_truth" "/w?size=64&wsleep=$SP_LONG_US" "/k?size=64&dkids=4"
+
 # No CPU to spare: requests that only compute, more of them than threads.
 # What they wait for is a thread, whichever way that comes about.
 # tokio: a task that gives up its thread (yield_now, a used-up budget) leaves

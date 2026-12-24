@@ -121,6 +121,7 @@ fn attach_probes(skel: &Skel, opt: &Opt, pid: u32, probes: &[Probe]) -> Result<V
             }
             ProbeAt::TokioWake => at(&progs.up_tokio_wake, false)?,
             ProbeAt::TokioDefer => at(&progs.up_tokio_defer, false)?,
+            ProbeAt::TokioRelease => at(&progs.up_tokio_release, false)?,
             ProbeAt::TokioListen => at(&progs.up_tokio_aw_register, false)?,
             ProbeAt::TokioHandOver => at(&progs.up_tokio_aw_wake, false)?,
             ProbeAt::TokioWakerClone => {
