@@ -342,13 +342,14 @@ __noinline int req_end_of(u64 id)
 	return 0;
 }
 
-static __always_inline void req_end(u64 id, u64 end_ns, u16 status, u8 flags,
-				    const struct unit_key *last_unit, u32 last_tid, bool answered)
+/* How the request ended, written into its state for req_end_of(). False: no such request. */
+static __always_inline bool req_end_mark(u64 id, u64 end_ns, u16 status, u8 flags,
+					 const struct unit_key *last_unit, u32 last_tid, bool answered)
 {
 	struct req_state *req = bpf_map_lookup_elem(&REQ_TABLE, &id);
 
 	if (!req || !req_running)
-		return;
+		return false;
 	req->end_ns = end_ns;
 	req->end_status = status;
 	req->end_flags = flags;
@@ -358,6 +359,14 @@ static __always_inline void req_end(u64 id, u64 end_ns, u16 status, u8 flags,
 		req->end_unit = *last_unit;
 	else
 		__builtin_memset(&req->end_unit, 0, sizeof(req->end_unit));
+	return true;
+}
+
+static __always_inline void req_end(u64 id, u64 end_ns, u16 status, u8 flags,
+				    const struct unit_key *last_unit, u32 last_tid, bool answered)
+{
+	if (!req_end_mark(id, end_ns, status, flags, last_unit, last_tid, answered))
+		return;
 	req_handler_settle(id);
 	req_end_of(id);
 }

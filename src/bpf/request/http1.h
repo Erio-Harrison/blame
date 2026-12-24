@@ -280,10 +280,40 @@ static __noinline int eof_body_written(struct conn *c, struct carrier *cr)
 	return 0;
 }
 
+/*
+ * The i-th response of the batch in `x` is complete on `c`: the request it
+ * answers, its end written (req_end_mark), to be ended by the caller; 0 if
+ * none. A global function, checked once on its own: inlined in the loop
+ * over a batch, each of its 64 turns walked it again, and a write took up to
+ * 650,000 of the 1,000,000 instructions the verifier follows on 7.0. It does
+ * not end the request itself, which takes two more frames, nor does it
+ * unbind the thread (the caller does, first): under a TLS library's probe
+ * the chain of frames has 160 of its 512 bytes left for all below it.
+ */
+__noinline u64 http_answered(struct conn *c, struct carrier *cr, struct http_run *x, u32 i, u64 now)
+{
+	u64 id;
+
+	if (!c || !cr || !x)
+		return 0;
+	if (c->popped == c->pushed) {
+		if (c->skip)
+			__sync_fetch_and_sub(&c->skip, 1);
+		else
+			bump(REQ_RESPONSE_UNMATCHED);
+		return 0;
+	}
+	id = c->queue[c->popped & (REQ_QUEUE - 1)];
+	c->popped++;
+	return req_end_mark(id, now, i < REQ_QUEUE ? x->status[i & (REQ_QUEUE - 1)] : 0, 0, &cr->unit,
+			    (u32)cur_pid_tgid(), true) ?
+		       id :
+		       0;
+}
+
 static __always_inline void on_client_write(struct conn *c, struct carrier *cr,
 					    struct call_data *d, u64 now)
 {
-	u32 tid = (u32)cur_pid_tgid();
 	struct http_run *x;
 
 	c->last_tx_ns = now;
@@ -315,19 +345,15 @@ static __always_inline void on_client_write(struct conn *c, struct carrier *cr,
 
 		if (i >= x->ndone)
 			break;
-		if (c->popped == c->pushed) {
-			if (c->skip)
-				__sync_fetch_and_sub(&c->skip, 1);
-			else
-				bump(REQ_RESPONSE_UNMATCHED);
-			continue;
+		/* Done with it, as it was before it is ended. */
+		if (c->popped != c->pushed && cr->req_id &&
+		    cr->req_id == c->queue[c->popped & (REQ_QUEUE - 1)])
+			unbind_once(cr);
+		id = http_answered(c, cr, x, i, now);
+		if (id) {
+			req_handler_settle(id);
+			req_end_of(id);
 		}
-		id = c->queue[c->popped & (REQ_QUEUE - 1)];
-		if (cr->req_id == id)
-			unbind(cr);
-		req_finish(id, now, i < REQ_QUEUE ? x->status[i & (REQ_QUEUE - 1)] : 0, 0, &cr->unit,
-			   tid);
-		c->popped++;
 	}
 	eof_body_written(c, cr);
 	if (x->upgraded) {

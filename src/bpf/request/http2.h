@@ -55,7 +55,7 @@ static __always_inline bool h2_stream_plausible(u64 sk, u32 sid)
  * Whether the `total` bytes of a vectored call are frames from the first
  * byte to the last, as h2_chain() says of one buffer.
  */
-static __noinline bool h2_chain_iov(u64 iov, u64 iovcnt, u64 total, u64 kern)
+__noinline bool h2_chain_iov(u64 iov, u64 iovcnt, u64 total, u64 kern)
 {
 	u32 zero = 0;
 	struct h2_walk *w = bpf_map_lookup_elem(&REQ_SCRATCH_H2_WALK, &zero);
@@ -110,56 +110,92 @@ struct h2_pass {
 	u32 tid;
 };
 
+/*
+ * The i-th event of the batch in `x` opened a stream on `c`: its request,
+ * started. Global functions, this and h2_close(), checked once on their own:
+ * inlined in the loop over a batch of events, each of the 128 turns walked
+ * them again, and req_exit_read went past the 1,000,000 instructions the
+ * verifier follows on 5.17, 6.1 and 7.0. All they work on is in `x`, not on
+ * the stack: the chain of frames under a TLS library's probe is at its 512
+ * bytes. They do not end a request themselves, which takes two more frames:
+ * the caller does (req_handler_settle, req_end_of).
+ */
+__noinline int h2_open(struct conn *c, struct carrier *cr, struct h2_run *x, u32 i)
+{
+	struct stream_key key = {};
+	struct req_state *req;
+	u64 id;
+
+	if (!c || !cr || !x || i >= H2_BATCH)
+		return 0;
+	key.sk = x->sk;
+	key.sid = x->ev[i].sid;
+	id = req_start(c, cr, x->now, x->ready);
+	req = id ? bpf_map_lookup_elem(&REQ_TABLE, &id) : NULL;
+	if (!req)
+		return 0;
+	req->flags |= REQ_F_HTTP2;
+	req->stream_id = key.sid;
+	req->conn = c->ref.id;
+	if (bpf_map_update_elem(&REQ_STREAMS, &key, &id, BPF_ANY)) {
+		bump(REQ_STREAM_INSERT_FAILED);
+		req_abort(id);
+		return 0;
+	}
+	c->h2_open++;
+	return 0;
+}
+
+/*
+ * The i-th event of the batch in `x` ended a stream on `c`: the request to
+ * end, its end written (req_end_mark); 0 if none.
+ */
+__noinline u64 h2_close(struct conn *c, struct carrier *cr, struct h2_run *x, u32 i)
+{
+	struct stream_key key = {};
+	u64 id, *found;
+	u8 flags;
+
+	if (!c || !cr || !x || i >= H2_BATCH)
+		return 0;
+	key.sk = x->sk;
+	key.sid = x->ev[i].sid;
+	found = bpf_map_lookup_elem(&REQ_STREAMS, &key);
+	if (!found)
+		return 0;
+	id = *found;
+	/*
+	 * Both sides can reset a stream at once (a client's deadline, which the
+	 * server is told too): the reading and the writing thread then both
+	 * find it. Only the one whose delete takes ends the request; once, it
+	 * was reported twice, the first time with no name.
+	 */
+	if (bpf_map_delete_elem(&REQ_STREAMS, &key))
+		return 0;
+	if (c->h2_open)
+		c->h2_open--;
+	/* Answered, or reset by the side whose bytes these are. */
+	flags = x->ev[i].kind == H2_EV_END ? 0 : x->is_tx ? REQ_F_RESET_SERVER : REQ_F_RESET_CLIENT;
+	return req_end_mark(id, x->now, 0, flags, &cr->unit, x->tid, !flags) ? id : 0;
+}
+
 /* Act on the stream events gathered so far, in order. */
-static __always_inline void h2_apply(struct h2_pass *p, struct conn *c, struct carrier *cr,
-				     struct h2_run *x)
+static __always_inline void h2_apply(struct conn *c, struct carrier *cr, struct h2_run *x)
 {
 	for (int i = 0; i < H2_BATCH; i++) {
-		struct stream_key key = { .sk = p->sk };
-		u64 id, *found;
-		bool reset;
+		u64 id;
 
 		if (i >= x->nev)
 			break;
-		key.sid = x->ev[i].sid;
 		if (x->ev[i].kind == H2_EV_OPEN) {
-			struct req_state *req;
-
-			id = req_start(c, cr, p->now, p->ready);
-			req = id ? bpf_map_lookup_elem(&REQ_TABLE, &id) : NULL;
-			if (!req)
-				continue;
-			req->flags |= REQ_F_HTTP2;
-			req->stream_id = key.sid;
-			req->conn = c->ref.id;
-			if (bpf_map_update_elem(&REQ_STREAMS, &key, &id, BPF_ANY)) {
-				bump(REQ_STREAM_INSERT_FAILED);
-				req_abort(id);
-				continue;
-			}
-			c->h2_open++;
+			h2_open(c, cr, x, i);
 			continue;
 		}
-		found = bpf_map_lookup_elem(&REQ_STREAMS, &key);
-		if (!found)
-			continue;
-		id = *found;
-		/*
-		 * Both sides can reset a stream at once (a client's deadline,
-		 * which the server is told too): the reading and the writing
-		 * thread then both find it. Only the one whose delete takes ends
-		 * the request; once, it was reported twice, the first time with
-		 * no name.
-		 */
-		if (bpf_map_delete_elem(&REQ_STREAMS, &key))
-			continue;
-		if (c->h2_open)
-			c->h2_open--;
-		/* Answered, or reset by the side whose bytes these are. */
-		reset = x->ev[i].kind != H2_EV_END;
-		req_end(id, p->now, 0,
-			!reset ? 0 : x->is_tx ? REQ_F_RESET_SERVER : REQ_F_RESET_CLIENT, &cr->unit,
-			p->tid, !reset);
+		id = h2_close(c, cr, x, i);
+		if (id) {
+			req_handler_settle(id);
+			req_end_of(id);
+		}
 	}
 	x->nev = 0;
 }
@@ -184,7 +220,7 @@ static long h2_round(u32 i, void *ctx)
 		x->steps += done;
 	if (x->lost)
 		return 1;
-	h2_apply(p, c, cr, x);
+	h2_apply(c, cr, x);
 	return !x->left;
 }
 
@@ -271,6 +307,9 @@ static __always_inline bool h2_call(struct conn *c, u64 sk, struct carrier *cr, 
 	x->tid = pass.tid;
 	pass.x = x;
 	pass.ready = h2_ready(c, rx);
+	x->sk = sk;
+	x->now = now;
+	x->ready = pass.ready;
 	bpf_loop(H2_ROUNDS, h2_round, &pass, 0);
 	if (x->exported)
 		c->h2_told = 1;

@@ -11,7 +11,7 @@ use std::{
 use anyhow::{Context as _, Result};
 use libbpf_rs::{
     MapCore, MapFlags, PrintLevel, RingBuffer, RingBufferBuilder,
-    skel::{OpenSkel as _, SkelBuilder as _},
+    skel::{OpenSkel as _, Skel as _, SkelBuilder as _},
 };
 use tokio::io::{Interest, unix::AsyncFd};
 
@@ -75,9 +75,31 @@ pub fn open() -> Result<OpenSkel> {
 /// kernel's BTF here, so a tracepoint field that is missing or has changed
 /// type fails this call rather than being read at the wrong place.
 pub fn load(open: OpenSkel) -> Result<Skel> {
-    open.load().context(
+    let skel = open.load().context(
         "loading the eBPF programs (needs root and kernel BTF; run with RUST_LOG=warn for libbpf's reason)",
-    )
+    )?;
+    log_verified(&skel);
+    Ok(skel)
+}
+
+/// With `RUST_LOG=debug`, the instructions the kernel's verifier went
+/// through for each program loaded: how near each came to the 1,000,000 it
+/// allows a program, on this kernel. What a newer verifier walks more of
+/// (it prunes differently) shows here before it fails to load.
+fn log_verified(skel: &Skel) {
+    if !log::log_enabled!(log::Level::Debug) {
+        return;
+    }
+    for program in skel.object().progs().filter(|program| program.autoload()) {
+        match prog_info(&program) {
+            Ok(info) => log::debug!(
+                "verified {} in {} instructions",
+                program.name().to_string_lossy(),
+                info.verified_insns
+            ),
+            Err(e) => log::debug!("{}: {e:#}", program.name().to_string_lossy()),
+        }
+    }
 }
 
 /// Values of one key of a per-CPU map, one per possible CPU.
@@ -130,6 +152,12 @@ pub fn enable_run_time_stats() -> Result<OwnedFd> {
 
 /// `(calls, total run time in ns)` of a loaded program.
 pub fn run_stats(program: &impl AsFd) -> Result<(u64, u64)> {
+    let info = prog_info(program)?;
+    Ok((info.run_cnt, info.run_time_ns))
+}
+
+/// What the kernel says of a loaded program.
+fn prog_info(program: &impl AsFd) -> Result<libbpf_sys::bpf_prog_info> {
     let mut info = libbpf_sys::bpf_prog_info::default();
     let mut len = size_of::<libbpf_sys::bpf_prog_info>() as u32;
     // SAFETY: `info` and `len` are valid for writes and `len` is its size.
@@ -139,7 +167,7 @@ pub fn run_stats(program: &impl AsFd) -> Result<(u64, u64)> {
     if ret < 0 {
         return Err(io::Error::from_raw_os_error(-ret)).context("reading program info");
     }
-    Ok((info.run_cnt, info.run_time_ns))
+    Ok(info)
 }
 
 /// The `EVENTS` ring buffer, wired into tokio.

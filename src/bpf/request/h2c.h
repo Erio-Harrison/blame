@@ -249,13 +249,24 @@ static long h2c_step(u32 i, void *ctx)
  */
 static __always_inline bool h2c_header_rest(struct h2c_walk *w, const struct h2c *h)
 {
-	u64 rest = 0, part, low;
+	u64 rest, part, low;
 	u32 n = h->part_n, need = 9 - n;
-	u8 hdr[9];
+	/*
+	 * Read into a cleared buffer twice the most it takes, by a length
+	 * bounded by its mask: verifiers before 6.2 neither take a read into
+	 * the stack that may be short of a length for a write, nor carry a
+	 * bound checked in a register to its copy on the stack, where the
+	 * compiler may keep need. The header is put together in the same
+	 * buffer afterwards: the stack of this chain of calls is near its 512
+	 * bytes.
+	 */
+	u8 hdr[16] = {};
 	s32 flen;
 
-	if (n < 1 || n > 8 || need > w->len || bpf_probe_read_user(&rest, need & 0xf, (void *)w->base))
+	if (n < 1 || n > 8 || need > w->len ||
+	    bpf_probe_read_user(hdr, need & 15, (void *)w->base))
 		return false;
+	__builtin_memcpy(&rest, hdr, 8);
 	/* Bytes in order, little-endian: the first n from part, the rest from rest. */
 	__builtin_memcpy(&part, h->part, 8);
 	if (n == 8) {

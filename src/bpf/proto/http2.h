@@ -134,6 +134,10 @@ struct h2_run {
 	u64 cgroup_id;
 	u32 tgid;
 	u32 tid;
+	/* The socket, when the call ended, and since when its bytes were there (h2_ready). */
+	u64 sk;
+	u64 now;
+	u64 ready;
 	struct h2_event ev[H2_BATCH];
 	/* A header event being put together. */
 	struct h2_headers_event hev;
@@ -272,7 +276,11 @@ static long h2_step(u32 i, void *ctx)
 {
 	struct h2_run *x = *(struct h2_run **)ctx;
 	struct h2_dir *h;
-	u8 part[16];
+	/*
+	 * Cleared: a read into the stack of a length that may be 0 is checked as a
+	 * read of what is there on kernels before 6.2 (refused if uninitialised).
+	 */
+	u8 part[16] = {};
 	u64 avail;
 	u32 k;
 

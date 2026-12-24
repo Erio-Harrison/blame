@@ -1353,13 +1353,18 @@ static __always_inline struct unit_path *path_run(const struct unit_key *unit, u
  * (PARK_WAKER_DISK and on; path_takeover), and what the waker's earlier runs
  * waited for a CPU (path_cpu). All are taken out of the wait's
  * reason: what is returned. `room`: what of the wait is the unit's own.
+ *
+ * A global function, checked once on its own: its sums over the path's
+ * stretches branch at every one, and inlined into a wake probe they were
+ * walked again for each way the probe got here (up_tokio_wake past the
+ * verifier's 1,000,000 instructions on 6.14 and later).
  */
-static __always_inline u64 path_waker(struct req_state *req, const struct unit_path *p, u64 off,
-				      u64 woken, u64 room)
+__noinline u64 path_waker(struct req_state *req, const struct unit_path *p, u64 off, u64 woken,
+			  u64 room)
 {
 	u64 waker, busy = 0, gc = 0, taken;
 
-	if (!req || woken <= off)
+	if (!req || !p || woken <= off)
 		return 0;
 	/* No more than the unit's own part of the wait (units.h: park_own). */
 	if (room > woken - off)

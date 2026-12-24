@@ -44,6 +44,18 @@ struct {
 	__type(value, struct h2_walk);
 } REQ_SCRATCH_H2_WALK SEC(".maps");
 
+/*
+ * The call a socket call's exit describes (call_exit): on its stack it took
+ * a fifth of the 512 bytes the chain of frames under it shares, the parsers'
+ * and the ends of requests'.
+ */
+struct {
+	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, u32);
+	__type(value, struct call_data);
+} REQ_SCRATCH_CALL SEC(".maps");
+
 /* Per-CPU scratch for a task sample (too large for the stack). */
 struct {
 	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);

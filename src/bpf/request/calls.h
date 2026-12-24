@@ -289,7 +289,8 @@ static __noinline bool ktls_not_data(u64 control, u64 len)
 static __always_inline int call_exit(struct trace_event_raw_sys_exit *ctx, u8 nr)
 {
 	struct carrier *cr = carrier_of_current(false);
-	struct call_data d = {};
+	struct call_data *d;
+	u32 zero = 0;
 	bool plain = false, rd;
 	struct sock *sk;
 	long ret = ctx->ret;
@@ -323,8 +324,12 @@ static __always_inline int call_exit(struct trace_event_raw_sys_exit *ctx, u8 nr
 	/* rustls: what the unit could not send before, on whichever thread (tls/rustls.h). */
 	if (rs_parked_n > 0 && !cr->rs_tx && nr_is_write(nr))
 		rs_tx_unpark(cr, (u64)sk);
+	d = bpf_map_lookup_elem(&REQ_SCRATCH_CALL, &zero);
+	if (!d)
+		return 0;
+	__builtin_memset(d, 0, sizeof(*d));
 	/* rustls: the plaintext it was handed goes out in this write, or is not seen. */
-	if (cr->rs_tx && rs_tx_take(cr, nr_is_write(nr) ? (u64)sk : 0, &d))
+	if (cr->rs_tx && rs_tx_take(cr, nr_is_write(nr) ? (u64)sk : 0, d))
 		plain = true;
 	else
 		switch (nr) {
@@ -336,13 +341,13 @@ static __always_inline int call_exit(struct trace_event_raw_sys_exit *ctx, u8 nr
 	case NR_READ:
 	case NR_WRITE:
 	case NR_SENDTO:
-		d.nseg = 1;
-		d.base[0] = cr->sc_a1;
-		d.len[0] = ret;
+		d->nseg = 1;
+		d->base[0] = cr->sc_a1;
+		d->len[0] = ret;
 		break;
 	case NR_READV:
 	case NR_WRITEV:
-		call_iovecs(&d, cr->sc_a1, cr->sc_a2, ret);
+		call_iovecs(d, cr->sc_a1, cr->sc_a2, ret);
 		break;
 	case NR_RECVMSG:
 		if (cr->sc_a2 & MSG_PEEK)
@@ -355,26 +360,26 @@ static __always_inline int call_exit(struct trace_event_raw_sys_exit *ctx, u8 nr
 			return 0;
 		if (ktls_not_data((u64)msg.msg_control, msg.msg_controllen))
 			return 0;
-		call_iovecs(&d, (u64)msg.msg_iov, msg.msg_iovlen, ret);
+		call_iovecs(d, (u64)msg.msg_iov, msg.msg_iovlen, ret);
 		break;
 	}
 	case NR_SPLICE:
 	case NR_SENDFILE:
 		/* The bytes come from a file or go by a pipe: counted, not seen. */
-		d.nseg = 1;
-		d.len[0] = ret;
+		d->nseg = 1;
+		d->len[0] = ret;
 		break;
 	}
 	if (!plain)
-		d.total = ret;
+		d->total = ret;
 	/* An HTTP/2 client's connection (request/h2c.h): where its frames are. */
-	if (rd && (cr->rt.flags & PROC_F_PARK) && d.nseg == 1 && d.base[0] && d.len[0] == ret)
-		h2c_read((u64)sk, d.base[0], (u32)ret);
+	if (rd && (cr->rt.flags & PROC_F_PARK) && d->nseg == 1 && d->base[0] && d->len[0] == ret)
+		h2c_read((u64)sk, d->base[0], (u32)ret);
 	else if (rd && (cr->rt.flags & PROC_F_H2C))
 		h2c_unread((u64)sk);
-	else if (!rd && (cr->rt.flags & PROC_F_H2C) && d.nseg && d.base[0])
-		h2c_wrote((u64)sk, d.base[0], d.len[0]);
-	on_data(sk, cr, rd, &d, plain);
+	else if (!rd && (cr->rt.flags & PROC_F_H2C) && d->nseg && d->base[0])
+		h2c_wrote((u64)sk, d->base[0], d->len[0]);
+	on_data(sk, cr, rd, d, plain);
 	return 0;
 }
 

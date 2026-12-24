@@ -783,6 +783,27 @@ static __always_inline void http_byte(struct http_run *x, u8 ch)
 	}
 }
 
+/*
+ * Bytes from `at` in the fetched part of the call, up to the end of their
+ * line or of what was fetched. A global function, checked once on its own:
+ * inlined in the parser's step, its up to 256 turns were walked again each
+ * time the step was, and those were most of what HTTP/1 calls cost the
+ * verifier on 7.0.
+ */
+__noinline u32 http_line_rest(const struct http_run *x, u32 at)
+{
+	u32 n = 0;
+
+	if (!x)
+		return 0;
+	for (int j = 0; j < HTTP_BUF; j++) {
+		if (at + n >= x->buf_len || x->buf[(at + n) & (HTTP_BUF - 1)] == '\n')
+			break;
+		n++;
+	}
+	return n;
+}
+
 /* bpf_loop callback: returns 1 when the call's data is used up or lost. */
 static long http_step(u32 i, void *ctx)
 {
@@ -873,13 +894,8 @@ static long http_step(u32 i, void *ctx)
 	 * at (a cookie of kilobytes), a request line past its path.
 	 */
 	if ((h->st == HS_HVAL && !h->hk) || (h->st == HS_LINE && !x->is_resp && h->lsp == 2 && h->lpos >= 4)) {
-		u32 at = x->so - x->buf_so, n = 0;
+		u32 n = http_line_rest(x, x->so - x->buf_so);
 
-		for (int j = 0; j < HTTP_BUF; j++) {
-			if (at + n >= x->buf_len || x->buf[(at + n) & (HTTP_BUF - 1)] == '\n')
-				break;
-			n++;
-		}
 		if (n) {
 			x->so += n;
 			return 0;

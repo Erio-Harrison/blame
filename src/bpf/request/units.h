@@ -166,6 +166,12 @@ static __always_inline void add_time(struct carrier *cr, u32 seg, u64 ns)
 {
 	if (seg >= SEG_MAX)
 		return;
+	/*
+	 * The checked register is the one used: compiled, the check and the
+	 * index can be two copies of seg, and verifiers before 6.2 do not carry
+	 * the bound from one to the other.
+	 */
+	barrier_var(seg);
 	if (cr->req_id)
 		cr->acc.ns[seg] += ns;
 	else
@@ -279,14 +285,30 @@ static __always_inline bool unit_moves(const struct unit_key *unit)
 
 static __always_inline void unbind(struct carrier *cr)
 {
+	/* A key on the stack: verifiers before 6.2 take none in a global function's argument (unbind_once). */
+	struct unit_key unit;
+
 	if (!cr->req_id)
 		return;
 	req_add(cr->req_id, &cr->acc, cr->source);
-	if (unit_moves(&cr->unit))
-		bpf_map_delete_elem(&UNIT_BINDING, &cr->unit);
+	unit = cr->unit;
+	if (unit_moves(&unit))
+		bpf_map_delete_elem(&UNIT_BINDING, &unit);
 	cr->req_id = 0;
 	cr->req_sk = 0;
 	cr->source = SRC_NONE;
+}
+
+/*
+ * unbind() as a global function, checked once on its own: for a loop that
+ * may unbind at any of its turns (http1.h: on_client_write), where inlined
+ * it was walked again at every one.
+ */
+__noinline int unbind_once(struct carrier *cr)
+{
+	if (cr)
+		unbind(cr);
+	return 0;
 }
 
 /*

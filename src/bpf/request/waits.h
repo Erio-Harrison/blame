@@ -148,29 +148,45 @@ struct {
 	__type(value, struct wait_frames);
 } WAIT_FRAMES_NOW SEC(".maps");
 
-/* The last row of `up`'s at or before `pc`, or NULL. 21 halvings: UNWIND_ROWS has no more rows than that finds among. */
-static __noinline struct unwind_row *unwind_find(const struct unwind_proc *up, u32 pc)
+/*
+ * The key in UNWIND_ROWS of the last row of `up`'s at or before `pc`, plus
+ * one; 0 if none. 21 halvings: UNWIND_ROWS has no more rows than that finds
+ * among. A global function, checked once: inlined in the walk of a stack,
+ * its halvings were checked again at every frame of it, for every way the
+ * probe got there.
+ */
+__noinline u32 unwind_at(const struct unwind_proc *up, u32 pc)
 {
 	u32 a = 0, b, mid, at;
 	struct unwind_row *r;
 
 	if (!up)
-		return NULL;
+		return 0;
 	b = up->n;
 	for (int i = 0; i < 21 && a < b; i++) {
 		mid = (a + b) / 2;
 		at = up->first + mid;
 		r = bpf_map_lookup_elem(&UNWIND_ROWS, &at);
 		if (!r)
-			return NULL;
+			return 0;
 		if (r->pc <= pc)
 			a = mid + 1;
 		else
 			b = mid;
 	}
 	if (!a)
+		return 0;
+	return up->first + a;
+}
+
+/* The row unwind_at() found, or NULL. */
+static __always_inline struct unwind_row *unwind_find(const struct unwind_proc *up, u32 pc)
+{
+	u32 at = unwind_at(up, pc);
+
+	if (!at)
 		return NULL;
-	at = up->first + a - 1;
+	at--;
 	return bpf_map_lookup_elem(&UNWIND_ROWS, &at);
 }
 
@@ -379,8 +395,12 @@ static __noinline int wait_add(struct req_state *req, const struct unit_key *uni
  * caller it is walked again for every way the caller can get to the call,
  * and the walk of a stack is long: up_tokio_wake ran out of the million
  * instructions the verifier follows.
+ *
+ * Its context is tagged so (__arg_ctx): verifiers before 6.8 take a global
+ * function's `struct pt_regs *` for memory, and bpf_get_stackid refuses it;
+ * libbpf rewrites the tagged argument to the type such a kernel expects.
  */
-__noinline int wait_stack(struct pt_regs *ctx, u32 tgid)
+__noinline int wait_stack(struct pt_regs *ctx __arg_ctx, u32 tgid)
 {
 	struct unwind_proc *up;
 	long fp;
