@@ -24,7 +24,8 @@
  * A direction is in step from the start of the connection: the client's
  * preface, or the server's first frame. On a connection that was already
  * open it gets in step at a call whose bytes are a chain of plausible frame
- * headers ending exactly where the call ends.
+ * headers ending exactly where the call ends, or, where frames are read in
+ * pieces, at calls that go on so from one to the next (h2_across).
  */
 #ifndef BLAME_HTTP2_H
 #define BLAME_HTTP2_H
@@ -81,6 +82,16 @@ struct h2_dir {
 	u32 hseq;
 	/* The frame being passed ends this stream, once all of it has gone by; 0 = none. */
 	u32 end_sid;
+	/*
+	 * Not in step, and being tried (h2_across): the bytes that are left of
+	 * the frame the last call ended in, if its bytes were frames from where
+	 * a frame was taken to begin; and how many frames have ended so.
+	 */
+	u32 try_left;
+	u8 try_n;
+	/* The last call ended where such a frame did: the next begins with one. */
+	u8 try_edge;
+	u8 _pad2[2];
 };
 
 /* One call's worth of parsing; lives in a per-CPU scratch slot. */
@@ -376,8 +387,12 @@ static __always_inline bool h2_plausible(const u8 *hdr, u32 *len)
 /*
  * Whether `len` bytes at `base` are frames from the first byte to the last:
  * how a direction of a connection that was already open gets in step.
+ *
+ * This and h2_across() are global functions, checked once on their own:
+ * static, each call of them was checked again with its caller's state, at
+ * every exit of a socket call that may be HTTP/2's.
  */
-static __always_inline bool h2_chain(u64 base, u64 len)
+__noinline bool h2_chain(u64 base, u64 len)
 {
 	u64 off = 0;
 
@@ -392,6 +407,70 @@ static __always_inline bool h2_chain(u64 base, u64 len)
 		off += 9 + payload;
 		if (off == len)
 			return true;
+	}
+	return false;
+}
+
+/* Frames that have to end where h2_across() expects them before a direction is in step. */
+#define H2_ACROSS 2
+
+/*
+ * The same over more than one call, for a reader that never takes whole
+ * frames in one: Go's Framer reads a frame's nine bytes of header, then its
+ * payload, so no read of it is a chain of frames, and a connection that was
+ * open before would never get in step. A call that begins with a plausible
+ * frame header is taken to begin with a frame; the calls after it have to
+ * bear that out: H2_ACROSS frames in a row, each begun by a plausible header
+ * where the one before ended, and a call ending exactly where the last of
+ * them does. Anything else and the trial is over (a later call begins one
+ * anew). Returns whether the direction is in step now, with dir->skip the
+ * bytes of this call that belong to the frame the trial was in.
+ */
+__noinline bool h2_across(struct h2_dir *dir, u64 base, u64 len)
+{
+	u64 off = 0, first = 0;
+	u32 n = 0;
+
+	if (!dir || !len)
+		return false;
+	if (dir->try_left) {
+		if (len < dir->try_left) {
+			dir->try_left -= len;
+			return false;
+		}
+		off = first = dir->try_left;
+		n = dir->try_n + 1;
+	} else if (dir->try_edge) {
+		n = dir->try_n;
+	}
+	dir->try_left = 0;
+	dir->try_n = 0;
+	dir->try_edge = 0;
+	for (int i = 0; i < H2_CHAIN; i++) {
+		u8 hdr[9];
+		u32 payload;
+
+		if (off == len) {
+			if (n >= H2_ACROSS) {
+				__builtin_memset(dir, 0, sizeof(*dir));
+				dir->skip = first;
+				return true;
+			}
+			dir->try_n = n;
+			dir->try_edge = 1;
+			return false;
+		}
+		if (off + 9 > len || bpf_probe_read_user(hdr, sizeof(hdr), (void *)(base + off)))
+			return false;
+		if (!h2_plausible(hdr, &payload))
+			return false;
+		off += 9 + payload;
+		if (off > len) {
+			dir->try_left = off - len;
+			dir->try_n = n > 200 ? 200 : n;
+			return false;
+		}
+		n++;
 	}
 	return false;
 }

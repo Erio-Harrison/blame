@@ -74,7 +74,8 @@ static __noinline bool h2_chain_iov(u64 iov, u64 iovcnt, u64 total, u64 kern)
 
 /*
  * Get one direction in step with the frames, if this call shows how: the
- * client's connection preface, or bytes that are frames from first to last.
+ * client's connection preface, or bytes that are frames from first to last,
+ * or that end the run of frames the calls before it began (h2_across).
  */
 static __always_inline bool h2_sync(struct h2_dir *dir, bool rx, struct call_data *d)
 {
@@ -91,7 +92,7 @@ static __always_inline bool h2_sync(struct h2_dir *dir, bool rx, struct call_dat
 	} else if (len == d->total ? h2_chain(base, len) :
 				     d->iov && h2_chain_iov(d->iov, d->iovcnt, d->total, d->iov_kern)) {
 		__builtin_memset(dir, 0, sizeof(*dir));
-	} else {
+	} else if (len != d->total || !h2_across(dir, base, len)) {
 		return false;
 	}
 	dir->synced = 1;
