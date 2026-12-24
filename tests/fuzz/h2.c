@@ -43,6 +43,8 @@ typedef uint32_t u32;
 typedef uint64_t u64;
 #undef __always_inline
 #define __always_inline inline __attribute__((always_inline))
+#undef __noinline
+#define __noinline __attribute__((noinline))
 #define HTTP_SEGS 4
 #define H2_HDR_CHUNK 256
 #define EVENT_VERSION 8

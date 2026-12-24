@@ -68,7 +68,7 @@ fuzz_target!(|data: &[u8]| {
             late = Some(Decoder::joining(1 << 20));
         }
         let mut got: Fields = Vec::new();
-        let r = ours.decode(block, |n, v| got.push((n.to_vec(), v.to_vec())));
+        let r = ours.decode_seen(block, |n, v| got.push((n.to_vec(), v.to_vec())), |_| {});
         quiet_reference_panics();
         IN_FLUKE.with(|f| f.set(true));
         let want = catch_unwind(AssertUnwindSafe(|| fluke.decode(block)));
@@ -81,7 +81,7 @@ fuzz_target!(|data: &[u8]| {
             }
         };
         match (&r, &want) {
-            (Ok(()), Ok(w)) => {
+            (Ok(_), Ok(w)) => {
                 if &got != w {
                     note("fields-differ".into(), data);
                     if std::env::var("HP_LOG").is_err() {
@@ -97,7 +97,7 @@ fuzz_target!(|data: &[u8]| {
                 }
                 return;
             }
-            (Ok(()), Err(e)) => {
+            (Ok(_), Err(e)) => {
                 note(format!("ours-ok-fluke-err:{e:?}"), data);
                 return;
             }
@@ -106,7 +106,7 @@ fuzz_target!(|data: &[u8]| {
         if let Some(late) = late.as_mut() {
             let mut some: Fields = Vec::new();
             if late
-                .decode(block, |n, v| some.push((n.to_vec(), v.to_vec())))
+                .decode_seen(block, |n, v| some.push((n.to_vec(), v.to_vec())), |_| {})
                 .is_err()
             {
                 // The late decoder may refuse only what it cannot know.

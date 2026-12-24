@@ -29,6 +29,8 @@ typedef uint32_t u32;
 typedef uint64_t u64;
 #undef __always_inline
 #define __always_inline inline __attribute__((always_inline))
+#undef __noinline
+#define __noinline __attribute__((noinline))
 #define REQ_LINE_LEN 64
 static long bpf_probe_read_user(void *dst, u32 n, const void *src)
 {
