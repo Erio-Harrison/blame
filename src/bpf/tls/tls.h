@@ -172,9 +172,41 @@ static __always_inline void tls_feed_here(struct carrier *cr, u64 sk, u64 buf, u
 	on_data((struct sock *)sk, cr, read, d, true);
 }
 
-static __noinline void tls_feed(struct carrier *cr, u64 sk, u64 buf, u64 n, bool read)
+/*
+ * A global function, checked once on its own, with no frame of the probe's
+ * above it. The thread's carrier is looked up here, not passed: memory a
+ * global function is given cannot be a map's key on older kernels, and the
+ * parser keys maps with the carrier's fields. 6.2's verifier, which marks
+ * the scalars of every frame up the calls precise wherever it cannot tell
+ * which ones matter, kept the states of the parser's loop apart by the
+ * probe's frame too, and every TLS read went past the 1,000,000
+ * instructions it allows.
+ */
+__noinline int tls_feed_rx(u64 sk, u64 buf, u64 n)
 {
-	tls_feed_here(cr, sk, buf, n, read);
+	struct carrier *cr = carrier_of_current(false);
+
+	if (cr)
+		tls_feed_here(cr, sk, buf, n, true);
+	return 0;
+}
+
+/* The same, sent: one function a direction, each walked for its own alone. */
+__noinline int tls_feed_tx(u64 sk, u64 buf, u64 n)
+{
+	struct carrier *cr = carrier_of_current(false);
+
+	if (cr)
+		tls_feed_here(cr, sk, buf, n, false);
+	return 0;
+}
+
+static __always_inline void tls_feed(u64 sk, u64 buf, u64 n, bool read)
+{
+	if (read)
+		tls_feed_rx(sk, buf, n);
+	else
+		tls_feed_tx(sk, buf, n);
 }
 
 /*
@@ -212,7 +244,7 @@ static __always_inline void tls_deliver(struct carrier *cr, struct tls_key *key,
 		bump(TLS_NO_SOCKET);
 		return;
 	}
-	tls_feed(cr, sk, buf, n, read);
+	tls_feed(sk, buf, n, read);
 }
 
 /*

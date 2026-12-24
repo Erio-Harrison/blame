@@ -11,13 +11,25 @@ struct {
 	__type(value, struct runq_hist);
 } REQ_GROUP_HIST SEC(".maps");
 
-static __always_inline u64 req_start(struct conn *c, struct carrier *cr, u64 now, u64 ready)
+/*
+ * A request begins on `c`: its id, 0 if it could not be kept. A global
+ * function, checked once on its own: inlined, it was walked again for each
+ * turn of the loop that starts the requests a read brought (up to
+ * HTTP_BATCH), on each path there, and 6.2's verifier, which prunes far
+ * less there than the kernels before and after it, went past the 1,000,000
+ * instructions it allows on every program that reads a call. `pid_tgid`
+ * (cur_pid_tgid) is the caller's: what that calls is not stacked on this
+ * one's frame, at the bottom of the deepest calls a TLS read makes.
+ */
+__noinline u64 req_start(const struct conn *c, const struct carrier *cr, u64 now, u64 ready, u64 pid_tgid)
 {
-	u64 pid_tgid = cur_pid_tgid();
 	u32 zero = 0;
-	struct req_state *req = bpf_map_lookup_elem(&REQ_SCRATCH_REQ, &zero);
+	struct req_state *req;
 	u64 id;
 
+	if (!c || !cr)
+		return 0;
+	req = bpf_map_lookup_elem(&REQ_SCRATCH_REQ, &zero);
 	if (!req)
 		return 0;
 	/*

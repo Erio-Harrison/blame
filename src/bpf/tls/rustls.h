@@ -73,7 +73,7 @@ int up_rs_tls_rx(struct pt_regs *ctx)
 		return 0;
 	}
 	tls_mark((struct sock *)cr->rs_rd_sk);
-	tls_feed(cr, cr->rs_rd_sk, w[1], w[2], true);
+	tls_feed(cr->rs_rd_sk, w[1], w[2], true);
 	return 0;
 }
 

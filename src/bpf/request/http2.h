@@ -130,7 +130,7 @@ __noinline int h2_open(struct conn *c, struct carrier *cr, struct h2_run *x, u32
 		return 0;
 	key.sk = x->sk;
 	key.sid = x->ev[i].sid;
-	id = req_start(c, cr, x->now, x->ready);
+	id = req_start(c, cr, x->now, x->ready, cur_pid_tgid());
 	req = id ? bpf_map_lookup_elem(&REQ_TABLE, &id) : NULL;
 	if (!req)
 		return 0;

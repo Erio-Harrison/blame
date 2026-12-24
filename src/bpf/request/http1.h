@@ -105,6 +105,55 @@ static __always_inline struct http_run *http_parse(struct conn *c, struct call_d
 	return x;
 }
 
+/*
+ * The requests whose lines a read on `c` began (x->nstart): started and
+ * queued in order, for their answers to be matched to. 1: the connection
+ * cannot be followed any more (a HEAD left out: where its response ends is
+ * not known). A global function, checked once on its own: inlined, each of
+ * its turns forked on whether the request was kept and was a HEAD, on every
+ * path a read takes there, and 6.2's verifier, which keeps those apart far
+ * longer than the kernels before and after it, walked most of 700,000
+ * instructions here for a TLS read.
+ */
+__noinline int http_queue_starts(struct conn *c, const struct carrier *cr, const struct http_run *x,
+				 u64 now, u64 ready)
+{
+	u64 pid_tgid = cur_pid_tgid();
+
+	if (!c || !cr || !x)
+		return 0;
+	for (int i = 0; i < HTTP_BATCH; i++) {
+		u64 id;
+
+		if (i >= x->nstart)
+			break;
+		/* Once one request is left out, so are those behind it, to keep the order. */
+		if (c->skip || c->pushed - c->popped >= REQ_QUEUE) {
+			bump(REQ_QUEUE_FULL);
+			id = 0;
+		} else {
+			id = req_start(c, cr, now, ready, pid_tgid);
+		}
+		if (!id) {
+			/* A skipped HEAD: where its response ends is not known. */
+			if ((x->head_new >> (i & (HTTP_BATCH - 1))) & 1) {
+				bump(REQ_PARSE_DESYNC);
+				return 1;
+			}
+			/* The writer side counts these down, possibly on another CPU. */
+			__sync_fetch_and_add(&c->skip, 1);
+			continue;
+		}
+		c->queue[c->pushed & (REQ_QUEUE - 1)] = id;
+		if ((x->head_new >> (i & (HTTP_BATCH - 1))) & 1)
+			c->head_mask |= 1u << (c->pushed & (REQ_QUEUE - 1));
+		else
+			c->head_mask &= ~(1u << (c->pushed & (REQ_QUEUE - 1)));
+		c->pushed++;
+	}
+	return 0;
+}
+
 static __always_inline void on_client_read(struct conn *c, u64 sk, struct carrier *cr,
 					   struct call_data *d, u64 now)
 {
@@ -128,35 +177,9 @@ static __always_inline void on_client_read(struct conn *c, u64 sk, struct carrie
 		conn_lose(c);
 		return;
 	}
-	for (int i = 0; i < HTTP_BATCH; i++) {
-		u64 id;
-
-		if (i >= x->nstart)
-			break;
-		/* Once one request is left out, so are those behind it, to keep the order. */
-		if (c->skip || c->pushed - c->popped >= REQ_QUEUE) {
-			bump(REQ_QUEUE_FULL);
-			id = 0;
-		} else {
-			id = req_start(c, cr, now, ready);
-		}
-		if (!id) {
-			/* A skipped HEAD: where its response ends is not known. */
-			if ((x->head_new >> (i & (HTTP_BATCH - 1))) & 1) {
-				bump(REQ_PARSE_DESYNC);
-				conn_lose(c);
-				return;
-			}
-			/* The writer side counts these down, possibly on another CPU. */
-			__sync_fetch_and_add(&c->skip, 1);
-			continue;
-		}
-		c->queue[c->pushed & (REQ_QUEUE - 1)] = id;
-		if ((x->head_new >> (i & (HTTP_BATCH - 1))) & 1)
-			c->head_mask |= 1u << (c->pushed & (REQ_QUEUE - 1));
-		else
-			c->head_mask &= ~(1u << (c->pushed & (REQ_QUEUE - 1)));
-		c->pushed++;
+	if (http_queue_starts(c, cr, x, now, ready)) {
+		conn_lose(c);
+		return;
 	}
 
 	/* Lines complete in the order the requests started; queued ones come first. */
