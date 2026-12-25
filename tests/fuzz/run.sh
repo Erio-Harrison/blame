@@ -5,7 +5,10 @@
 #
 # Each target first replays every seed (the seeds that once failed are
 # regression tests; an HTTP/1 one must be read to its end), and those of
-# seeds/TARGET-giveup, which blame must give up; then it fuzzes for SECONDS
+# seeds/TARGET-giveup, which blame must give up, and of seeds/TARGET-insync,
+# where it must not get in step at a byte that is no frame's start (over
+# calls, or at a preface: one call of a payload's bytes that are frames end
+# to end cannot be told from frames); then it fuzzes for SECONDS
 # (default 30; 0 = replay only).
 # Targets: h1req h1resp h2 hpack (default: all).
 #
@@ -92,6 +95,15 @@ for t in "${targets[@]}"; do
     if [[ -d $here/seeds/$t-giveup ]] && ! (cd "$work/out" && H1_DIFF=1 H1_EXPECT_GIVEUP=1 \
             "$build/$t" "$here/seeds/$t-giveup"/* >"$log" 2>&1); then
         echo "a seed blame must give up is not given up: see $log"
+        grep -E '^Running|MISMATCH' "$log" | grep -B1 MISMATCH | head -4 || true
+        failed+=("$t")
+        continue
+    fi
+    # And those of seeds/TARGET-insync, where blame must not get in step
+    # where the stream has no frame boundary (h2: H2_FALSE_SYNC).
+    if [[ -d $here/seeds/$t-insync ]] && ! (cd "$work/out" && H2_FALSE_SYNC=across \
+            "$build/$t" "$here/seeds/$t-insync"/* >"$log" 2>&1); then
+        echo "a seed blame must not get in step in is: see $log"
         grep -E '^Running|MISMATCH' "$log" | grep -B1 MISMATCH | head -4 || true
         failed+=("$t")
         continue

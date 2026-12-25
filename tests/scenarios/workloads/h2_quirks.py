@@ -5,6 +5,8 @@
     h2_quirks.py client PORT
     h2_quirks.py storm PORT
     h2_quirks.py steady PORT SECONDS
+    h2_quirks.py decoy PORT SECONDS
+    h2_quirks.py orphan PORT SECONDS
 
 Neither side uses an HTTP/2 library or compresses headers: both only care
 about frames. The server is the process `blame` watches. It reads CHUNK
@@ -43,6 +45,18 @@ answers in one write each.
 
 `steady` keeps two connections busy for SECONDS, a stream every 2 ms on each,
 several open at a time: something to attach to in the middle.
+
+`decoy` opens a stream and waits, to be attached to, for SIGUSR1. Then it
+sends that stream a body that is a frame of its own: a HEADERS frame of a
+stream with an id near the top, its header block left open. The body's
+frame header goes in one write and the body in the next, so the server
+reads the body alone: bytes that are frames from first to last, at a read
+of a connection that is not in step yet. It resets the stream, and for
+SECONDS sends streams 3, 5, ... as `steady` does.
+
+`orphan` is the same with a header block cut across the attach: before
+SIGUSR1, a HEADERS frame without END_HEADERS; after it, in one write, the
+CONTINUATION that ends the block, the stream's body, and the next stream.
 """
 import heapq
 import select
@@ -364,6 +378,50 @@ def steady(port, seconds):
     print(f"h2 opened={opened}")
 
 
+def decoy(port, seconds, orphan=False):
+    import signal
+
+    go = []
+    signal.signal(signal.SIGUSR1, lambda *_: go.append(1))
+    sock = socket.create_connection((HOST, port))
+    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    sock.sendall(PREFACE + frame(SETTINGS, 0, 0) + frame(HEADERS, 0 if orphan else END_HEADERS, 1, BLOCK[:8]))
+    while not go:
+        time.sleep(0.05)
+    if orphan:
+        sock.sendall(
+            frame(CONT, END_HEADERS, 1, BLOCK[8:])
+            + frame(DATA, END_STREAM, 1, b"1,plain")
+            + frame(HEADERS, END_HEADERS, 3, BLOCK)
+            + frame(DATA, END_STREAM, 3, b"1,plain")
+        )
+    else:
+        inner = frame(HEADERS, 0, 0x7FFFFFF1, BLOCK)
+        sock.sendall(frame(DATA, 0, 1, inner)[:9])
+        time.sleep(0.05)
+        sock.sendall(inner)
+        time.sleep(0.05)
+        sock.sendall(frame(RST, 0, 1, b"\0\0\0\x08"))
+    time.sleep(0.05)
+    sid, opened = 5 if orphan else 3, 0
+    sock.setblocking(False)
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        sock.setblocking(True)
+        sock.sendall(frame(HEADERS, END_HEADERS, sid, BLOCK) + frame(DATA, END_STREAM, sid, b"1,plain"))
+        sock.setblocking(False)
+        opened += 1
+        try:
+            while sock.recv(65536):
+                pass
+        except BlockingIOError:
+            pass
+        sid += 2
+        time.sleep(0.002)
+    time.sleep(0.1)
+    print(f"h2 opened={opened}")
+
+
 if __name__ == "__main__":
     if sys.argv[1] == "serve":
         import signal
@@ -372,5 +430,7 @@ if __name__ == "__main__":
         serve(int(sys.argv[2]), sys.argv[3], int(sys.argv[4]) if len(sys.argv) > 4 else 4096)
     elif sys.argv[1] == "steady":
         steady(int(sys.argv[2]), float(sys.argv[3]))
+    elif sys.argv[1] in ("decoy", "orphan"):
+        decoy(int(sys.argv[2]), float(sys.argv[3]), orphan=sys.argv[1] == "orphan")
     else:
         client(int(sys.argv[2]), storm=sys.argv[1] == "storm")

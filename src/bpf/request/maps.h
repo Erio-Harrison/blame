@@ -227,7 +227,10 @@ struct conn {
 	u64 read_arrived_ns;
 	/* The answer's first byte as the first read took it (down_charge). */
 	u64 read_answer_ns;
-	/* HTTP/2: the two directions, the highest stream opened, streams open now. */
+	/*
+	 * HTTP/2: the two directions, the highest stream opened since they got
+	 * in step (a loss starts it over), streams open now.
+	 */
 	struct h2_dir h2rx;
 	struct h2_dir h2tx;
 	u32 h2_max_sid;
@@ -247,7 +250,8 @@ struct conn {
 	u8 ktls;
 	/* HTTP/2: the agent was sent header blocks of it, and keeps what they said until told it is closed. */
 	u8 h2_told;
-	u8 _pad_tls[4];
+	/* HTTP/2: the highest stream ever opened. */
+	u32 h2_seen_sid;
 	char rx_line[REQ_LINE_LEN];
 	/*
 	 * Which connection this is: where its socket is, by which it is found

@@ -1629,6 +1629,60 @@ start_agent "$WORK/h2_late.log" --pid "$SERVER_PID" && {
 }
 wait "$steady" 2>/dev/null
 
+# Attached before a body that is a frame of its own, read alone: the
+# connection gets in step at it, takes it for a stream with an id near the
+# top whose header block goes on, and loses step at the next frame. What it
+# took for frames was not, the stream id with it: the streams after are
+# followed once it is in step again. (They were not: no stream with a lower
+# id could open on the connection again.)
+spawn python3 "$WORKLOADS/h2_quirks.py" serve "$PORT" "$WORK/h2_decoy.srv"
+SERVER_PID="${_TRACKED[-1]}"
+sleep 0.5
+python3 "$WORKLOADS/h2_quirks.py" decoy "$PORT" 3 >/dev/null &
+decoy=$!
+start_agent "$WORK/h2_decoy.log" --pid "$SERVER_PID" && {
+    sleep 0.5
+    decoy_from=$(boot_ns)
+    kill -USR1 "$decoy"
+    wait "$decoy"
+    stop_agent
+    stop_servers
+    run_checker H2 "$WORKLOADS/h2_check.py" "$WORK/h2_decoy.srv" "$WORK/h2_decoy.log" --after-ns "$decoy_from"
+    note "$H2"
+    (( $(h2val answered) > 300 && $(h2val missing) == 0 )) \
+        && ok "a body taken for frames: the streams after it are followed once in step again ($(h2val paired) of $(h2val answered))" \
+        || bad "decoy body: $H2"
+}
+kill "$decoy" 2>/dev/null
+wait "$decoy" 2>/dev/null
+
+# Attached inside a header block: the first read is the CONTINUATION that
+# ends it and frames after it. That is in step, and the rest of a block
+# whose HEADERS went by before is passed over, not taken for frames that
+# make no sense. (It was: the connection lost step there, and every
+# stream open on it with it.)
+spawn python3 "$WORKLOADS/h2_quirks.py" serve "$PORT" "$WORK/h2_orphan.srv"
+SERVER_PID="${_TRACKED[-1]}"
+sleep 0.5
+python3 "$WORKLOADS/h2_quirks.py" orphan "$PORT" 2 >/dev/null &
+decoy=$!
+start_agent "$WORK/h2_orphan.log" --pid "$SERVER_PID" && {
+    sleep 0.5
+    orphan_from=$(boot_ns)
+    kill -USR1 "$decoy"
+    wait "$decoy"
+    stop_agent
+    stop_servers
+    run_checker H2 "$WORKLOADS/h2_check.py" "$WORK/h2_orphan.srv" "$WORK/h2_orphan.log" --after-ns "$orphan_from"
+    note "$H2"
+    (( $(h2val answered) > 200 && $(h2val missing) == 0 )) \
+        && ok "attached inside a header block: in step at its last piece ($(h2val paired) of $(h2val answered))" \
+        || bad "attached inside a header block: $H2"
+    expect_no_loss orphan "$WORK/h2_orphan.log" req_h2_lost
+}
+kill "$decoy" 2>/dev/null
+wait "$decoy" 2>/dev/null
+
 # The table for people.
 spawn python3 "$WORKLOADS/h2_quirks.py" serve "$PORT" "$WORK/h2_text.srv"
 SERVER_PID="${_TRACKED[-1]}"

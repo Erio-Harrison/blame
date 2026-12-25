@@ -85,13 +85,20 @@ struct h2_dir {
 	/*
 	 * Not in step, and being tried (h2_across): the bytes that are left of
 	 * the frame the last call ended in, if its bytes were frames from where
-	 * a frame was taken to begin; and how many frames have ended so.
+	 * a frame was taken to begin; and how many of those frames ended where
+	 * a call did.
 	 */
 	u32 try_left;
 	u8 try_n;
 	/* The last call ended where such a frame did: the next begins with one. */
 	u8 try_edge;
-	u8 _pad2[2];
+	/*
+	 * In step from inside the connection, and no frame but CONTINUATION
+	 * has come since: one is of a header block whose HEADERS went by
+	 * before (h2_frame).
+	 */
+	u8 joined;
+	u8 _pad2;
 };
 
 /* One call's worth of parsing; lives in a per-CPU scratch slot. */
@@ -226,6 +233,8 @@ static __always_inline void h2_frame(struct h2_run *x, u8 type, u8 flags, u32 si
 {
 	struct h2_dir *h = &x->h;
 
+	if (type != H2_CONTINUATION)
+		h->joined = 0;
 	if (h->cont_sid) {
 		if (type != H2_CONTINUATION || sid != h->cont_sid) {
 			x->lost = 1;
@@ -261,8 +270,17 @@ static __always_inline void h2_frame(struct h2_run *x, u8 type, u8 flags, u32 si
 		h2_emit(x, H2_EV_RST, sid);
 		break;
 	case H2_CONTINUATION:
-		/* With no header block open. */
-		x->lost = 1;
+		/*
+		 * With no header block open: the rest of one that began before
+		 * the direction got in step, passed over to its end (whether its
+		 * HEADERS ended the stream is not known: the stream is not one
+		 * that was opened here, or it goes unended); or frames that make
+		 * no sense.
+		 */
+		if (!h->joined)
+			x->lost = 1;
+		else if (flags & H2_END_HEADERS)
+			h->joined = 0;
 		break;
 	}
 }
@@ -428,15 +446,25 @@ __noinline bool h2_chain(u64 base, u64 len)
  * payload, so no read of it is a chain of frames, and a connection that was
  * open before would never get in step. A call that begins with a plausible
  * frame header is taken to begin with a frame; the calls after it have to
- * bear that out: H2_ACROSS frames in a row, each begun by a plausible header
- * where the one before ended, and a call ending exactly where the last of
- * them does. Anything else and the trial is over (a later call begins one
- * anew). Returns whether the direction is in step now, with dir->skip the
- * bytes of this call that belong to the frame the trial was in.
+ * bear that out: frames in a row, each begun by a plausible header where
+ * the one before ended, H2_ACROSS of them ending exactly where a call ends,
+ * the last of them where this one does. Only those count: where a frame
+ * ends inside a call the bytes say so of themselves, and a payload's bytes
+ * can (a gRPC message's first five, taken as a header, are a frame of
+ * length 0); where a call ends the reader says so too. Anything else and
+ * the trial is over (a later call begins one anew). Returns whether the
+ * direction is in step now, with dir->skip the bytes of this call that
+ * belong to the frame the trial was in.
  */
 __noinline bool h2_across(struct h2_dir *dir, u64 base, u64 len)
 {
 	u64 off = 0, first = 0;
+	/*
+	 * The frames before this call that ended where a call did. Of this
+	 * call's, only its last can (at its end): counted when it does, and n
+	 * the same all through the walk (one count per frame on the way was
+	 * more than the verifiers of 6.1 and before could follow).
+	 */
 	u32 n = 0;
 
 	if (!dir || !len)
@@ -447,7 +475,7 @@ __noinline bool h2_across(struct h2_dir *dir, u64 base, u64 len)
 			return false;
 		}
 		off = first = dir->try_left;
-		n = dir->try_n + 1;
+		n = dir->try_n;
 	} else if (dir->try_edge) {
 		n = dir->try_n;
 	}
@@ -459,12 +487,12 @@ __noinline bool h2_across(struct h2_dir *dir, u64 base, u64 len)
 		u32 payload;
 
 		if (off == len) {
-			if (n >= H2_ACROSS) {
+			if (n + 1 >= H2_ACROSS) {
 				__builtin_memset(dir, 0, sizeof(*dir));
 				dir->skip = first;
 				return true;
 			}
-			dir->try_n = n;
+			dir->try_n = n + 1 > 200 ? 200 : n + 1;
 			dir->try_edge = 1;
 			return false;
 		}
@@ -478,9 +506,38 @@ __noinline bool h2_across(struct h2_dir *dir, u64 base, u64 len)
 			dir->try_n = n > 200 ? 200 : n;
 			return false;
 		}
-		n++;
 	}
 	return false;
+}
+
+/* Bytes went by that a trial (h2_across) could not follow: it is over. */
+static __always_inline void h2_try_over(struct h2_dir *dir)
+{
+	dir->try_left = 0;
+	dir->try_n = 0;
+	dir->try_edge = 0;
+}
+
+/*
+ * Whether the `len` bytes at `base` begin with the client's connection
+ * preface, "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n": all 24 bytes of it, or, on a
+ * connection followed from its first byte (`fresh`), where nothing else
+ * can come first, its first four (a reader may take it in pieces).
+ * Anywhere else they would be bytes a payload can carry.
+ */
+static __always_inline bool h2_preface(u64 base, u64 len, bool fresh)
+{
+	u64 w[3] = {};
+
+	if (len >= 24) {
+		if (bpf_probe_read_user(w, sizeof(w), (void *)base))
+			return false;
+		return w[0] == 0x5448202a20495250ULL && w[1] == 0x0a0d302e322f5054ULL &&
+		       w[2] == 0x0a0d0a0d4d530a0dULL;
+	}
+	if (!fresh || len < 4 || bpf_probe_read_user(w, 4, (void *)base))
+		return false;
+	return (u32)w[0] == 0x20495250;
 }
 
 /* Buffers of a vectored call h2_chain_iov() goes through, and steps it takes. */

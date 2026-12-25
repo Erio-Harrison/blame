@@ -48,7 +48,7 @@ static __always_inline bool h2_stream_plausible(u64 sk, u32 sid)
 {
 	struct conn *c = bpf_map_lookup_elem(&REQ_CONNS, &sk);
 
-	return c && (sid & 1) && sid <= c->h2_max_sid;
+	return c && (sid & 1) && sid <= c->h2_seen_sid;
 }
 
 /*
@@ -76,24 +76,34 @@ __noinline bool h2_chain_iov(u64 iov, u64 iovcnt, u64 total, u64 kern)
  * Get one direction in step with the frames, if this call shows how: the
  * client's connection preface, or bytes that are frames from first to last,
  * or that end the run of frames the calls before it began (h2_across).
+ * A call whose bytes cannot all be followed so (not seen, or in more than
+ * one buffer and not frames) ends that run.
  */
-static __always_inline bool h2_sync(struct h2_dir *dir, bool rx, struct call_data *d)
+static __always_inline bool h2_sync(struct h2_dir *dir, bool rx, bool fresh, struct call_data *d)
 {
 	u64 base = d->base[0], len = d->len[0];
-	u32 word = 0;
 
-	if (!d->nseg || !base || len < 4)
+	if (!d->total)
 		return false;
-	bpf_probe_read_user(&word, sizeof(word), (void *)base);
-	if (rx && word == FOURCC('P', 'R', 'I', ' ')) {
+	if (!d->nseg || !base) {
+		h2_try_over(dir);
+		return false;
+	}
+	if (rx && h2_preface(base, len, fresh)) {
 		__builtin_memset(dir, 0, sizeof(*dir));
-		/* "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n", then frames. */
+		/* The preface, then frames. */
 		dir->skip = 24;
 	} else if (len == d->total ? h2_chain(base, len) :
 				     d->iov && h2_chain_iov(d->iov, d->iovcnt, d->total, d->iov_kern)) {
 		__builtin_memset(dir, 0, sizeof(*dir));
-	} else if (len != d->total || !h2_across(dir, base, len)) {
+		dir->joined = 1;
+	} else if (len != d->total) {
+		h2_try_over(dir);
 		return false;
+	} else if (!h2_across(dir, base, len)) {
+		return false;
+	} else {
+		dir->joined = 1;
 	}
 	dir->synced = 1;
 	return true;
@@ -269,7 +279,7 @@ static __always_inline bool h2_call(struct conn *c, u64 sk, struct carrier *cr, 
 	struct h2_run *x;
 
 	if (!dir->synced) {
-		if (!h2_sync(dir, rx, d))
+		if (!h2_sync(dir, rx, c->fresh, d))
 			return c->proto == PROTO_HTTP2;
 		c->proto = PROTO_HTTP2;
 		owner = rx;
@@ -321,10 +331,19 @@ static __always_inline bool h2_call(struct conn *c, u64 sk, struct carrier *cr, 
 		c->h2tx.synced = 0;
 		/* Header blocks went by unseen: later ones cannot be decoded. */
 		c->fresh = 0;
+		/*
+		 * Which streams were opened went by unseen too, and the highest
+		 * one may not have been a stream's (bytes taken for frames that
+		 * were not): any the frames open from where they are in step
+		 * again are new, as on a connection joined late.
+		 */
+		c->h2_max_sid = 0;
 		return true;
 	}
 	*dir = x->h;
 	c->h2_max_sid = x->max_sid;
+	if (x->max_sid > c->h2_seen_sid)
+		c->h2_seen_sid = x->max_sid;
 	/*
 	 * Whoever reads new streams off a connection owns it: the runtime's
 	 * adapter finds the connection of a handler through it.

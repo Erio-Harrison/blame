@@ -18,7 +18,9 @@
  * up, or to the end. Checked for each:
  *   - it starts at a frame boundary of the stream (with H2_FALSE_SYNC set;
  *     otherwise such an input is passed over: bytes of a payload that are
- *     frames from first to last cannot be told from frames);
+ *     frames from first to last cannot be told from frames; with
+ *     H2_FALSE_SYNC=across, only where it got in step otherwise: over
+ *     calls, or at a preface);
  *   - its stream events are the walker's from there, all of them, or, where
  *     blame gave up, those of the calls before and a prefix of that call's;
  *   - blame gives up in the call where the walker finds the frames wrong or
@@ -162,11 +164,18 @@ static bool plausible(const u8 *h, u32 *len)
 }
 
 /*
+ * The stretch being checked began inside the stream (at a call that is
+ * frames, or over calls), not at its start: CONTINUATION frames before any
+ * other are the rest of a header block begun before it, and pass.
+ */
+static int stretch_joined;
+
+/*
  * Walk frames from `from` to the end of the stream or the first thing
- * wrong.
+ * wrong (`joined`: from inside it, as stretch_joined says).
  */
 static void walk(const u8 *d, size_t len, size_t from, int tx, u32 max_sid, const struct calls *cs,
-		 struct out *o)
+		 struct out *o, int joined)
 {
 	size_t at = from;
 	u32 cont_sid = 0;
@@ -198,6 +207,8 @@ static void walk(const u8 *d, size_t len, size_t from, int tx, u32 max_sid, cons
 		sid = ((u32)d[at + 5] << 24 | (u32)d[at + 6] << 16 | (u32)d[at + 7] << 8 | d[at + 8]) &
 		      0x7fffffff;
 		pay = at + 9;
+		if (type != 9)
+			joined = 0;
 		if (cont_sid) {
 			if (type != 9 || sid != cont_sid) {
 				o->lost_call = call_of(cs, at + 8);
@@ -231,8 +242,12 @@ static void walk(const u8 *d, size_t len, size_t from, int tx, u32 max_sid, cons
 				o->ev_off[o->nev++] = pay;
 			}
 		} else if (type == 9) {
-			o->lost_call = call_of(cs, at + 8);
-			break;
+			if (!joined) {
+				o->lost_call = call_of(cs, at + 8);
+				break;
+			}
+			if (flags & 4)
+				joined = 0;
 		}
 		stop = pay + flen < len ? pay + flen : len;
 		/*
@@ -333,7 +348,7 @@ static void check(const u8 *d, size_t len, size_t from, int tx, u32 max_sid, con
 	A.hb_gaps = hseq - A.parts;
 	st_gaveup += A.lost_call >= 0;
 
-	walk(d, len, from, tx, max_sid, cs, &R);
+	walk(d, len, from, tx, max_sid, cs, &R, stretch_joined);
 	if (A.seq_back)
 		fail("seq", 0);
 	if (A.lost_call != R.lost_call)
@@ -394,6 +409,8 @@ int LLVMFuzzerTestOneInput(const u8 *in, size_t n)
 	size_t len, pos = 0, from = 0, true_from = 0;
 	struct h2_dir dir;
 	u32 max_sid = 0, start_max = 0;
+	/* Followed from the first byte and never lost since (c->fresh). */
+	bool fresh;
 	bool truth_ok;
 
 	static int stat = -1;
@@ -477,10 +494,10 @@ int LLVMFuzzerTestOneInput(const u8 *in, size_t n)
 	/*
 	 * The frame boundaries of the stream, as far as it is frames: where a
 	 * direction may get in step. A client's stream begins with the preface
-	 * when the connection is joined from outside.
+	 * when the connection is joined from outside, if it is all there.
 	 */
 	memset(bound, 0, len + 1);
-	if (join && !tx && len >= 24 && !memcmp(data, "PRI ", 4))
+	if (join && !tx && len >= 24 && !memcmp(data, "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n", 24))
 		true_from = 24;
 	{
 		static struct calls none;
@@ -488,7 +505,7 @@ int LLVMFuzzerTestOneInput(const u8 *in, size_t n)
 		none.n = 1;
 		none.end[0] = len;
 		none.hole[0] = len;
-		walk(data, len, true_from, tx, 0, &none, &R);
+		walk(data, len, true_from, tx, 0, &none, &R, 0);
 		truth_ok = R.lost_call < 0;
 		/* The boundaries go by the lengths alone, past what a walk gives up at. */
 		for (size_t at = true_from; at <= len;) {
@@ -501,6 +518,8 @@ int LLVMFuzzerTestOneInput(const u8 *in, size_t n)
 
 	memset(&dir, 0, sizeof(dir));
 	dir.synced = !join;
+	fresh = !join;
+	stretch_joined = 0;
 	stretches = !join;
 	st_first += !join;
 	if (unseen)
@@ -526,38 +545,53 @@ int LLVMFuzzerTestOneInput(const u8 *in, size_t n)
 		if (!dir.synced) {
 			/* h2_sync */
 			u64 base = cs.base[c][0], blen = cs.len[c][0];
-			u32 word = 0;
 			bool chain;
 
-			if (blen >= 4 && base)
-				memcpy(&word, (void *)(uintptr_t)base, 4);
 			chain = base && blen == clen && is_chain(data, cs.start[c], cs.end[c]);
-			if (base && blen >= 4 && !tx && word == FOURCC('P', 'R', 'I', ' ')) {
+			if (!clen)
+				continue;
+			if (!base) {
+				h2_try_over(&dir);
+				continue;
+			}
+			if (!tx && h2_preface(base, blen, fresh)) {
 				memset(&dir, 0, sizeof(dir));
 				dir.skip = 24;
 				from = cs.start[c] + 24;
 				kind = 1;
-			} else if (base && blen >= 4 && blen == clen && h2_chain(base, blen)) {
+			} else if (blen == clen && h2_chain(base, blen)) {
 				if (!chain)
 					fail("in-step-on-what-is-not-frames", c);
 				memset(&dir, 0, sizeof(dir));
+				dir.joined = 1;
 				from = cs.start[c];
 				kind = 2;
+			} else if (blen != clen) {
+				h2_try_over(&dir);
+				continue;
+			} else if (h2_across(&dir, base, blen)) {
+				/* In step over calls: from the end of the frame the trial was in. */
+				dir.joined = 1;
+				from = cs.start[c] + dir.skip;
+				kind = 3;
 			} else {
-				if (chain && blen >= 4)
+				if (chain)
 					fail("did-not-get-in-step", c);
 				continue;
 			}
 			dir.synced = 1;
 			/* In step where the stream has no frame boundary. */
 			if (from > len || !bound[from < len ? from : len]) {
-				if (truth_ok && from <= len && getenv("H2_FALSE_SYNC"))
+				const char *fs = getenv("H2_FALSE_SYNC");
+
+				if (truth_ok && from <= len && fs && (strcmp(fs, "across") || kind != 2))
 					fail("false-sync", c);
 				return 0;
 			}
 			memset(&A, 0, sizeof(A));
 			A.lost_call = -1;
 			start_max = max_sid;
+			stretch_joined = kind != 1;
 			if (stretches++)
 				st_again++;
 			else if (kind == 1)
@@ -597,7 +631,7 @@ int LLVMFuzzerTestOneInput(const u8 *in, size_t n)
 		x->steps = 0;
 		x->is_tx = tx;
 		x->lost = 0;
-		x->fresh = 1;
+		x->fresh = fresh;
 		x->opened = 0;
 		x->exported = 0;
 		x->conn = 1;
@@ -633,6 +667,8 @@ int LLVMFuzzerTestOneInput(const u8 *in, size_t n)
 			A.lost_call = c;
 			check(data, len, from, tx, start_max, &cs, x->h.hseq);
 			dir.synced = 0;
+			max_sid = 0;
+			fresh = 0;
 			continue;
 		}
 		dir = x->h;
