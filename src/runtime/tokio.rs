@@ -50,15 +50,8 @@ fn task_probes(elf: &Elf) -> Vec<Probe> {
     };
     let mut polls = poll_fns(false);
     polls.extend(poll_fns(true));
-    // Where the scheduler lets go of a task that is over: tokio's own impls
-    // of `task::Schedule::release` (each scheduler's, the blocking pool's),
-    // in the v0 mangling and in the legacy one, which spells a trait impl's
-    // path out with `..`.
     let releases = elf
-        .functions_where(|name| {
-            (find(name, b"5tokio").is_some() && find(name, b"4task8Schedule7release").is_some())
-                || find(name, b"tokio..runtime..task..Schedule$GT$7release").is_some()
-        })
+        .functions_where(is_release)
         .into_iter()
         .filter_map(|addr| elf.file_offset(addr))
         .map(|offset| Probe {
@@ -206,32 +199,75 @@ fn defer_probes(elf: &Elf) -> Vec<Probe> {
 /// `AtomicWaker::register` (`register_by_ref` in tokio) and `AtomicWaker::wake`
 /// of tokio's `sync::task::atomic_waker`, and of the `atomic-waker` and
 /// `futures-core` crates, which channels are built on. A channel's address
-/// ties the two (`bpf/runtime/tokio_tasks.h`); both of a kind or neither.
+/// ties the two (`bpf/runtime/tokio_tasks.h`); both of a crate or neither: a
+/// build can inline one of them (tokio's `wake`, into its channels), and the
+/// other crate's would then stand in for it, seeing none of its channels'
+/// hand-overs while its listeners pile up.
 fn listener_probes(elf: &Elf) -> Vec<Probe> {
     let mut probes = Vec::new();
-    for (register, wake) in [("15register_by_ref", "4wake"), ("8register", "4wake")] {
-        let of = |name: &str| -> Vec<u64> {
-            elf.functions(&["12atomic_waker", "11AtomicWaker", name])
-                .into_iter()
-                .filter_map(|addr| elf.file_offset(addr))
-                .collect()
-        };
-        let (listens, hands) = (of(register), of(wake));
-        if listens.is_empty() || hands.is_empty() {
-            continue;
-        }
-        for (at, offsets) in [
-            (ProbeAt::TokioListen, listens),
-            (ProbeAt::TokioHandOver, hands),
-        ] {
-            for offset in offsets {
-                if !probes.iter().any(|p: &Probe| p.offset == offset) {
-                    probes.push(Probe { at, offset });
+    for register in [&b"15register_by_ref"[..], b"8register"] {
+        let crates = std::cell::RefCell::new(std::collections::BTreeSet::new());
+        elf.functions_where(|name| {
+            if let Some(krate) = atomic_waker_crate(name, register) {
+                crates.borrow_mut().insert(krate.to_vec());
+            }
+            false
+        });
+        for krate in crates.into_inner() {
+            let of = |method: &[u8]| -> Vec<u64> {
+                elf.functions_where(|name| atomic_waker_crate(name, method) == Some(&krate[..]))
+                    .into_iter()
+                    .filter_map(|addr| elf.file_offset(addr))
+                    .collect()
+            };
+            let (listens, hands) = (of(register), of(b"4wake"));
+            if listens.is_empty() || hands.is_empty() {
+                continue;
+            }
+            for (at, offsets) in [
+                (ProbeAt::TokioListen, listens),
+                (ProbeAt::TokioHandOver, hands),
+            ] {
+                for offset in offsets {
+                    if !probes.iter().any(|p: &Probe| p.offset == offset) {
+                        probes.push(Probe { at, offset });
+                    }
                 }
             }
         }
     }
     probes
+}
+
+/// The crate of `name` if it is the method `method` (length-prefixed) of an
+/// `AtomicWaker` itself, in either mangling: not a closure in it nor an
+/// instance of a generic function under it (`do_register::<&Waker>`). The
+/// crate as its symbols spell it: with the disambiguator in v0, which tells
+/// two versions of one crate apart.
+fn atomic_waker_crate<'a>(name: &'a [u8], method: &[u8]) -> Option<&'a [u8]> {
+    let name = without_llvm_suffix(name);
+    let tail = [&b"11AtomicWaker"[..], method].concat();
+    // Where the crate begins and where its name does.
+    let (path, start, root) = if name.starts_with(b"_ZN") {
+        // `17h`, the hash, `E`.
+        let hashed = name.get(..name.len().checked_sub(17)?)?;
+        if !legacy_exact(name, hashed) || !hashed.ends_with(b"17h") {
+            return None;
+        }
+        (&hashed[..hashed.len() - 3], 3, 3)
+    } else if name.starts_with(b"_RNv") {
+        // The crate root: `C`, its disambiguator (`s..._`), its name.
+        let at = find(name, b"Cs")?;
+        (name, at, at + 1 + name[at..].iter().position(|&b| b == b'_')?)
+    } else {
+        return None;
+    };
+    if !path.ends_with(&tail) || find(path, b"12atomic_waker").is_none() {
+        return None;
+    }
+    let digits = name[root..].iter().take_while(|b| b.is_ascii_digit()).count();
+    let len: usize = std::str::from_utf8(&name[root..root + digits]).ok()?.parse().ok()?;
+    name.get(start..root + digits + len)
 }
 
 /// Where the time driver says when a task's timer is due and when it is no
@@ -392,6 +428,27 @@ fn without_llvm_suffix(name: &[u8]) -> &[u8] {
         Some(at) if name[at + 6..].iter().all(u8::is_ascii_digit) => &name[..at],
         _ => name,
     }
+}
+
+/// Where the scheduler lets go of a task that is over: tokio's own impls of
+/// `task::Schedule::release` (each scheduler's, the blocking pool's), in
+/// either mangling. The legacy one spells the impl as one part, in one of
+/// two ways: `<impl tokio::runtime::task::Schedule for alloc::sync::Arc<..>>`
+/// when the self type is not a path of tokio's (see `impl_method`), and
+/// `<tokio::..::BlockingSchedule as tokio::runtime::task::Schedule>` when it
+/// is. The trait is private to tokio, so either names one of these impls;
+/// the method closes the name.
+fn is_release(name: &[u8]) -> bool {
+    let name = without_llvm_suffix(name);
+    let tail = b"$GT$7release17h";
+    let legacy = name.starts_with(b"_ZN")
+        && (find(name, b"$LT$impl$u20$tokio..runtime..task..Schedule$u20$for$u20$").is_some()
+            || find(name, b"$u20$as$u20$tokio..runtime..task..Schedule$GT$").is_some())
+        && name.len() > 17 + tail.len()
+        && name[name.len() - 17 - tail.len()..].starts_with(tail)
+        && legacy_exact(name, &name[..name.len() - 17]);
+    legacy
+        || (find(name, b"5tokio").is_some() && find(name, b"4task8Schedule7release").is_some())
 }
 
 /// A legacy-mangled name that is `prefix`, a hash and nothing after:
@@ -730,6 +787,98 @@ mod tests {
             assert!(spelled(name, &current));
             assert!(!spelled(name, &multi(b"8schedule")));
         }
+    }
+
+    #[test]
+    fn an_atomic_waker_s_methods_are_paired_within_their_crate() {
+        let tokio = b"_RNvMs0_NtNtNtCs6i0L8eOqzfs_5tokio4sync4task12atomic_wakerNtB5_11AtomicWaker";
+        let v0 = |method: &[u8]| [&tokio[..], method].concat();
+        assert_eq!(
+            atomic_waker_crate(&v0(b"15register_by_ref"), b"15register_by_ref"),
+            Some(&b"Cs6i0L8eOqzfs_5tokio"[..])
+        );
+        assert_eq!(
+            atomic_waker_crate(&v0(b"4wake"), b"4wake"),
+            Some(&b"Cs6i0L8eOqzfs_5tokio"[..])
+        );
+        // Another crate's wake is not tokio's (a build where tokio's was
+        // inlined had it stand in).
+        assert_eq!(
+            atomic_waker_crate(b"_RNvMCs2xJwxBHTUXa_12atomic_wakerNtB2_11AtomicWaker4wake", b"4wake"),
+            Some(&b"Cs2xJwxBHTUXa_12atomic_waker"[..])
+        );
+        assert_eq!(
+            atomic_waker_crate(
+                b"_RNvMNtNtNtCsgEKn4Sdis3n_12futures_core4task10___internal12atomic_wakerNtB2_11AtomicWaker4wake",
+                b"4wake"
+            ),
+            Some(&b"CsgEKn4Sdis3n_12futures_core"[..])
+        );
+        assert_eq!(
+            atomic_waker_crate(
+                b"_ZN5tokio4sync4task12atomic_waker11AtomicWaker15register_by_ref17h941a8039c2757b18E",
+                b"15register_by_ref"
+            ),
+            Some(&b"5tokio"[..])
+        );
+        // Not the method itself: another one, a closure in it, an instance
+        // of a generic function under it whose name has `4wake` in it (a
+        // debug build has two dozen of those, and they were taken for wake).
+        assert_eq!(atomic_waker_crate(&v0(b"4wake"), b"8register"), None);
+        assert_eq!(
+            atomic_waker_crate(
+                b"_RNCNvMs0_NtNtNtCs6i0L8eOqzfs_5tokio4sync4task12atomic_wakerNtB7_11AtomicWaker4wake0B9_",
+                b"4wake"
+            ),
+            None
+        );
+        assert_eq!(
+            atomic_waker_crate(
+                b"_RINvMs0_NtNtNtCs9oebhkTNvyK_5tokio4sync4task12atomic_wakerNtB6_11AtomicWaker11do_registerRNtNtNtCs8uuN1nrGffB_4core4task4wake5WakerEBc_",
+                b"4wake"
+            ),
+            None
+        );
+        assert_eq!(
+            atomic_waker_crate(
+                b"_RNCINvMs0_NtNtNtCs9oebhkTNvyK_5tokio4sync4task12atomic_wakerNtB8_11AtomicWaker11do_registerRNtNtNtCs8uuN1nrGffB_4core4task4wake5WakerE0Be_",
+                b"4wake"
+            ),
+            None
+        );
+        assert_eq!(
+            atomic_waker_crate(
+                b"_ZN5tokio4sync4task12atomic_waker11AtomicWaker4wake28_$u7b$$u7b$closure$u7d$$u7d$17h5a32033538c875b7E",
+                b"4wake"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn release_impls_are_found_in_either_mangling() {
+        // tokio 1.54.1 by rustc 1.93 with the legacy mangling, and by 1.97
+        // with v0 (its default).
+        let releases: [&[u8]; 4] = [
+            b"_ZN5tokio7runtime9scheduler12multi_thread6handle140_$LT$impl$u20$tokio..runtime..task..Schedule$u20$for$u20$alloc..sync..Arc$LT$tokio..runtime..scheduler..multi_thread..handle..Handle$GT$$GT$7release17hdef6c183be2bf75bE",
+            b"_ZN5tokio7runtime9scheduler14current_thread134_$LT$impl$u20$tokio..runtime..task..Schedule$u20$for$u20$alloc..sync..Arc$LT$tokio..runtime..scheduler..current_thread..Handle$GT$$GT$7release17hbf7ba007334ca95fE",
+            // The blocking pool's as that build spells its `schedule`.
+            b"_ZN103_$LT$tokio..runtime..blocking..schedule..BlockingSchedule$u20$as$u20$tokio..runtime..task..Schedule$GT$7release17h765f54c0f446403dE",
+            b"_RNvXs_NtNtNtNtCshh3s9bXguEK_5tokio7runtime9scheduler12multi_thread6handleINtNtCshQKOepsJxml_5alloc4sync3ArcNtB4_6HandleENtNtBa_4task8Schedule7release",
+        ];
+        for name in releases {
+            assert!(is_release(name));
+        }
+        // The same impls' other methods, and a closure inside release.
+        for name in MULTI_SCHEDULE.iter().chain(&CURRENT_SCHEDULE) {
+            assert!(!is_release(name));
+        }
+        assert!(!is_release(
+            b"_ZN103_$LT$tokio..runtime..blocking..schedule..BlockingSchedule$u20$as$u20$tokio..runtime..task..Schedule$GT$8schedule17h765f54c0f446403dE"
+        ));
+        assert!(!is_release(
+            b"_ZN5tokio7runtime9scheduler14current_thread134_$LT$impl$u20$tokio..runtime..task..Schedule$u20$for$u20$alloc..sync..Arc$LT$tokio..runtime..scheduler..current_thread..Handle$GT$$GT$7release28_$u7b$$u7b$closure$u7d$$u7d$17hbf7ba007334ca95fE"
+        ));
     }
 
     #[test]
