@@ -7,9 +7,11 @@
     h2_quirks.py steady PORT SECONDS
     h2_quirks.py decoy PORT SECONDS
     h2_quirks.py orphan PORT SECONDS
+    h2_quirks.py hpack PORT
 
-Neither side uses an HTTP/2 library or compresses headers: both only care
-about frames. The server is the process `blame` watches. It reads CHUNK
+Neither side uses an HTTP/2 library or compresses headers (but `hpack`,
+below): both only care about frames. The server is the process `blame`
+watches. It reads CHUNK
 bytes at a time (default 4096; 7 makes every frame header straddle two reads)
 and logs, for every stream, when the read that completed its opening frame
 header returned and when the write that carried its closing frame header
@@ -27,6 +29,7 @@ The request body says how to answer: `<delay_ms>,<how>`, with `how` one of
   split   two writes, the closing frame's header cut between them
   tiny    the body as 300 one-byte DATA frames
   rst     RST_STREAM instead of an answer
+  valid   HEADERS with END_STREAM, a block that is HPACK (`:status 200`)
   brst    held back; reset together with every other held stream, in one write
   bdata   held back; answered together with every other held stream, in one write
   flush   releases the held streams (one write of resets, one of answers),
@@ -57,6 +60,12 @@ SECONDS sends streams 3, 5, ... as `steady` does.
 `orphan` is the same with a header block cut across the attach: before
 SIGUSR1, a HEADERS frame without END_HEADERS; after it, in one write, the
 CONTINUATION that ends the block, the stream's body, and the next stream.
+
+`hpack` is the one that compresses: on one connection, stream 1's path in a
+CONTINUATION after an empty HEADERS frame and stream 3's in a HEADERS frame
+before an empty CONTINUATION, both added to the table; then pairs of streams
+that name them by the table only, `/b/Two` (the newest) and `/a/One`; all
+answered `valid`.
 """
 import heapq
 import select
@@ -137,6 +146,8 @@ def answer(sid, how):
         return [[head + tiny + frame(HEADERS, END_HEADERS | END_STREAM, sid, BLOCK)]]
     if how == "rst":
         return [[frame(RST, 0, sid, b"\0\0\0\2")]]
+    if how == "valid":
+        return [[frame(HEADERS, END_HEADERS | END_STREAM, sid, b"\x88")]]
     plain = head + frame(DATA, 0, sid, body) + frame(HEADERS, END_HEADERS | END_STREAM, sid, BLOCK)
     if how == "iov":
         step = len(plain) // 40 + 1
@@ -422,6 +433,45 @@ def decoy(port, seconds, orphan=False):
     print(f"h2 opened={opened}")
 
 
+def hpack(port, pairs=60):
+    """Header blocks that put paths in the table, then streams that name them by it."""
+    def literal(path):
+        return b"\x82\x86\x44" + bytes([len(path)]) + path
+
+    sock = socket.create_connection((HOST, port))
+    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    sock.sendall(
+        PREFACE
+        + frame(SETTINGS, 0, 0)
+        + frame(HEADERS, 0, 1)
+        + frame(CONT, END_HEADERS, 1, literal(b"/a/One"))
+        + frame(DATA, END_STREAM, 1, b"0,valid")
+        + frame(HEADERS, 0, 3, literal(b"/b/Two"))
+        + frame(CONT, END_HEADERS, 3)
+        + frame(DATA, END_STREAM, 3, b"0,valid")
+    )
+    sock.setblocking(False)
+    sid = 5
+    for _ in range(pairs):
+        sock.setblocking(True)
+        sock.sendall(
+            frame(HEADERS, END_HEADERS, sid, b"\x82\x86\xbe")
+            + frame(DATA, END_STREAM, sid, b"0,valid")
+            + frame(HEADERS, END_HEADERS, sid + 2, b"\x82\x86\xbf")
+            + frame(DATA, END_STREAM, sid + 2, b"0,valid")
+        )
+        sock.setblocking(False)
+        try:
+            while sock.recv(65536):
+                pass
+        except BlockingIOError:
+            pass
+        sid += 4
+        time.sleep(0.002)
+    time.sleep(0.2)
+    print(f"h2 opened={(sid - 1) // 2}")
+
+
 if __name__ == "__main__":
     if sys.argv[1] == "serve":
         import signal
@@ -430,6 +480,8 @@ if __name__ == "__main__":
         serve(int(sys.argv[2]), sys.argv[3], int(sys.argv[4]) if len(sys.argv) > 4 else 4096)
     elif sys.argv[1] == "steady":
         steady(int(sys.argv[2]), float(sys.argv[3]))
+    elif sys.argv[1] == "hpack":
+        hpack(int(sys.argv[2]))
     elif sys.argv[1] in ("decoy", "orphan"):
         decoy(int(sys.argv[2]), float(sys.argv[3]), orphan=sys.argv[1] == "orphan")
     else:

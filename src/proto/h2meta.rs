@@ -157,6 +157,8 @@ struct Dir {
     block: Vec<u8>,
     block_sid: u32,
     block_ends_stream: bool,
+    /// A block has begun (its HEADERS frame) and not ended.
+    block_open: bool,
 }
 
 impl Dir {
@@ -174,6 +176,7 @@ impl Dir {
             block: Vec::new(),
             block_sid: 0,
             block_ends_stream: false,
+            block_open: false,
         }
     }
 }
@@ -326,11 +329,20 @@ impl H2Meta {
             dir.block.clear();
             dir.block_sid = head.sid;
             dir.block_ends_stream = head.frame_flags & FLAG_END_STREAM != 0;
+            dir.block_open = true;
+        } else if !dir.block_open {
+            // The rest of a block whose start was not seen: what it did to
+            // the table is not known.
+            let seq = dir.next_seq;
+            *dir = Dir::new(false);
+            dir.next_seq = seq;
+            return;
         }
         dir.block.extend_from_slice(part);
         if head.frame_flags & FLAG_END_HEADERS == 0 {
             return;
         }
+        dir.block_open = false;
         let sid = dir.block_sid;
         let ends = tx && dir.block_ends_stream;
         let meta = conn.streams.entry(sid).or_default();
@@ -1035,5 +1047,51 @@ mod tests {
             meta.take(7, 1).and_then(|m| m.path),
             Some("/items/5".into())
         );
+    }
+
+    /// `:method GET`, `:scheme http` and `:path` given, added to the table.
+    fn literal_path(path: &[u8]) -> Vec<u8> {
+        let mut block = vec![0x82, 0x86, 0x44, path.len() as u8];
+        block.extend_from_slice(path);
+        block
+    }
+
+    fn part(seq: u32, sid: u32, frame_type: u8, flags: u8) -> H2Headers {
+        let mut h = head(7, seq, sid, false, flags, WHOLE, 0);
+        h.frame_type = frame_type;
+        h
+    }
+
+    #[test]
+    fn a_block_ends_at_its_end_headers_however_little_its_frames_hold() {
+        let mut meta = H2Meta::default();
+        // Nothing in the HEADERS frame, all in the CONTINUATION.
+        meta.on_headers(&part(0, 1, FRAME_HEADERS, FLAG_END_STREAM), &[]);
+        meta.on_headers(&part(1, 1, 9, FLAG_END_HEADERS), &literal_path(b"/a/One"));
+        // All in the HEADERS frame, nothing in the CONTINUATION.
+        meta.on_headers(&part(2, 3, FRAME_HEADERS, FLAG_END_STREAM), &literal_path(b"/b/Two"));
+        meta.on_headers(&part(3, 3, 9, FLAG_END_HEADERS), &[]);
+        // The table's newest first.
+        let both = FLAG_END_HEADERS | FLAG_END_STREAM;
+        meta.on_headers(&part(4, 5, FRAME_HEADERS, both), &[0x82, 0x86, 0xbe]);
+        meta.on_headers(&part(5, 7, FRAME_HEADERS, both), &[0x82, 0x86, 0xbf]);
+        for (sid, path) in [(1, "/a/One"), (3, "/b/Two"), (5, "/b/Two"), (7, "/a/One")] {
+            assert_eq!(meta.take(7, sid).and_then(|m| m.path), Some(path.into()), "{sid}");
+        }
+    }
+
+    #[test]
+    fn the_rest_of_a_block_not_begun_is_not_the_last_ones() {
+        let mut meta = H2Meta::default();
+        meta.on_headers(
+            &part(0, 1, FRAME_HEADERS, FLAG_END_HEADERS),
+            &literal_path(b"/a/One"),
+        );
+        // A CONTINUATION after a block that has ended: not more of that one.
+        meta.on_headers(&part(1, 1, 9, FLAG_END_HEADERS), &literal_path(b"/b/Two"));
+        meta.on_headers(&part(2, 3, FRAME_HEADERS, FLAG_END_HEADERS), &[0x82, 0x86, 0xbe]);
+        assert_eq!(meta.take(7, 1).and_then(|m| m.path), Some("/a/One".into()));
+        // What the table holds is not known now.
+        assert_eq!(meta.take(7, 3).and_then(|m| m.path), None);
     }
 }

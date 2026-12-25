@@ -1683,6 +1683,38 @@ start_agent "$WORK/h2_orphan.log" --pid "$SERVER_PID" && {
 kill "$decoy" 2>/dev/null
 wait "$decoy" 2>/dev/null
 
+# A header block's first or last frame may carry none of it: the block
+# still ends where END_HEADERS says, and the table has what it added.
+# (Frames with nothing in them were not passed on: the end of a block whose
+# last frame was empty was never seen, and the next streams were named by
+# a table that lacked it: wrongly.)
+spawn python3 "$WORKLOADS/h2_quirks.py" serve "$PORT" "$WORK/h2_hpack.srv"
+SERVER_PID="${_TRACKED[-1]}"
+sleep 0.5
+start_agent "$WORK/h2_hpack.log" --pid "$SERVER_PID" && {
+    python3 "$WORKLOADS/h2_quirks.py" hpack "$PORT" >/dev/null
+    stop_agent
+    stop_servers
+    read -r n right wrong <<<"$(python3 - "$WORK/h2_hpack.log" <<'PY'
+import sys
+n = right = wrong = 0
+for line in open(sys.argv[1], errors="replace"):
+    if not line.startswith("req "):
+        continue
+    f = dict(p.split("=", 1) for p in line.split() if "=" in p and not p.startswith("line="))
+    sid = int(f["stream"])
+    want = {1: "/a/One", 3: "/b/Two"}.get(sid, "/b/Two" if sid % 4 == 1 else "/a/One")
+    n += 1
+    right += f["path"] == "GET?" + want
+    wrong += f["path"] not in ("-", "GET?" + want)
+print(n, right, wrong)
+PY
+)"
+    (( n >= 120 && right == n && wrong == 0 )) \
+        && ok "header blocks with an empty first or last frame: every stream named by the table ($right of $n)" \
+        || bad "header blocks with an empty first or last frame: $n streams, $right named rightly, $wrong wrongly"
+}
+
 # The table for people.
 spawn python3 "$WORKLOADS/h2_quirks.py" serve "$PORT" "$WORK/h2_text.srv"
 SERVER_PID="${_TRACKED[-1]}"

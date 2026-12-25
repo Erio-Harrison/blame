@@ -387,9 +387,16 @@ static long h2_step(u32 i, void *ctx)
 	h2_frame(x, h->hdr[3], h->hdr[4],
 		 ((u32)h->hdr[5] << 24 | (u32)h->hdr[6] << 16 | (u32)h->hdr[7] << 8 | h->hdr[8]) &
 			 0x7fffffff);
-	/* A frame with no payload is over with its header. */
-	if (!h->skip)
+	/*
+	 * A frame with no payload is over with its header. One of a header
+	 * block is a part of it all the same, an empty one: user space sees
+	 * where each block starts and ends (src/proto/h2meta.rs).
+	 */
+	if (!h->skip) {
+		if (h->hb && !x->lost)
+			h2_export(x, 0);
 		h2_frame_done(x);
+	}
 	return 0;
 }
 
