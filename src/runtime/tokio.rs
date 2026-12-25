@@ -258,15 +258,25 @@ fn atomic_waker_crate<'a>(name: &'a [u8], method: &[u8]) -> Option<&'a [u8]> {
     } else if name.starts_with(b"_RNv") {
         // The crate root: `C`, its disambiguator (`s..._`), its name.
         let at = find(name, b"Cs")?;
-        (name, at, at + 1 + name[at..].iter().position(|&b| b == b'_')?)
+        (
+            name,
+            at,
+            at + 1 + name[at..].iter().position(|&b| b == b'_')?,
+        )
     } else {
         return None;
     };
     if !path.ends_with(&tail) || find(path, b"12atomic_waker").is_none() {
         return None;
     }
-    let digits = name[root..].iter().take_while(|b| b.is_ascii_digit()).count();
-    let len: usize = std::str::from_utf8(&name[root..root + digits]).ok()?.parse().ok()?;
+    let digits = name[root..]
+        .iter()
+        .take_while(|b| b.is_ascii_digit())
+        .count();
+    let len: usize = std::str::from_utf8(&name[root..root + digits])
+        .ok()?
+        .parse()
+        .ok()?;
     name.get(start..root + digits + len)
 }
 
@@ -442,13 +452,16 @@ fn is_release(name: &[u8]) -> bool {
     let name = without_llvm_suffix(name);
     let tail = b"$GT$7release17h";
     let legacy = name.starts_with(b"_ZN")
-        && (find(name, b"$LT$impl$u20$tokio..runtime..task..Schedule$u20$for$u20$").is_some()
+        && (find(
+            name,
+            b"$LT$impl$u20$tokio..runtime..task..Schedule$u20$for$u20$",
+        )
+        .is_some()
             || find(name, b"$u20$as$u20$tokio..runtime..task..Schedule$GT$").is_some())
         && name.len() > 17 + tail.len()
         && name[name.len() - 17 - tail.len()..].starts_with(tail)
         && legacy_exact(name, &name[..name.len() - 17]);
-    legacy
-        || (find(name, b"5tokio").is_some() && find(name, b"4task8Schedule7release").is_some())
+    legacy || (find(name, b"5tokio").is_some() && find(name, b"4task8Schedule7release").is_some())
 }
 
 /// A legacy-mangled name that is `prefix`, a hash and nothing after:
@@ -804,7 +817,10 @@ mod tests {
         // Another crate's wake is not tokio's (a build where tokio's was
         // inlined had it stand in).
         assert_eq!(
-            atomic_waker_crate(b"_RNvMCs2xJwxBHTUXa_12atomic_wakerNtB2_11AtomicWaker4wake", b"4wake"),
+            atomic_waker_crate(
+                b"_RNvMCs2xJwxBHTUXa_12atomic_wakerNtB2_11AtomicWaker4wake",
+                b"4wake"
+            ),
             Some(&b"Cs2xJwxBHTUXa_12atomic_waker"[..])
         );
         assert_eq!(

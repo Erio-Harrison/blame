@@ -368,8 +368,10 @@ fn sym_at<'a, 'b>(all: &'b Option<Vec<Symbolized<'a>>>, i: usize) -> Option<&'b 
 fn addresses(skel: &Skel, stack: u32, caller: u64) -> Vec<u64> {
     let words = |bytes: Vec<u8>| -> Vec<u64> {
         bytes
-            .chunks_exact(8)
-            .filter_map(|word| word.try_into().ok().map(u64::from_ne_bytes))
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|word| u64::from_ne_bytes(*word))
             .take_while(|addr| *addr != 0)
             .collect()
     };

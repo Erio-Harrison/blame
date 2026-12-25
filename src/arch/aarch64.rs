@@ -9,9 +9,11 @@ pub(super) const RET: u32 = 0xd65f_03c0;
 const BL: (u32, u32) = (0xfc00_0000, 0x9400_0000);
 
 fn words(code: &[u8]) -> impl Iterator<Item = (usize, u32)> + '_ {
-    code.chunks_exact(4)
+    code.as_chunks::<4>()
+        .0
+        .iter()
         .enumerate()
-        .map(|(i, w)| (4 * i, u32::from_le_bytes([w[0], w[1], w[2], w[3]])))
+        .map(|(i, w)| (4 * i, u32::from_le_bytes(*w)))
 }
 
 pub(super) fn returns_in(code: &[u8]) -> Vec<usize> {

@@ -1069,14 +1069,21 @@ mod tests {
         meta.on_headers(&part(0, 1, FRAME_HEADERS, FLAG_END_STREAM), &[]);
         meta.on_headers(&part(1, 1, 9, FLAG_END_HEADERS), &literal_path(b"/a/One"));
         // All in the HEADERS frame, nothing in the CONTINUATION.
-        meta.on_headers(&part(2, 3, FRAME_HEADERS, FLAG_END_STREAM), &literal_path(b"/b/Two"));
+        meta.on_headers(
+            &part(2, 3, FRAME_HEADERS, FLAG_END_STREAM),
+            &literal_path(b"/b/Two"),
+        );
         meta.on_headers(&part(3, 3, 9, FLAG_END_HEADERS), &[]);
         // The table's newest first.
         let both = FLAG_END_HEADERS | FLAG_END_STREAM;
         meta.on_headers(&part(4, 5, FRAME_HEADERS, both), &[0x82, 0x86, 0xbe]);
         meta.on_headers(&part(5, 7, FRAME_HEADERS, both), &[0x82, 0x86, 0xbf]);
         for (sid, path) in [(1, "/a/One"), (3, "/b/Two"), (5, "/b/Two"), (7, "/a/One")] {
-            assert_eq!(meta.take(7, sid).and_then(|m| m.path), Some(path.into()), "{sid}");
+            assert_eq!(
+                meta.take(7, sid).and_then(|m| m.path),
+                Some(path.into()),
+                "{sid}"
+            );
         }
     }
 
@@ -1089,7 +1096,10 @@ mod tests {
         );
         // A CONTINUATION after a block that has ended: not more of that one.
         meta.on_headers(&part(1, 1, 9, FLAG_END_HEADERS), &literal_path(b"/b/Two"));
-        meta.on_headers(&part(2, 3, FRAME_HEADERS, FLAG_END_HEADERS), &[0x82, 0x86, 0xbe]);
+        meta.on_headers(
+            &part(2, 3, FRAME_HEADERS, FLAG_END_HEADERS),
+            &[0x82, 0x86, 0xbe],
+        );
         assert_eq!(meta.take(7, 1).and_then(|m| m.path), Some("/a/One".into()));
         // What the table holds is not known now.
         assert_eq!(meta.take(7, 3).and_then(|m| m.path), None);

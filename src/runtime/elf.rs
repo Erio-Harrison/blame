@@ -163,10 +163,12 @@ impl<'a> Elf<'a> {
             .map_or(&[][..], |section| section.data);
         let mut found: Vec<u64> = symtab
             .data
-            .chunks_exact(24)
+            .as_chunks::<24>()
+            .0
+            .iter()
             .filter(|symbol| symbol[4] & 0xf == STT_FUNC)
             .filter(|symbol| {
-                let name = c_str(strings, u32_at(symbol, 0).unwrap_or(0) as usize);
+                let name = c_str(strings, u32_at(*symbol, 0).unwrap_or(0) as usize);
                 parts
                     .iter()
                     .all(|part| find(name, part.as_bytes()).is_some())
@@ -196,9 +198,11 @@ impl<'a> Elf<'a> {
             .map_or(&[][..], |section| section.data);
         let mut found: Vec<u64> = symtab
             .data
-            .chunks_exact(24)
+            .as_chunks::<24>()
+            .0
+            .iter()
             .filter(|symbol| symbol[4] & 0xf == STT_FUNC)
-            .filter(|symbol| is(c_str(strings, u32_at(symbol, 0).unwrap_or(0) as usize)))
+            .filter(|symbol| is(c_str(strings, u32_at(*symbol, 0).unwrap_or(0) as usize)))
             .filter_map(|symbol| u64_at(symbol, 8))
             .filter(|addr| *addr != 0)
             .collect();
@@ -220,9 +224,11 @@ impl<'a> Elf<'a> {
             .map_or(&[][..], |section| section.data);
         let mut found: Vec<u64> = symtab
             .data
-            .chunks_exact(24)
+            .as_chunks::<24>()
+            .0
+            .iter()
             .filter(|symbol| symbol[4] & 0xf == STT_FUNC)
-            .filter(|symbol| is(c_str(strings, u32_at(symbol, 0).unwrap_or(0) as usize)))
+            .filter(|symbol| is(c_str(strings, u32_at(*symbol, 0).unwrap_or(0) as usize)))
             .filter_map(|symbol| u64_at(symbol, 8))
             .filter(|addr| *addr != 0)
             .collect();
@@ -239,10 +245,12 @@ impl<'a> Elf<'a> {
         let strings = self.sections.get(symtab.link as usize)?.data;
         symtab
             .data
-            .chunks_exact(24)
+            .as_chunks::<24>()
+            .0
+            .iter()
             .filter(|symbol| symbol[4] & 0xf == STT_TLS)
             .filter(|symbol| {
-                let name = c_str(strings, u32_at(symbol, 0).unwrap_or(0) as usize);
+                let name = c_str(strings, u32_at(*symbol, 0).unwrap_or(0) as usize);
                 find(name, part.as_bytes()).is_some()
             })
             .filter_map(|symbol| u64_at(symbol, 8))

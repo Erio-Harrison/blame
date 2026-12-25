@@ -102,8 +102,10 @@ pub(super) fn receive(inbox: &mut Inbox, record: &[u8]) {
             Some(event) => {
                 let open = event
                     .mem
-                    .chunks_exact(4)
-                    .map(|word| u32::from_ne_bytes(word.try_into().expect("four bytes")))
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|word| u32::from_ne_bytes(*word))
                     .filter(|&value| value & 1 == 1 && inbox.meta.opened(event.conn, value))
                     .collect();
                 inbox.samples.push((*event, open));
