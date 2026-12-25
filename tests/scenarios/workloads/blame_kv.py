@@ -82,6 +82,10 @@ def req(r):
         ("irq_ns", t.get("interrupts_ns", 0)), ("helper_irq_ns", s.get("interrupts_ns", 0)),
         ("reclaim_ns", t.get("on_cpu_reclaim_ns", 0)),
         ("helper_reclaim_ns", s.get("on_cpu_reclaim_ns", 0)),
+        # --where: -1 without it.
+        ("to_run_ns", t.get("waited_to_run_ns", -1)),
+        ("elsewhere_ns", t.get("waited_elsewhere_ns", -1)),
+        ("at_places_ns", sum(w["ns"] for w in t.get("waited_at") or [])),
     ]
     # As the request line was printed: control bytes as ?, a cut one marked.
     line = "".join("?" if ord(c) < 32 or ord(c) == 127 else c for c in r.get("request") or "")

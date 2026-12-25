@@ -468,6 +468,22 @@ struct carrier {
 	/* tokio: the scheduler let go of the task this thread polls, inside the poll (up_tokio_release): it is over. */
 	u64 poll_over;
 	/*
+	 * tokio: how many polls deep the thread is, and in the second, what of
+	 * the first is to be had back when the second is over (a task polled
+	 * inside another's poll: a runtime driven from a closure on the
+	 * blocking pool, or from block_in_place). One level is kept: a poll
+	 * deeper than that leaves the one it is in as the first does
+	 * (runtime/tokio_tasks.h: tokio_poll_leave).
+	 */
+	struct unit_key outer_unit;
+	u64 outer_hdr;
+	u64 outer_deferred;
+	u64 outer_over;
+	u64 outer_poll_ns;
+	u8 outer_blocking;
+	u8 poll_depth;
+	u8 _pad_poll[6];
+	/*
 	 * Go and tokio, with PROC_F_PARK: the unit this thread was put on at
 	 * run_at (its id, run_unit) had been made runnable at run_woken (0:
 	 * when, not seen) and, if it was seen spawned (at run_spawned; 0: not

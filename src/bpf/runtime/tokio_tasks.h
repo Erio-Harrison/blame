@@ -146,7 +146,7 @@ int up_tokio_release(struct pt_regs *ctx)
 		cr->poll_over = 1;
 		return 0;
 	}
-	unit = tokio_task((u32)(bpf_get_current_pid_tgid() >> 32), id);
+	unit = tokio_task((u32)(cur_pid_tgid() >> 32), id);
 	task_gone(&unit);
 	return 0;
 }
@@ -161,6 +161,17 @@ static __always_inline int tokio_poll_enter(u64 header, bool blocking)
 	if (!cr)
 		return 0;
 	carrier_cfg(cr);
+	/* Counted whatever comes of it: every poll's end is seen (tokio_poll_leave). */
+	if (cr->poll_depth < 255)
+		cr->poll_depth++;
+	if (cr->poll_depth == 2) {
+		cr->outer_unit = cr->unit;
+		cr->outer_hdr = cr->poll_hdr;
+		cr->outer_deferred = cr->deferred;
+		cr->outer_over = cr->poll_over;
+		cr->outer_poll_ns = cr->poll_ns;
+		cr->outer_blocking = cr->in_blocking;
+	}
 	cr->in_blocking = blocking;
 	id = tokio_header_id(header, NULL);
 	if (!id)
@@ -240,6 +251,17 @@ static __always_inline int tokio_poll_leave(void)
 	cr->left_task = cr->unit.kind == UNIT_TOKIO_TASK ? cr->unit.id : 0;
 	gone = cr->unit;
 	unit = tokio_task(cr->unit.tgid, 0);
+	/* Inside another task's poll: back to that one, which goes on. */
+	if (cr->poll_depth == 2 && cr->outer_hdr && cr->outer_unit.kind == UNIT_TOKIO_TASK) {
+		unit = cr->outer_unit;
+		cr->poll_hdr = cr->outer_hdr;
+		cr->deferred = cr->outer_deferred;
+		cr->poll_over = cr->outer_over;
+		cr->poll_ns = cr->outer_poll_ns;
+		cr->in_blocking = cr->outer_blocking;
+	}
+	if (cr->poll_depth)
+		cr->poll_depth--;
 	unit_set(cr, &unit, now);
 	if (ended)
 		task_gone(&gone);
@@ -744,6 +766,14 @@ int up_tokio_wake(struct pt_regs *ctx)
 	unit = tokio_task(tgid, id);
 	now = bpf_ktime_get_boot_ns();
 	/*
+	 * Scheduled by the thread that polls it, before the poll is over: it
+	 * was woken while it ran (the runtime runs it again then). From when
+	 * it leaves, it waits for its turn, as one that yielded does
+	 * (up_tokio_defer): no wake follows that would say so.
+	 */
+	if (cr && cr->poll_hdr && cr->unit.kind == UNIT_TOKIO_TASK && cr->unit.id == id)
+		cr->deferred = 1;
+	/*
 	 * Every task's path (request/path.h): woken by the task this thread
 	 * polls, or by the I/O driver this thread runs for a socket.
 	 */
@@ -824,9 +854,13 @@ int up_tokio_wake(struct pt_regs *ctx)
 		 * task wakes it before it polls another: the task asked to be run
 		 * again itself (yield_now leaves its waker to the runtime, which
 		 * wakes it once the poll is over), and the stack is the runtime's
-		 * own every time.
+		 * own every time. Nor one that yielded (up_tokio_defer): it waited
+		 * for nothing but its turn, from when it left, and all of that is
+		 * its wait to be run, however late the runtime got to the wake.
 		 */
-		if (req_where && own > late) {
+		if (req_where && own > late && p && p->deferred) {
+			__sync_fetch_and_add(&req->at_run_ns, own - late);
+		} else if (req_where && own > late) {
 			bool polls = cr && cr->unit.kind == UNIT_TOKIO_TASK && cr->unit.id;
 			u8 by = why == PARK_QUEUE ? WOKEN_ITSELF :
 				why == PARK_SLEEP ? WOKEN_TIMER :

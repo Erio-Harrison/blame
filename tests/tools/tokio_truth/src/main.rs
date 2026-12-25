@@ -18,9 +18,14 @@
 //! back, and is told when the answer is let go of), cpu2=US spin after
 //! those, in that order. yields=N, after the first spin: the task gives its
 //! thread up N times (tokio::task::yield_now), to be run again after the
-//! others that wait for one.
+//! others that wait for one. swakes=N, after those: N times the task wakes
+//! itself and returns Pending, as yield_now does outside tokio
+//! (futures-lite's): woken while it runs, it is scheduled again when the
+//! poll is over.
 //!
-//! Spawned tasks, before cpu2: dkids=N tasks let go of as they are spawned,
+//! Spawned tasks, before cpu2: rtkids=N tasks on a runtime the request
+//! builds on the blocking pool, polled once and let go of when it drops
+//! that runtime; dkids=N tasks let go of as they are spawned,
 //! each spinning kcpu=US; kids=N tasks (tokio::spawn), each spinning
 //! kcpu=US and, with kfsync=KB, appending KB to a file and flushing it to
 //! disk (blocking its thread); with knest=1 each spawns one more that does
@@ -598,6 +603,17 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
         for _ in 0..param(path, "yields") {
             tokio::task::yield_now().await;
         }
+        for _ in 0..param(path, "swakes") {
+            let mut woke = false;
+            std::future::poll_fn(|cx| {
+                if std::mem::replace(&mut woke, true) {
+                    return Poll::Ready(());
+                }
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            })
+            .await;
+        }
         let us = param(path, "sleep");
         if us > 0 {
             let before = Instant::now();
@@ -637,6 +653,26 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
                 }));
             }
             rec.spawned += detached as u64;
+        }
+        // rtkids=N: a runtime of the request's own, on the blocking pool,
+        // with N tasks that wait for ever; each is polled once, then the
+        // runtime is dropped, and its shutdown lets go of them outside any
+        // poll of theirs.
+        let rt_kids = param(path, "rtkids");
+        if rt_kids > 0 {
+            let _ = tokio::task::spawn_blocking(move || {
+                let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+                for _ in 0..rt_kids {
+                    drop(rt.spawn(std::future::pending::<()>()));
+                }
+                rt.block_on(async {
+                    for _ in 0..2 {
+                        tokio::task::yield_now().await;
+                    }
+                });
+            })
+            .await;
+            rec.spawned += rt_kids as u64;
         }
         let kids = param(path, "kids");
         if kids > 0 {

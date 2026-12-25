@@ -465,7 +465,8 @@ static __noinline int wait_back(const struct unit_key *unit, u64 now, u64 woken,
 	own = park_own(req, b, now - off);
 	if (b->woke)
 		run = own;
-	else if (woken > off && woken < now)
+	/* Woken when it left (as it did: tokio_poll_leave, deferred): all of it. */
+	else if (woken >= off && woken < now)
 		run = now - woken;
 	if (run > own)
 		run = own;

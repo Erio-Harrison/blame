@@ -226,6 +226,19 @@ print(len(reqs), share(["runnable", "waker_cpu"]), share(["channel", "task", "sy
 PY
 }
 
+# --where: requests, their time off their thread (ms), and the % of it waiting
+# to be run (waited_to_run_ns), over the requests that have it.
+to_run_share() {
+    python3 - "$WORKLOADS" "$1" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+import http_check
+reqs = [r for r in http_check.load_kernel(sys.argv[2]) if r["to_run_ns"] >= 0]
+off = sum(r[k] for r in reqs for k in r if k.startswith("parked_"))
+print(len(reqs), off // 1000000, 100 * sum(r["to_run_ns"] for r in reqs) // (off or 1))
+PY
+}
+
 # Idle time the server reported, in microseconds (label 1 = idle).
 truth_idle_us() {
     python3 - "$1" <<'EOF'
@@ -2306,18 +2319,25 @@ PY
 [[ -x "$SP_TT/release/tokio_truth" ]] && sp_many tokio "$SP_TT/release/tokio_truth"
 [[ -x "$SP_TT/release/tokio_truth" ]] \
     && sp_many tokio-detached "$SP_TT/release/tokio_truth" "/w?size=64&wsleep=$SP_LONG_US" "/k?size=64&dkids=4"
+# And with tasks let go of by a runtime's shutdown, outside any poll of
+# theirs (the request's own runtime, dropped on the blocking pool). (Which
+# task was over was looked up by the kernel's process number, not the one
+# blame sees inside its PID namespace: none was found, and they stayed.)
+[[ -x "$SP_TT/release/tokio_truth" ]] \
+    && sp_many tokio-shutdown "$SP_TT/release/tokio_truth" "/w?size=64&wsleep=$SP_LONG_US" "/k?size=64&rtkids=4"
 
 # No CPU to spare: requests that only compute, more of them than threads.
 # What they wait for is a thread, whichever way that comes about.
 # tokio: a task that gives up its thread (yield_now, a used-up budget) leaves
 # its waker with the runtime, which wakes it when the worker next looks at
 # its drivers, many polls of other tasks later: it waits for its turn from
-# the moment it leaves, not for something unknown until then.
+# the moment it leaves, not for something unknown until then. With --where,
+# all of that is its wait to be run, not a wait at the place it yielded.
 if [[ -x "$SP_TT/release/tokio_truth" ]]; then
     spawn "$SP_TT/release/tokio_truth" "$PORT" "$WORK/y_tokio.bin" -p 2
     SERVER_PID="${_TRACKED[-1]}"
     sleep 0.5
-    if start_agent "$WORK/y_tokio.log" --pid "$SERVER_PID"; then
+    if start_agent "$WORK/y_tokio.log" --pid "$SERVER_PID" --where; then
         load 16 "$DUR" 0 "/y?size=64&cpu=2400&yields=1"
         stop_agent
         stop_servers
@@ -2326,6 +2346,26 @@ if [[ -x "$SP_TT/release/tokio_truth" ]]; then
         (( n > 500 && cpu >= 90 && other <= 2 )) \
             && ok "tokio-yield: a task that gave up its thread waits for its turn ($cpu% of the wait of $n requests)" \
             || bad "tokio-yield: $n requests: $cpu% of their wait is for a CPU, $other% for nothing known"
+        read -r n off run <<<"$(to_run_share "$WORK/y_tokio.log")"
+        (( n > 500 && run >= 90 )) \
+            && ok "tokio-yield-where: a task that yielded waits to be run from when it left ($run% of ${off}ms over $n requests)" \
+            || bad "tokio-yield-where: $n requests: $run% of their ${off}ms off their thread waiting to be run"
+    fi
+    # Where it waited (--where): a task woken while it ran (one that wakes
+    # itself and returns Pending, as yield_now does outside tokio) waited
+    # nowhere, but for its turn from when it left: no wake follows that
+    # would say so. (It was put at no place, and not as waiting to be run.)
+    spawn "$SP_TT/release/tokio_truth" "$PORT" "$WORK/sw_tokio.bin" -p 2
+    SERVER_PID="${_TRACKED[-1]}"
+    sleep 0.5
+    if start_agent "$WORK/sw_tokio.log" --pid "$SERVER_PID" --where; then
+        load 16 "$DUR" 0 "/y?size=64&cpu=2400&swakes=1"
+        stop_agent
+        stop_servers
+        read -r n off run <<<"$(to_run_share "$WORK/sw_tokio.log")"
+        (( n > 500 && run >= 90 )) \
+            && ok "tokio-selfwake: a task woken while it ran waits for its turn, at no place ($run% of ${off}ms over $n requests)" \
+            || bad "tokio-selfwake: $n requests: $run% of their ${off}ms off their thread waiting to be run"
     fi
 fi
 }
