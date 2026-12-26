@@ -2,7 +2,7 @@
 //! Huffman code (Appendix B). Data, not code: kept apart from the decoder.
 
 /// Index 1 is the first entry.
-pub(super) const STATIC_TABLE: [(&[u8], &[u8]); 61] = [
+pub(crate) const STATIC_TABLE: [(&[u8], &[u8]); 61] = [
     (b":authority", b""),
     (b":method", b"GET"),
     (b":method", b"POST"),
@@ -68,7 +68,7 @@ pub(super) const STATIC_TABLE: [(&[u8], &[u8]); 61] = [
 
 /// (code, length in bits) for the octets 0-255 and, last, the end-of-string
 /// symbol.
-pub(super) const HUFFMAN_CODES: [(u32, u8); 257] = [
+pub(crate) const HUFFMAN_CODES: [(u32, u8); 257] = [
     (0x1ff8, 13),
     (0x7fffd8, 23),
     (0xfffffe2, 28),

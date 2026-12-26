@@ -1,7 +1,7 @@
 [package]
 name = "hpack-fuzz"
 version = "0.0.0"
-edition = "2021"
+edition = "2024"
 publish = false
 
 [workspace]
@@ -10,9 +10,16 @@ publish = false
 libfuzzer-sys = "0.4"
 fluke-hpack = "0.3.1"
 
+[build-dependencies]
+cc = "1"
+
 [[bin]]
 name = "hpack"
 path = "fuzz_targets/hpack.rs"
+
+[[bin]]
+name = "h2names"
+path = "fuzz_targets/h2names.rs"
 
 [profile.release]
 debug = true

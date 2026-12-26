@@ -8,7 +8,7 @@ use hpack_fuzz::hpack::Decoder;
 use libfuzzer_sys::fuzz_target;
 use std::collections::HashSet;
 use std::io::Write;
-use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Mutex;
 
 static SEEN: Mutex<Option<HashSet<String>>> = Mutex::new(None);

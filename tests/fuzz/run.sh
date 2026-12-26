@@ -10,12 +10,14 @@
 # calls, or at a preface: one call of a payload's bytes that are frames end
 # to end cannot be told from frames); then it fuzzes for SECONDS
 # (default 30; 0 = replay only).
-# Targets: h1req h1resp h2 hpack (default: all).
+# Targets: h1req h1resp h2 hpack h2names (default: all).
 #
 #   h1req   src/bpf/proto/http1.h, requests, against llhttp
 #   h1resp  src/bpf/proto/http1.h, responses, against llhttp
 #   h2      src/bpf/proto/http2.h against a plain frame walker
 #   hpack   src/proto/hpack.rs against fluke-hpack
+#   h2names src/bpf/proto/http2.h (driven by h2k.c) and src/proto/h2meta.rs,
+#           from frames to the names of streams, against what the streams were
 #
 # Needs clang with libFuzzer. llhttp is fetched once, by release and by the
 # sha256 of each file used, into the build directory; with no network and no
@@ -25,7 +27,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 secs=${1:-30}
 shift || true
 targets=("$@")
-(( ${#targets[@]} )) || targets=(h1req h1resp h2 hpack)
+(( ${#targets[@]} )) || targets=(h1req h1resp h2 hpack h2names)
 
 target_dir=$(cargo metadata --manifest-path "$here/../../Cargo.toml" --no-deps --format-version 1 |
     python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')
@@ -50,6 +52,34 @@ a40d8546ea80981acab811bade686fbeaf2d595ffce158de81f965ddd189f36b  src/llhttp.c
     mv "$llhttp.tmp" "$llhttp"
 }
 
+# fluke-hpack builds its Huffman table anew for every string it decodes:
+# most of the hpack target's time. A copy of the crate, in the build
+# directory, keeps one table per thread; the crate is checked by the sha256
+# of the file changed, so a new release is not patched blind.
+FLUKE_DECODER_SHA256=17ead0ada038946d8ad7463dd01129db538ed1ab0c945be2689af6d18c163b89
+patched_fluke() {
+    local src dst=$build/fluke-hpack-patched
+    src=$(cargo metadata --manifest-path "$here/hpack/Cargo.toml" --format-version 1 |
+        python3 -c 'import json,os,sys; print(next(os.path.dirname(p["manifest_path"])
+            for p in json.load(sys.stdin)["packages"] if p["name"] == "fluke-hpack"))')
+    echo "$FLUKE_DECODER_SHA256  $src/src/decoder.rs" | sha256sum -c --quiet >&2
+    rm -rf "$dst"
+    cp -r "$src" "$dst"
+    python3 - "$dst/src/decoder.rs" >&2 <<'PY'
+import sys
+p = sys.argv[1]
+s = open(p).read()
+old = """        let mut decoder = HuffmanDecoder::new();
+        let decoded = match decoder.decode(raw_string) {"""
+new = """        thread_local!(static HUFFMAN: std::cell::RefCell<HuffmanDecoder> =
+            std::cell::RefCell::new(HuffmanDecoder::new()));
+        let decoded = match HUFFMAN.with(|d| d.borrow_mut().decode(raw_string)) {"""
+assert s.count(old) == 1, "fluke-hpack's decoder.rs is not the one the patch is for"
+open(p, "w").write(s.replace(old, new))
+PY
+    echo "$dst"
+}
+
 cflags=(-O1 -g -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=undefined -w)
 
 build_target() {
@@ -60,17 +90,24 @@ build_target() {
             "$llhttp/src/api.c" "$llhttp/src/http.c" "$llhttp/src/llhttp.c" -o "$build/$1" ;;
     h2)
         clang "${cflags[@]}" "$here/h2.c" -o "$build/h2" ;;
-    hpack)
+    hpack | h2names)
         # libFuzzer's coverage for Rust, as cargo-fuzz gives it; --target keeps
         # it out of build scripts. Overflow checks are on in the profile.
-        local triple
+        local triple fluke
         triple=$(rustc -vV | sed -n 's/^host: //p')
+        fluke=$(patched_fluke)
+        # The patch is the build's, not the crate's: the lock file, which
+        # cargo rewrites for it, is put back.
+        cp "$here/hpack/Cargo.lock" "$build/Cargo.lock.kept"
+        restore_lock() { mv "$build/Cargo.lock.kept" "$here/hpack/Cargo.lock"; }
         RUSTFLAGS="-Cpasses=sancov-module -Cllvm-args=-sanitizer-coverage-level=4 \
 -Cllvm-args=-sanitizer-coverage-inline-8bit-counters -Cllvm-args=-sanitizer-coverage-pc-table \
 -Cllvm-args=-sanitizer-coverage-trace-compares --cfg fuzzing" \
-            cargo build --quiet --release --manifest-path "$here/hpack/Cargo.toml" \
-            --target "$triple" --target-dir "$build/hpack-target"
-        cp "$build/hpack-target/$triple/release/hpack" "$build/hpack" ;;
+            cargo build --quiet --release \
+            --config "patch.crates-io.fluke-hpack.path=\"$fluke\"" --manifest-path "$here/hpack/Cargo.toml" \
+            --target "$triple" --target-dir "$build/hpack-target" || { restore_lock; exit 1; }
+        restore_lock
+        cp "$build/hpack-target/$triple/release/$1" "$build/$1" ;;
     *)
         echo "unknown target: $1" >&2
         exit 2 ;;

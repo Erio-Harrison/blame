@@ -25,7 +25,7 @@
 use std::{collections::VecDeque, sync::OnceLock};
 
 #[path = "hpack_tables.rs"]
-mod tables;
+pub(crate) mod tables;
 
 use tables::{HUFFMAN_CODES, STATIC_TABLE};
 

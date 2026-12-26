@@ -31,58 +31,7 @@
  * And: a call that is frames from first to last, 16 at most, gets a
  * direction that is out of step in step.
  */
-#include <stddef.h>
-#include <stdint.h>
-#include <stdbool.h>
-#include <string.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <sys/uio.h>
-
-typedef uint8_t u8;
-typedef uint16_t u16;
-typedef uint32_t u32;
-typedef uint64_t u64;
-#undef __always_inline
-#define __always_inline inline __attribute__((always_inline))
-#undef __noinline
-#define __noinline __attribute__((noinline))
-#define HTTP_SEGS 4
-#define H2_HDR_CHUNK 256
-#define EVENT_VERSION 8
-#define EVENT_H2_HEADERS 4
-#define H2H_FRAME_START 1
-#define H2H_FROM_START 2
-#define BPF_RB_AVAIL_DATA 0
-#define BPF_RB_NO_WAKEUP 1
-#define BPF_RB_FORCE_WAKEUP 2
-#define FOURCC(a, b, c, d) ((u32)(a) | ((u32)(b) << 8) | ((u32)(c) << 16) | ((u32)(d) << 24))
-enum { FIELD_READ_FAILED, RINGBUF_FULL };
-static int EVENTS;
-static void bump(int k) { (void)k; }
-struct event_header {
-	u16 version, kind;
-	u32 cpu;
-	u32 _pad;
-	u64 ts_boot_ns, cgroup_id, netns_id;
-	u32 ifindex, pid, tid;
-};
-struct h2_headers_event {
-	struct event_header hdr;
-	u64 conn;
-	u32 seq;
-	u32 sid;
-	u8 tx, frame_type, frame_flags, bits;
-	u16 len, left;
-	u8 data[H2_HDR_CHUNK];
-};
-static long bpf_probe_read_user(void *dst, u32 n, const void *src)
-{
-	memcpy(dst, src, n);
-	return 0;
-}
-#define bpf_probe_read_kernel bpf_probe_read_user
-static u64 bpf_ringbuf_query(void *m, u64 f) { (void)m; (void)f; return 0; }
+#include "h2_shim.h"
 
 #define MAXHB (1 << 16)
 #define MAXEV 4096
@@ -108,11 +57,8 @@ struct out {
 };
 static struct out *cur_out;
 
-static long bpf_ringbuf_output(void *m, void *data, u64 size, u64 flags)
+static long h2_shim_output(struct h2_headers_event *e, u64 size)
 {
-	struct h2_headers_event *e = data;
-	(void)m;
-	(void)flags;
 	if (size != __builtin_offsetof(struct h2_headers_event, data) + e->len)
 		abort();
 	if (e->seq < cur_out->next_seq)
@@ -125,8 +71,6 @@ static long bpf_ringbuf_output(void *m, void *data, u64 size, u64 flags)
 	}
 	return 0;
 }
-
-#include "../../src/bpf/proto/http2.h"
 
 /* The calls of an input. */
 struct calls {
