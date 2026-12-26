@@ -73,15 +73,40 @@ __noinline bool h2_chain_iov(u64 iov, u64 iovcnt, u64 total, u64 kern)
 }
 
 /*
+ * Where the client's preface begins behind a PROXY protocol version 2
+ * header (a load balancer's) that the `len` bytes at `base` begin with,
+ * the header and all of the preface in them; 0 if they are not that. The
+ * header and the preface are often read at once: the balancer sends the
+ * header, the client its first bytes, before the server reads.
+ */
+static __always_inline u64 h2_behind_proxy(u64 base, u64 len)
+{
+	u64 w[2] = {};
+	u64 at;
+
+	if (len < 16 + 24 || bpf_probe_read_user(w, sizeof(w), (void *)base))
+		return 0;
+	/* "\r\n\r\n\0\r\nQUIT\n", then version 2 (the high 4 bits of byte 12). */
+	if (w[0] != 0x510a0d000a0d0a0dULL || (u32)w[1] != 0x0a544955 || ((w[1] >> 36) & 0xf) != 2)
+		return 0;
+	/* Bytes 14 and 15: the length of what follows the 16, big-endian. */
+	at = 16 + (((w[1] >> 48) & 0xff) << 8 | (w[1] >> 56));
+	if (at + 24 > len || !h2_preface(base + at, len - at, false))
+		return 0;
+	return at;
+}
+
+/*
  * Get one direction in step with the frames, if this call shows how: the
- * client's connection preface, or bytes that are frames from first to last,
+ * client's connection preface (behind a PROXY header too, if it is the
+ * direction's first call), or bytes that are frames from first to last,
  * or that end the run of frames the calls before it began (h2_across).
  * A call whose bytes cannot all be followed so (not seen, or in more than
  * one buffer and not frames) ends that run.
  */
 static __always_inline bool h2_sync(struct h2_dir *dir, bool rx, bool fresh, struct call_data *d)
 {
-	u64 base = d->base[0], len = d->len[0];
+	u64 base = d->base[0], len = d->len[0], proxy;
 	u8 missed = dir->missed;
 
 	if (!d->total)
@@ -94,6 +119,10 @@ static __always_inline bool h2_sync(struct h2_dir *dir, bool rx, bool fresh, str
 		__builtin_memset(dir, 0, sizeof(*dir));
 		/* The preface, then frames. */
 		dir->skip = 24;
+	} else if (rx && fresh && !missed && (proxy = h2_behind_proxy(base, len))) {
+		__builtin_memset(dir, 0, sizeof(*dir));
+		/* The PROXY header and the preface, then frames. */
+		dir->skip = proxy + 24;
 	} else if (len == d->total ?
 			   h2_chain(base, len) :
 			   d->iov && h2_chain_iov(d->iov, d->iovcnt, d->total, d->iov_kern)) {
