@@ -323,7 +323,16 @@ static __always_inline bool h2_call(struct conn *c, u64 sk, struct carrier *cr, 
 	struct h2_run *x;
 
 	if (!dir->synced) {
-		if (!h2_sync(dir, rx, c->fresh, d)) {
+		/*
+		 * A read begun inside a PROXY protocol header (request/http1.h
+		 * reads it): its first bytes are the header's, never frames,
+		 * whatever they look like, and no run of frames goes on over it.
+		 */
+		bool in_proxy = rx && c->rx.st >= HS_PROXY_LINE && c->rx.st <= HS_PROXY_SKIP;
+
+		if (in_proxy)
+			h2_try_over(dir);
+		if (in_proxy || !h2_sync(dir, rx, c->fresh, d)) {
 			if (d->total)
 				dir->missed = 1;
 			return c->proto == PROTO_HTTP2;
