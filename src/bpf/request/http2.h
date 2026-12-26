@@ -121,16 +121,21 @@ static __always_inline void h2_run_begin(struct h2_run *x, const struct h2_dir *
 					 const struct call_data *d, u32 max_sid, bool rx,
 					 bool fresh, bool picked)
 {
+	/*
+	 * Given buffers: the first is in seg_base already, if it is seen; one
+	 * not seen (sendfile, splice) is h2_step's to pass over, as any other.
+	 */
+	bool first = !d->iov && d->base[0];
+
 	x->h = *dir;
 	x->iov = d->iov;
 	x->iovcnt = d->iovcnt;
 	x->iov_kern = d->iov_kern;
-	x->seg_base = d->iov ? 0 : d->base[0];
-	x->seg_len = d->iov ? 0 : d->len[0];
+	x->seg_base = first ? d->base[0] : 0;
+	x->seg_len = first ? d->len[0] : 0;
 	x->so = 0;
 	x->left = d->total;
-	/* Given buffers: the first is in seg_base already. */
-	x->si = d->iov ? 0 : 1;
+	x->si = first ? 1 : 0;
 	x->nseg = d->iov ? 0 : d->nseg;
 #pragma unroll
 	for (int i = 0; i < HTTP_SEGS; i++) {
