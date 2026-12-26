@@ -68,12 +68,11 @@ server's, and its CPU plus run-queue time not below, by more than 100 us or
                 on, reset before the server read their headers: those are read
                 after the request was over, and so not taken for it (they could
                 be another stream's with the same id); listed apart
-  before_found  answered calls whose headers the server read before the agent
-                said where tasks keep the stream id (GRPC_FOUND_NS, CLOCK_BOOTTIME
-                ns, when the test saw it say so; tonic): their handlers cannot
-                be followed, so they have no time and no status; 0 without it
-  found_wait    of those, read after the agent was attached: what it took to
-                place the stream id
+  before_attach answered calls whose headers the server read before the agent
+                was attached (GRPC_ATTACHED_NS; tonic): the server may have
+                handed them to their tasks before that, and then their
+                handlers cannot be followed, so they have no time and no
+                status; 0 without it
   answered_after, statuses_after   the other answered calls, and of those, the
                 ones reported with a status
   timeout_ok    of those, reported with the right path as over within 80 ms of
@@ -186,8 +185,7 @@ def main():
     timeouts = timeout_ok = 0
     attached = int(os.environ.get("GRPC_ATTACHED_NS", "0"))
     late_calls = late_no_trace = read_after_end = 0
-    found = int(os.environ.get("GRPC_FOUND_NS", "0"))
-    before_found = found_wait = answered_after = statuses_after = 0
+    before_attach = answered_after = statuses_after = 0
     handled = {t for t, *_ in served}
     unhandled_given_up = sum(1 for t in given_up if t in by_trace and t not in handled)
     for trace, path in given_up.items():
@@ -231,11 +229,10 @@ def main():
         if k["grpc_status"] >= 0:
             statuses += 1
             status_ok += k["grpc_status"] == status
-        # Its headers read before the agent said where tasks keep the
-        # stream id: its handler could not be followed yet.
-        if found and read_at.get(trace, t0) < found:
-            before_found += 1
-            found_wait += read_at.get(trace, t0) >= attached
+        # Its headers read before the agent was attached: its task may
+        # have been spawned before that too.
+        if attached and read_at.get(trace, t0) < attached:
+            before_attach += 1
         else:
             answered_after += 1
             statuses_after += k["grpc_status"] >= 0
@@ -306,7 +303,7 @@ def main():
         f" lead_p50_us={pctl(leads, 50) // 1000} lead_p99_us={pctl(leads, 99) // 1000}"
         f" unnamed_followed={unnamed_followed} timed={timed} resets={resets}"
         f" timeouts={timeouts} timeout_ok={timeout_ok} unhandled_given_up={unhandled_given_up} late_calls={late_calls} late_no_trace={late_no_trace} read_after_end={read_after_end}"
-        f" before_found={before_found} found_wait={found_wait} answered_after={answered_after} statuses_after={statuses_after}"
+        f" before_attach={before_attach} answered_after={answered_after} statuses_after={statuses_after}"
         f" m_paths={len(methods)} m_calls_ok={m_calls_ok} m_ends_ok={m_ends_ok} m_listed_ok={m_listed_ok}"
     )
 

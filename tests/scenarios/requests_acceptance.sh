@@ -1834,11 +1834,11 @@ handler_parts() {
         && ok "$1: the time before its handler first ran and after it last left is within the server's ($(gval before_us)us and $(gval after_us)us on average, $(gval timed_cpu_ok) calls)" \
         || bad "$1: handler_timed=$(gval handler_timed) of $(gval followed), parts ok $(gval parts_ok_cpu_ok) of $(gval timed_cpu_ok) (all: before $(gval before_ok), after $(gval after_ok))"
 }
-# grpc_case NAME UNFOLLOWED_MAX_PCT CLIENT_ARGS... -- SERVER...: every call is
+# grpc_case NAME CLIENT_ARGS... -- SERVER...: every call is
 # reported once, as what it was, with the time of the handler that ran it.
 grpc_case() {
-    local name=$1 slack=$2
-    shift 2
+    local name=$1
+    shift
     grpc_run "$name" "$@" || return
     grep -q "^blame: pid $SERVER_PID: .*handlers followed" "$WORK/g_$name.log" \
         && ok "$name: the server is recognised and its handlers are followed" \
@@ -1854,7 +1854,7 @@ grpc_case() {
     (( $(gval timeouts) > 200 && $(gval timeout_ok) * 100 >= $(gval timeouts) * 99 && $(gval resets) > 100 )) \
         && ok "$name: calls the client gave up on are reported as that ($(gval timeout_ok) of $(gval timeouts), $(gval resets) reset)" \
         || bad "$name: timeouts=$(gval timeouts) timeout_ok=$(gval timeout_ok) resets=$(gval resets)"
-    (( ($(gval statuses) - $(gval followed)) * 100 <= $(gval statuses) * slack )) \
+    (( $(gval statuses) > 0 && $(gval followed) == $(gval statuses) )) \
         && ok "$name: time is attributed to the calls that were answered ($(gval followed) of $(gval statuses))" \
         || bad "$name: followed=$(gval followed) of $(gval statuses)"
     (( $(gval followed) > 0 && $(gval unit_ok) == $(gval followed) && $(gval inside) == $(gval followed) )) \
@@ -1863,11 +1863,8 @@ grpc_case() {
     # Before the handler first ran and after it last left: it first ran no
     # later than the server's handler started, and last left no earlier than
     # it returned. A call whose handler switch the agent missed has its CPU
-    # wrong as well (checked below); those apart, for every call. Where the
-    # first calls are what the handlers' tasks are placed from (tonic), the
-    # ones under way then, no more than the load has at a time (32), are
-    # bound after they began: when their handler first ran is not said.
-    if (( $(gval followed) - $(gval handler_timed) <= (slack ? 32 : 0) )); then
+    # wrong as well (checked below); those apart, for every call.
+    if (( $(gval handler_timed) == $(gval followed) )); then
         handler_parts "$name"
     else
         bad "$name: before/after handler known for $(gval handler_timed) of $(gval followed) followed calls"
@@ -1912,21 +1909,8 @@ grpc_late() {
     sleep 1
     start_agent "$WORK/g_$name.log" --pid "$SERVER_PID" || { kill "$load" 2>/dev/null; wait "$load"; return 1; }
     # When the agent was seen to say it is attached: no earlier than it was.
-    local attached found
+    local attached
     attached=$(python3 -c 'import time; print(time.clock_gettime_ns(time.CLOCK_BOOTTIME))')
-    # When the agent was seen to say where tasks keep the stream id (tonic),
-    # no earlier than it did: looked for every 5 ms while the load runs.
-    python3 - "$WORK/g_$name.log" "$load" >"$WORK/g_$name.found" <<'PY' &
-import os, sys, time
-log, load = sys.argv[1], int(sys.argv[2])
-while os.path.exists(f"/proc/{load}"):
-    with open(log, errors="replace") as f:
-        if "stream handlers found" in f.read():
-            print(time.clock_gettime_ns(time.CLOCK_BOOTTIME))
-            break
-    time.sleep(0.005)
-PY
-    local finder=$!
     # SNAP_COUNTER (a counter's name in bpf/blame.h): its value a second
     # after attaching, in g_NAME.snap, to tell what came after apart.
     local snap=
@@ -1935,14 +1919,12 @@ PY
         snap=$!
     fi
     late_stop $((DUR + 2)) "$load"
-    wait "$finder"
     [[ -n "$snap" ]] && wait "$snap"
-    found=$(cat "$WORK/g_$name.found")
     stop_agent
     stop_servers
-    export GRPC_ATTACHED_NS=$attached GRPC_FOUND_NS=${found:-0}
+    export GRPC_ATTACHED_NS=$attached
     run_checker GRPC "$WORKLOADS/grpc_check.py" "$WORK/g_$name.srv" "$WORK/g_$name.log" "$WORK/g_$name.cli"
-    unset GRPC_ATTACHED_NS GRPC_FOUND_NS
+    unset GRPC_ATTACHED_NS
     note "$GRPC"
 }
 
@@ -1951,15 +1933,15 @@ if [[ -n "${GO_CMD:=${GO:-$(command -v go || true)}}" ]] \
         && GOTOOLCHAIN=local "$GO_CMD" build -o "$WORK/grpc_go" ./server \
         && GOTOOLCHAIN=local "$GO_CMD" build -trimpath -ldflags="-s -w" -o "$WORK/grpc_go_stripped" ./server \
         && GOTOOLCHAIN=local "$GO_CMD" build -o "$WORK/grpc_client" ./client) 2>"$WORK/grpc_build.log"; then
-    grpc_case go 0 "U,SS,CS,BI,T" "$GRPC_PARAMS" -- "$WORK/grpc_go"
+    grpc_case go "U,SS,CS,BI,T" "$GRPC_PARAMS" -- "$WORK/grpc_go"
     # Without symbols the functions are found in Go's own table.
-    grpc_case go-stripped 0 "U,SS,CS,BI,T" "$GRPC_PARAMS" -- "$WORK/grpc_go_stripped"
+    grpc_case go-stripped "U,SS,CS,BI,T" "$GRPC_PARAMS" -- "$WORK/grpc_go_stripped"
     # Handlers run on a fixed set of goroutines instead of one each.
-    grpc_case go-workers 0 "U,BI,T" "$GRPC_PARAMS" -- env WORKERS=8 "$WORK/grpc_go"
+    grpc_case go-workers "U,BI,T" "$GRPC_PARAMS" -- env WORKERS=8 "$WORK/grpc_go"
     # Over TLS, read from crypto/tls (--tls): the same.
     if [[ -n "$HAVE_TLS" ]]; then
         tls_on
-        grpc_case go-tls 0 "U,SS,CS,BI,T" "$GRPC_PARAMS" -- "$WORK/grpc_go"
+        grpc_case go-tls "U,SS,CS,BI,T" "$GRPC_PARAMS" -- "$WORK/grpc_go"
         expect_no_loss go-tls "$WORK/g_go-tls.log" tls_no_socket tls_unread
         tls_off
     fi
@@ -2111,36 +2093,61 @@ if [[ -n "${GO_CMD:=${GO:-$(command -v go || true)}}" ]] \
     GT_TARGET="$(dirname "$(dirname "$BIN")")/tonic_truth"
     gt_build() { cargo build --release --quiet "$@" --manifest-path "$SCN_DIR/../tools/tonic_truth/Cargo.toml" --target-dir "$GT_TARGET"; }
     if { gt_build --offline 2>/dev/null || gt_build 2>>"$WORK/grpc_build.log"; }; then
-        # The first calls are not followed: where a task keeps its stream id
-        # is found from them.
-        grpc_case tonic 5 "U,U,U,T" "$GRPC_PARAMS" hello -- "$GT_TARGET/release/tonic_truth"
+        grpc_case tonic "U,U,U,T" "$GRPC_PARAMS" hello -- "$GT_TARGET/release/tonic_truth"
         # Streaming calls too (service x.S, as the Go server has it): a call's
         # answers are a stream its handler's task is polled for.
-        grpc_case tonic-stream 5 "U,SS,CS,BI,T" "$GRPC_PARAMS" -- "$GT_TARGET/release/tonic_truth"
-        # Calls that last as long as the load, two on each of eight
-        # connections, and the first the server has: the same two stream
-        # ids on every connection are what the place of the id is found
-        # from, and the tasks spawned before it was found are those of the
-        # calls, bound when they are next polled.
-        spawn "$GT_TARGET/release/tonic_truth" "$PORT" "$WORK/g_tonic-long.srv" 2
-        SERVER_PID="${_TRACKED[-1]}"
-        sleep 0.5
-        if start_agent "$WORK/g_tonic-long.log" --pid "$SERVER_PID"; then
-            GRPC_GAP_MS=50 "$WORK/grpc_client" "$PORT" 8 2 3 "BI,CS" "1500,0,0,0" >"$WORK/g_tonic-long.cli"
+        grpc_case tonic-stream "U,SS,CS,BI,T" "$GRPC_PARAMS" -- "$GT_TARGET/release/tonic_truth"
+        # tonic_first NAME CONNECTIONS CALLS_EACH: calls that last as long
+        # as the load, and the first the server has.
+        tonic_first() {
+            local n=$(( $2 * $3 ))
+            spawn "$GT_TARGET/release/tonic_truth" "$PORT" "$WORK/g_$1.srv" 2
+            SERVER_PID="${_TRACKED[-1]}"
+            sleep 0.5
+            start_agent "$WORK/g_$1.log" --pid "$SERVER_PID" || return
+            GRPC_GAP_MS=50 "$WORK/grpc_client" "$PORT" "$2" "$3" 3 "BI,CS" "1500,0,0,0" >"$WORK/g_$1.cli"
             stop_agent
             stop_servers
-            run_checker GRPC "$WORKLOADS/grpc_check.py" "$WORK/g_tonic-long.srv" "$WORK/g_tonic-long.log" "$WORK/g_tonic-long.cli"
+            run_checker GRPC "$WORKLOADS/grpc_check.py" "$WORK/g_$1.srv" "$WORK/g_$1.log" "$WORK/g_$1.cli"
             note "$GRPC"
-            (( $(gval served) == 16 && $(gval by_trace) == 16 && $(gval status_ok) == 16 )) \
-                && ok "tonic-long: every long call is reported once, with its status ($(gval served))" \
-                || bad "tonic-long: served=$(gval served) by_trace=$(gval by_trace) status_ok=$(gval status_ok)"
-            (( $(gval followed) == 16 && $(gval unit_ok) == 16 && $(gval inside) == 16 )) \
-                && ok "tonic-long: time is attributed to each, to the task that ran it" \
-                || bad "tonic-long: followed=$(gval followed) unit_ok=$(gval unit_ok) inside=$(gval inside) of $(gval served)"
+            (( $(gval served) == n && $(gval by_trace) == n && $(gval status_ok) == n )) \
+                && ok "$1: every long call is reported once, with its status ($(gval served))" \
+                || bad "$1: served=$(gval served) by_trace=$(gval by_trace) status_ok=$(gval status_ok)"
+            (( $(gval followed) == n && $(gval unit_ok) == n && $(gval inside) == n && $(gval handler_timed) == n )) \
+                && ok "$1: time is attributed to each, to the task that ran it, from when it first ran" \
+                || bad "$1: followed=$(gval followed) unit_ok=$(gval unit_ok) inside=$(gval inside) handler_timed=$(gval handler_timed) of $(gval served)"
             ge "$(gval cpu_ok_pct)" 95 && le "$(abs "$(gval cpu_err_pct)")" 5 \
-                && ok "tonic-long: CPU time matches the server's ($(gval cpu_ok_pct)% of calls, total $(gval cpu_err_pct)%)" \
-                || bad "tonic-long: CPU time: ok $(gval cpu_ok_pct)%, total $(gval cpu_err_pct)%"
-            expect_no_loss tonic-long "$WORK/g_tonic-long.log" grpc_handoff_unmatched req_h2_lost ringbuf_full req_aborted
+                && ok "$1: CPU time matches the server's ($(gval cpu_ok_pct)% of calls, total $(gval cpu_err_pct)%)" \
+                || bad "$1: CPU time: ok $(gval cpu_ok_pct)%, total $(gval cpu_err_pct)%"
+            expect_no_loss "$1" "$WORK/g_$1.log" grpc_handoff_unmatched req_h2_lost ringbuf_full req_aborted
+        }
+        # Two on each of eight connections; and one on each of sixteen,
+        # where every call is stream 1 of its connection.
+        tonic_first tonic-long 8 2
+        tonic_first tonic-one 16 1
+        # Requests the server refuses as it decodes them, between calls in
+        # the same read: no task is spawned for those, and the calls around
+        # them are still their own tasks'.
+        spawn "$GT_TARGET/release/tonic_truth" "$PORT" "$WORK/g_tonic-refused.srv" 2
+        SERVER_PID="${_TRACKED[-1]}"
+        sleep 0.5
+        if start_agent "$WORK/g_tonic-refused.log" --pid "$SERVER_PID"; then
+            refused=$(python3 "$WORKLOADS/grpc_malformed.py" "$PORT" 4 100)
+            stop_agent
+            stop_servers
+            run_checker GRPC "$WORKLOADS/grpc_check.py" "$WORK/g_tonic-refused.srv" "$WORK/g_tonic-refused.log"
+            note "$refused; $GRPC"
+            [[ "$refused" == "sent=800 answered=800 refused=400" ]] \
+                && (( $(gval served) == 800 && $(gval by_trace) == 800 && $(gval status_ok) == 800 && $(gval resets) == 400 )) \
+                && ok "tonic-refused: every call is reported once, with its status, and every refused request as reset ($(gval served), $(gval resets))" \
+                || bad "tonic-refused: $refused served=$(gval served) by_trace=$(gval by_trace) status_ok=$(gval status_ok) resets=$(gval resets)"
+            (( $(gval followed) == 800 && $(gval unit_ok) == 800 && $(gval inside) == 800 && $(gval timed) == 800 )) \
+                && ok "tonic-refused: time is attributed to each call, to the task that ran it, and to no refused request" \
+                || bad "tonic-refused: followed=$(gval followed) unit_ok=$(gval unit_ok) inside=$(gval inside) timed=$(gval timed) of $(gval served)"
+            ge "$(gval cpu_ok_pct)" 95 && le "$(abs "$(gval cpu_err_pct)")" 5 \
+                && ok "tonic-refused: CPU time matches the server's ($(gval cpu_ok_pct)% of calls, total $(gval cpu_err_pct)%)" \
+                || bad "tonic-refused: CPU time: ok $(gval cpu_ok_pct)%, total $(gval cpu_err_pct)%"
+            expect_no_loss tonic-refused "$WORK/g_tonic-refused.log" grpc_handoff_unmatched req_h2_lost ringbuf_full
         fi
         # A front in tokio whose requests call out (src/front.rs). Over the
         # HTTP/2 connection all its requests share, the task that owns the
@@ -2187,13 +2194,10 @@ if [[ -n "${GO_CMD:=${GO:-$(command -v go || true)}}" ]] \
         # Over TLS, read from rustls (--tls): the same.
         if [[ -n "$HAVE_TLS" ]]; then
             tls_on
-            grpc_case tonic-tls 5 "U,U,U,T" "$GRPC_PARAMS" hello -- "$GT_TARGET/release/tonic_truth"
+            grpc_case tonic-tls "U,U,U,T" "$GRPC_PARAMS" hello -- "$GT_TARGET/release/tonic_truth"
             expect_no_loss tonic-tls "$WORK/g_tonic-tls.log" tls_no_socket tls_unread
             tls_off
         fi
-        grep -q "^blame: pid [0-9]*: stream handlers found" "$WORK/g_tonic.log" \
-            && ok "tonic: where a task keeps its stream id is found while running" \
-            || bad "tonic: the stream id was not found in the tasks"
 
         # The same for tonic. Its server does not let a handler see the
         # stream id, so calls cannot be matched one by one: the server has a
@@ -2210,18 +2214,13 @@ if [[ -n "${GO_CMD:=${GO:-$(command -v go || true)}}" ]] \
             (( $(gval late_calls) > 1000 && $(gval late_no_trace) == 0 && $(gval trace_wrong) == 0 )) \
                 && ok "$1: every call begun after attaching has its trace id ($(gval late_calls), but $(gval read_after_end) given up on before the server read them; of all $(gval with_trace) of $(gval reported)), none a wrong one" \
                 || bad "$1: late_calls=$(gval late_calls) late_no_trace=$(gval late_no_trace) read_after_end=$(gval read_after_end) trace_wrong=$(gval trace_wrong)"
-            # Calls read before the agent knew where tasks keep the stream id
-            # have no status (nor time): counted apart, the rest held to 97%.
-            (( $(gval answered_after) > 1000 && $(gval statuses_after) * 100 >= $(gval answered_after) * 97 \
+            # Calls the server read before the agent was attached may have
+            # been handed to their tasks before it too: those have no
+            # status (nor time). Counted apart; every other has.
+            (( $(gval answered_after) > 1000 && $(gval statuses_after) == $(gval answered_after) \
                 && $(gval statuses) == $(gval status_ok) )) \
-                && ok "$1: nearly all answered calls have their status ($(gval statuses_after) of $(gval answered_after); $(gval before_found) read before the stream id was placed), all the server's" \
-                || bad "$1: statuses_after=$(gval statuses_after) answered_after=$(gval answered_after) before_found=$(gval before_found) statuses=$(gval statuses) status_ok=$(gval status_ok)"
-            # The agent is woken by the first samples of tasks, not left to
-            # its next drain (up to 200 ms, some 200 calls here): it takes
-            # the few calls that show where the id is (5-11 seen).
-            (( $(gval found_wait) <= 50 )) \
-                && ok "$1: the stream id is placed within the first calls after attaching ($(gval found_wait) before it)" \
-                || bad "$1: $(gval found_wait) answered calls read after attaching and before the stream id was placed"
+                && ok "$1: every answered call read after attaching has its status ($(gval statuses_after); $(gval before_attach) read before), all the server's" \
+                || bad "$1: statuses_after=$(gval statuses_after) answered_after=$(gval answered_after) before_attach=$(gval before_attach) statuses=$(gval statuses) status_ok=$(gval status_ok)"
             # The status is read in the task that serves the call, as its
             # time is: a call has both or neither.
             (( $(gval status_untimed) == 0 && $(gval timed_no_status) == 0 )) \
