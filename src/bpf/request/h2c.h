@@ -187,7 +187,8 @@ static __always_inline void h2c_frame(struct h2c_walk *w, const u8 *hdr, u32 fst
 	if (hdr[3] == 0 || hdr[3] == 1 || hdr[3] == 9) {
 		if (w->last && w->gap)
 			h2c_place(w, w->last_sid, fstart);
-		w->last_sid = ((u32)hdr[5] << 24 | (u32)hdr[6] << 16 | (u32)hdr[7] << 8 | hdr[8]) & 0x7fffffff;
+		w->last_sid = ((u32)hdr[5] << 24 | (u32)hdr[6] << 16 | (u32)hdr[7] << 8 | hdr[8]) &
+			      0x7fffffff;
 		w->last = 1;
 		w->gap = 0;
 		h2c_place(w, w->last_sid, fend);
@@ -263,8 +264,7 @@ static __always_inline bool h2c_header_rest(struct h2c_walk *w, const struct h2c
 	u8 hdr[16] = {};
 	s32 flen;
 
-	if (n < 1 || n > 8 || need > w->len ||
-	    bpf_probe_read_user(hdr, need & 15, (void *)w->base))
+	if (n < 1 || n > 8 || need > w->len || bpf_probe_read_user(hdr, need & 15, (void *)w->base))
 		return false;
 	__builtin_memcpy(&rest, hdr, 8);
 	/* Bytes in order, little-endian: the first n from part, the rest from rest. */
@@ -340,7 +340,8 @@ static __always_inline void h2c_read(u64 sk, u64 base, u32 len)
 		u64 end8, part;
 
 		/* The read's last 8 bytes, of which the last `tail` (a read this short is as one out of step). */
-		if (w.tail > 8 || len < 8 || bpf_probe_read_user(&end8, 8, (void *)(base + len - 8)))
+		if (w.tail > 8 || len < 8 ||
+		    bpf_probe_read_user(&end8, 8, (void *)(base + len - 8)))
 			goto unplaced;
 		part = end8 >> (8 * (8 - w.tail));
 		__builtin_memcpy(h->part, &part, 8);

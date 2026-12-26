@@ -84,8 +84,8 @@ static void write_records(void)
 	FILE *f = fopen(log_path, "w");
 	for (size_t i = 0; f && i < nrecords; i++) {
 		struct record *r = &records[i];
-		fprintf(f, "T %s %s wall=%lld cpu=%lld runq=%lld", r->trace, r->route, (long long)r->wall,
-			(long long)r->cpu, (long long)r->runq);
+		fprintf(f, "T %s %s wall=%lld cpu=%lld runq=%lld", r->trace, r->route,
+			(long long)r->wall, (long long)r->cpu, (long long)r->runq);
 		if (r->lock >= 0)
 			fprintf(f, " lock=%lld", (long long)r->lock);
 		if (r->save >= 0)
@@ -103,7 +103,7 @@ static void write_records(void)
 // Time this thread has waited for a CPU, in ns.
 static int64_t runq_ns(void)
 {
-	char b[128] = {0};
+	char b[128] = { 0 };
 	int fd = open("/proc/thread-self/schedstat", O_RDONLY);
 	ssize_t n = read(fd, b, sizeof(b) - 1);
 	close(fd);
@@ -186,7 +186,7 @@ static int write_all(int fd, const char *p, size_t n)
 static int dial(int port)
 {
 	int fd = socket(AF_INET, SOCK_STREAM, 0);
-	struct sockaddr_in a = {.sin_family = AF_INET, .sin_port = htons(port)};
+	struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(port) };
 	a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
 	int one = 1;
 	setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
@@ -206,12 +206,13 @@ static char block[16 << 10];
 
 static void *serve(void *arg)
 {
-	struct conn c = {.fd = (int)(intptr_t)arg};
-	struct conn down = {.fd = -1};
+	struct conn c = { .fd = (int)(intptr_t)arg };
+	struct conn down = { .fd = -1 };
 	char head[4096], tp[128], reply[4096];
 	while (read_message(&c, head, sizeof(head)) > 0) {
-		int64_t wall0 = now(CLOCK_MONOTONIC), cpu0 = now(CLOCK_THREAD_CPUTIME_ID), runq0 = runq_ns();
-		struct record r = {.lock = -1, .save = -1, .backend = -1, .sleep = -1};
+		int64_t wall0 = now(CLOCK_MONOTONIC), cpu0 = now(CLOCK_THREAD_CPUTIME_ID),
+			runq0 = runq_ns();
+		struct record r = { .lock = -1, .save = -1, .backend = -1, .sleep = -1 };
 		header(head, "traceparent:", tp, sizeof(tp));
 		snprintf(r.trace, sizeof(r.trace), "%.32s", strlen(tp) >= 35 ? tp + 3 : "-");
 		sscanf(head, "%*s %23s", r.route);
@@ -234,13 +235,17 @@ static void *serve(void *arg)
 			int64_t t = now(CLOCK_MONOTONIC);
 			if (down.fd < 0)
 				down.fd = dial(backend_port);
-			int n = snprintf(reply, sizeof(reply), "GET /sleep HTTP/1.1\r\nHost: backend\r\ntraceparent: %s\r\n\r\n", tp);
-			if (write_all(down.fd, reply, n) < 0 || read_message(&down, reply, sizeof(reply)) <= 0)
+			int n = snprintf(
+				reply, sizeof(reply),
+				"GET /sleep HTTP/1.1\r\nHost: backend\r\ntraceparent: %s\r\n\r\n",
+				tp);
+			if (write_all(down.fd, reply, n) < 0 ||
+			    read_message(&down, reply, sizeof(reply)) <= 0)
 				break;
 			r.backend = now(CLOCK_MONOTONIC) - t;
 		} else if (!strcmp(r.route, "/sleep")) {
 			int64_t t = now(CLOCK_MONOTONIC);
-			struct timespec ts = {0, 5000000};
+			struct timespec ts = { 0, 5000000 };
 			nanosleep(&ts, NULL);
 			r.sleep = now(CLOCK_MONOTONIC) - t;
 		}
@@ -279,7 +284,7 @@ static void run_server(int port)
 
 	int l = socket(AF_INET, SOCK_STREAM, 0), one = 1;
 	setsockopt(l, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-	struct sockaddr_in a = {.sin_family = AF_INET, .sin_port = htons(port)};
+	struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(port) };
 	a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
 	if (bind(l, (struct sockaddr *)&a, sizeof(a)) < 0 || listen(l, 128) < 0) {
 		perror("listen");
@@ -304,22 +309,24 @@ static int64_t load_end;
 static atomic_long seq;
 static uint32_t run_id;
 
-static const char *routes[] = {"GET /compute", "GET /lock", "POST /save", "GET /backend"};
+static const char *routes[] = { "GET /compute", "GET /lock", "POST /save", "GET /backend" };
 
 static void *client(void *arg)
 {
 	(void)arg;
-	struct conn c = {.fd = dial(load_port)};
+	struct conn c = { .fd = dial(load_port) };
 	char req[512], head[4096];
 	while (now(CLOCK_MONOTONIC) < load_end) {
 		long n = atomic_fetch_add(&seq, 1);
 		const char *route = routes[n % 4];
 		int len = snprintf(req, sizeof(req),
-				   "%s HTTP/1.1\r\nHost: front\r\ntraceparent: 00-%08x%024lx-%016lx-01\r\n%s\r\n", route,
-				   run_id, n, n, route[0] == 'P' ? "Content-Length: 0\r\n" : "");
+				   "%s HTTP/1.1\r\nHost: front\r\ntraceparent: "
+				   "00-%08x%024lx-%016lx-01\r\n%s\r\n",
+				   route, run_id, n, n,
+				   route[0] == 'P' ? "Content-Length: 0\r\n" : "");
 		if (write_all(c.fd, req, len) < 0 || read_message(&c, head, sizeof(head)) <= 0)
 			break;
-		struct timespec think = {0, 2000000};
+		struct timespec think = { 0, 2000000 };
 		nanosleep(&think, NULL);
 	}
 	close(c.fd);

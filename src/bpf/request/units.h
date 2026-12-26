@@ -22,7 +22,8 @@ static __always_inline struct carrier *carrier_of_current(bool create)
 	struct task_struct *task = bpf_get_current_task_btf();
 	struct carrier *cr;
 
-	cr = bpf_task_storage_get(&REQ_CARRIER, task, 0, create ? BPF_LOCAL_STORAGE_GET_F_CREATE : 0);
+	cr = bpf_task_storage_get(&REQ_CARRIER, task, 0,
+				  create ? BPF_LOCAL_STORAGE_GET_F_CREATE : 0);
 	if (!cr) {
 		if (create)
 			bump(REQ_CARRIER_FAILED);
@@ -632,7 +633,8 @@ static __always_inline void unit_on(const struct carrier *cr, struct binding *b,
 				req->handler_queued_ns = cr->run_queued;
 				req->handler_queued_known = 1;
 			} else if (run) {
-				u64 from = cr->run_woken > req->start_ns ? cr->run_woken : req->start_ns;
+				u64 from = cr->run_woken > req->start_ns ? cr->run_woken :
+									   req->start_ns;
 
 				req->handler_queued_ns = cr->run_at > from ? cr->run_at - from : 0;
 				req->handler_queued_known = 1;
@@ -692,10 +694,12 @@ static __always_inline void taken_settle(struct carrier *cr, u64 now)
 				 * say so only now: the unit waited to be run in
 				 * between, and nothing is to be taken back.
 				 */
-				struct req_state *req = bpf_map_lookup_elem(&REQ_TABLE, &was->req_id);
+				struct req_state *req =
+					bpf_map_lookup_elem(&REQ_TABLE, &was->req_id);
 
 				if (req && park_followed(cr))
-					__sync_fetch_and_add(&req->park[PARK_QUEUE], was->taken_ns - now);
+					__sync_fetch_and_add(&req->park[PARK_QUEUE],
+							     was->taken_ns - now);
 				was->taken_ns = 0;
 				return;
 			}
@@ -888,7 +892,8 @@ static __always_inline void unit_sync(struct carrier *cr, struct task_struct *ta
 			if (!id && cr->go_execute_pc) {
 				u64 pc = go_user_pc(task);
 
-				if (pc >= cr->go_execute_pc && pc < cr->go_execute_pc + GO_EXECUTE_HEAD) {
+				if (pc >= cr->go_execute_pc &&
+				    pc < cr->go_execute_pc + GO_EXECUTE_HEAD) {
 					bump(UNIT_READ);
 					return;
 				}

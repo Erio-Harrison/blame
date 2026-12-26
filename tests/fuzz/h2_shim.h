@@ -35,7 +35,10 @@ typedef uint64_t u64;
 #define FOURCC(a, b, c, d) ((u32)(a) | ((u32)(b) << 8) | ((u32)(c) << 16) | ((u32)(d) << 24))
 enum { FIELD_READ_FAILED, RINGBUF_FULL };
 static int EVENTS;
-static void bump(int k) { (void)k; }
+static void bump(int k)
+{
+	(void)k;
+}
 struct event_header {
 	u16 version, kind;
 	u32 cpu;
@@ -58,7 +61,12 @@ static long bpf_probe_read_user(void *dst, u32 n, const void *src)
 	return 0;
 }
 #define bpf_probe_read_kernel bpf_probe_read_user
-static u64 bpf_ringbuf_query(void *m, u64 f) { (void)m; (void)f; return 0; }
+static u64 bpf_ringbuf_query(void *m, u64 f)
+{
+	(void)m;
+	(void)f;
+	return 0;
+}
 
 /* 0: sent; otherwise not (a full ring buffer). */
 static long h2_shim_output(struct h2_headers_event *e, u64 size);

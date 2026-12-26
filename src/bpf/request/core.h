@@ -21,7 +21,8 @@ struct {
  * (cur_pid_tgid) is the caller's: what that calls is not stacked on this
  * one's frame, at the bottom of the deepest calls a TLS read makes.
  */
-__noinline u64 req_start(const struct conn *c, const struct carrier *cr, u64 now, u64 ready, u64 pid_tgid)
+__noinline u64 req_start(const struct conn *c, const struct carrier *cr, u64 now, u64 ready,
+			 u64 pid_tgid)
 {
 	u32 zero = 0;
 	struct req_state *req;
@@ -36,7 +37,8 @@ __noinline u64 req_start(const struct conn *c, const struct carrier *cr, u64 now
 	 * In two halves: the compiler writes out a clearing of up to 1024 bytes
 	 * and calls a function for more, which a BPF program has none of.
 	 */
-	_Static_assert(sizeof(*req) > 1024 && sizeof(*req) <= 2048, "req_state is cleared in two halves");
+	_Static_assert(sizeof(*req) > 1024 && sizeof(*req) <= 2048,
+		       "req_state is cleared in two halves");
 	__builtin_memset(req, 0, 1024);
 	/* Kept apart, or it makes one of the two again. */
 	asm volatile("");
@@ -154,7 +156,8 @@ __noinline int req_handler_settle(u64 id)
 #pragma unroll
 	for (int k = 0; k < TL_KINDS; k++) {
 		u64 d = req->helper_wait[k] > req->helper_wait0[k] ?
-				req->helper_wait[k] - req->helper_wait0[k] : 0;
+				req->helper_wait[k] - req->helper_wait0[k] :
+				0;
 
 		if (d > own)
 			d = own;
@@ -247,10 +250,11 @@ __noinline int req_end_of(u64 id)
 			u64 open = 0;
 
 			if (unit_moves(&req->first_unit)) {
-				struct binding *hb = bpf_map_lookup_elem(&UNIT_BINDING, &req->first_unit);
+				struct binding *hb =
+					bpf_map_lookup_elem(&UNIT_BINDING, &req->first_unit);
 
-				if (hb && hb->req_id == id && hb->source == SRC_RUNTIME && !hb->off_ns &&
-				    hb->since && end_ns > hb->since) {
+				if (hb && hb->req_id == id && hb->source == SRC_RUNTIME &&
+				    !hb->off_ns && hb->since && end_ns > hb->since) {
 					open = end_ns - hb->since;
 
 					if (hb->doing == BIND_RUNNING) {
@@ -262,8 +266,7 @@ __noinline int req_end_of(u64 id)
 						req->acc.ns[SEG_CPU] += open - irq;
 						if (hb->memstall)
 							req->acc.reclaim_ns += open - irq;
-					}
-					else if (hb->doing == BIND_WAITING)
+					} else if (hb->doing == BIND_WAITING)
 						req->acc.ns[SEG_RUNQ] += open;
 					else if (hb->doing == BIND_ASLEEP)
 						req->acc.ns[SEG_BLK_OTHER] += open;
@@ -278,7 +281,8 @@ __noinline int req_end_of(u64 id)
 			event->blocked_io_ns = req->acc.ns[SEG_BLK_IO];
 			event->blocked_mem_ns = req->acc.ns[SEG_BLK_MEM];
 			event->blocked_other_ns = req->acc.ns[SEG_BLK_OTHER];
-			event->blocked_fsvc_ns = req->acc.ns[SEG_BLK_FSVC] + req->acc.ns[SEG_BLK_FSVC_LOCK];
+			event->blocked_fsvc_ns =
+				req->acc.ns[SEG_BLK_FSVC] + req->acc.ns[SEG_BLK_FSVC_LOCK];
 			event->blocked_fsvc_lock_ns = req->acc.ns[SEG_BLK_FSVC_LOCK];
 			event->observed_ns = req->observed_ns + open;
 			event->retro_ns = req->retro_ns;
@@ -303,7 +307,8 @@ __noinline int req_end_of(u64 id)
 			event->helper_io_ns = req->helper.ns[SEG_BLK_IO];
 			event->helper_mem_ns = req->helper.ns[SEG_BLK_MEM];
 			event->helper_other_ns = req->helper.ns[SEG_BLK_OTHER];
-			event->helper_fsvc_ns = req->helper.ns[SEG_BLK_FSVC] + req->helper.ns[SEG_BLK_FSVC_LOCK];
+			event->helper_fsvc_ns =
+				req->helper.ns[SEG_BLK_FSVC] + req->helper.ns[SEG_BLK_FSVC_LOCK];
 			event->helper_fsvc_lock_ns = req->helper.ns[SEG_BLK_FSVC_LOCK];
 			for (int i = 0; i < PARK_TASK; i++)
 				event->parked_ns[i] = req->park[i];
@@ -336,10 +341,11 @@ __noinline int req_end_of(u64 id)
 			 * multiple of REQ_WAKE_BYTES, not by every one after it.
 			 */
 			unread = bpf_ringbuf_query(&EVENTS, BPF_RB_AVAIL_DATA);
-			bpf_ringbuf_submit(event, unread / REQ_WAKE_BYTES !=
-							  (unread - REQ_EVENT_BYTES) / REQ_WAKE_BYTES ?
-							  BPF_RB_FORCE_WAKEUP :
-							  BPF_RB_NO_WAKEUP);
+			bpf_ringbuf_submit(event,
+					   unread / REQ_WAKE_BYTES != (unread - REQ_EVENT_BYTES) /
+									      REQ_WAKE_BYTES ?
+						   BPF_RB_FORCE_WAKEUP :
+						   BPF_RB_NO_WAKEUP);
 			bump(EVENTS_PRODUCED);
 		}
 	}
@@ -361,7 +367,8 @@ __noinline int req_end_of(u64 id)
 
 /* How the request ended, written into its state for req_end_of(). False: no such request. */
 static __always_inline bool req_end_mark(u64 id, u64 end_ns, u16 status, u8 flags,
-					 const struct unit_key *last_unit, u32 last_tid, bool answered)
+					 const struct unit_key *last_unit, u32 last_tid,
+					 bool answered)
 {
 	struct req_state *req = bpf_map_lookup_elem(&REQ_TABLE, &id);
 

@@ -47,8 +47,16 @@
 /* The largest frame a peer may send without negotiating a larger one. */
 #define H2_FRAME_MAX 16384
 
-enum { H2_DATA = 0, H2_HEADERS = 1, H2_RST_STREAM = 3, H2_SETTINGS = 4, H2_PING = 6,
-       H2_GOAWAY = 7, H2_WINDOW_UPDATE = 8, H2_CONTINUATION = 9 };
+enum {
+	H2_DATA = 0,
+	H2_HEADERS = 1,
+	H2_RST_STREAM = 3,
+	H2_SETTINGS = 4,
+	H2_PING = 6,
+	H2_GOAWAY = 7,
+	H2_WINDOW_UPDATE = 8,
+	H2_CONTINUATION = 9
+};
 #define H2_END_STREAM 1
 #define H2_END_HEADERS 4
 /* The agent is woken once for every this many unread bytes in the ring buffer. */
@@ -330,8 +338,7 @@ static long h2_step(u32 i, void *ctx)
 		}
 		/* The next segment of a vectored call. */
 		if (!x->iov ? !v.iov_base :
-			      x->si >= x->iovcnt ||
-				      iov_entry(&v, x->iov, x->si, x->iov_kern)) {
+			      x->si >= x->iovcnt || iov_entry(&v, x->iov, x->si, x->iov_kern)) {
 			/* Bytes that cannot be seen: fine inside a payload. */
 			if (h->skip >= x->left && !h->hlen) {
 				/* A header block that cannot be seen is a part lost. */

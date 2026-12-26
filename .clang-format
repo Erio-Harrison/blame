@@ -1,0 +1,32 @@
+# C (src/bpf, tests/fuzz, tests/tools, examples): the kernel's style, as the
+# code was written by hand. tests/check.sh checks it with clang-format 18.
+BasedOnStyle: LLVM
+ColumnLimit: 100
+IndentWidth: 8
+TabWidth: 8
+UseTab: Always
+ContinuationIndentWidth: 8
+BreakBeforeBraces: Linux
+AllowShortIfStatementsOnASingleLine: Never
+AllowShortLoopsOnASingleLine: false
+AllowShortFunctionsOnASingleLine: None
+AllowShortBlocksOnASingleLine: Never
+AllowShortCaseLabelsOnASingleLine: false
+AllowShortEnumsOnASingleLine: true
+IndentCaseLabels: false
+AlignAfterOpenBracket: Align
+AlignOperands: Align
+AlignEscapedNewlines: Left
+AlignTrailingComments: true
+AlignConsecutiveMacros: false
+BreakBeforeBinaryOperators: None
+BreakBeforeTernaryOperators: false
+PointerAlignment: Right
+SpaceAfterCStyleCast: false
+SortIncludes: Never
+IncludeBlocks: Preserve
+ReflowComments: false
+Cpp11BracedListStyle: false
+IndentGotoLabels: false
+MaxEmptyLinesToKeep: 1
+KeepEmptyLinesAtTheStartOfBlocks: false

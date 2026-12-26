@@ -301,7 +301,8 @@ static __noinline int wait_keep(const struct unit_key *unit, struct wait_from *f
  * registers), in the unit's own thread: note where for `unit`. `rules`: by
  * the binary's unwind rules if its process has them. `poll`: see wait_from.
  */
-static __always_inline void wait_note(struct pt_regs *ctx, const struct unit_key *unit, bool rules, u64 poll)
+static __always_inline void wait_note(struct pt_regs *ctx, const struct unit_key *unit, bool rules,
+				      u64 poll)
 {
 	struct wait_from from = {};
 	long id;
@@ -378,7 +379,8 @@ static __always_inline int wait_add_here(struct req_state *req, const struct uni
 	return 0;
 }
 
-static __noinline int wait_add(struct req_state *req, const struct unit_key *unit, u64 ns, u8 by, u32 by_stack)
+static __noinline int wait_add(struct req_state *req, const struct unit_key *unit, u64 ns, u8 by,
+			       u32 by_stack)
 {
 	if (!unit)
 		return 0;
@@ -494,8 +496,8 @@ static __always_inline void unit_gone(const struct unit_key *unit)
 	struct tl_key tl = {};
 
 	if (b) {
-		struct req_state *req = b->source == SRC_SPAWN ? NULL :
-			bpf_map_lookup_elem(&REQ_TABLE, &b->req_id);
+		struct req_state *req =
+			b->source == SRC_SPAWN ? NULL : bpf_map_lookup_elem(&REQ_TABLE, &b->req_id);
 
 		if (!req || req->first_unit.kind != unit->kind || req->first_unit.id != unit->id ||
 		    req->first_unit.tgid != unit->tgid)

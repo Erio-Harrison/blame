@@ -19,12 +19,12 @@
  * again (TLS_KERNEL), which user space takes off. True: not to be parsed.
  */
 static __noinline bool tls_hello(struct sock *sk, struct conn *c, struct carrier *cr,
-				      struct call_data *d)
+				 struct call_data *d)
 {
 	u8 head[3] = {};
 
-	if (c->tls || c->tls_hello || c->cls != CONN_CLIENT || !c->fresh || c->proto != PROTO_UNKNOWN ||
-	    !d->nseg || d->len[0] < 3 || !d->base[0])
+	if (c->tls || c->tls_hello || c->cls != CONN_CLIENT || !c->fresh ||
+	    c->proto != PROTO_UNKNOWN || !d->nseg || d->len[0] < 3 || !d->base[0])
 		return false;
 	c->tls_hello = 1;
 	if (bpf_probe_read_user(head, sizeof(head), (void *)d->base[0]) || head[0] != 0x16 ||
@@ -333,43 +333,43 @@ static __always_inline int call_exit(struct trace_event_raw_sys_exit *ctx, u8 nr
 		plain = true;
 	else
 		switch (nr) {
-	case NR_RECVFROM:
-		/* A peek leaves the bytes to be read again. */
-		if (cr->sc_a3 & MSG_PEEK)
-			return 0;
-		/* fallthrough */
-	case NR_READ:
-	case NR_WRITE:
-	case NR_SENDTO:
-		d->nseg = 1;
-		d->base[0] = cr->sc_a1;
-		d->len[0] = ret;
-		break;
-	case NR_READV:
-	case NR_WRITEV:
-		call_iovecs(d, cr->sc_a1, cr->sc_a2, ret);
-		break;
-	case NR_RECVMSG:
-		if (cr->sc_a2 & MSG_PEEK)
-			return 0;
-		/* fallthrough */
-	case NR_SENDMSG: {
-		struct user_msghdr msg;
+		case NR_RECVFROM:
+			/* A peek leaves the bytes to be read again. */
+			if (cr->sc_a3 & MSG_PEEK)
+				return 0;
+			/* fallthrough */
+		case NR_READ:
+		case NR_WRITE:
+		case NR_SENDTO:
+			d->nseg = 1;
+			d->base[0] = cr->sc_a1;
+			d->len[0] = ret;
+			break;
+		case NR_READV:
+		case NR_WRITEV:
+			call_iovecs(d, cr->sc_a1, cr->sc_a2, ret);
+			break;
+		case NR_RECVMSG:
+			if (cr->sc_a2 & MSG_PEEK)
+				return 0;
+			/* fallthrough */
+		case NR_SENDMSG: {
+			struct user_msghdr msg;
 
-		if (bpf_probe_read_user(&msg, sizeof(msg), (void *)cr->sc_a1))
-			return 0;
-		if (ktls_not_data((u64)msg.msg_control, msg.msg_controllen))
-			return 0;
-		call_iovecs(d, (u64)msg.msg_iov, msg.msg_iovlen, ret);
-		break;
-	}
-	case NR_SPLICE:
-	case NR_SENDFILE:
-		/* The bytes come from a file or go by a pipe: counted, not seen. */
-		d->nseg = 1;
-		d->len[0] = ret;
-		break;
-	}
+			if (bpf_probe_read_user(&msg, sizeof(msg), (void *)cr->sc_a1))
+				return 0;
+			if (ktls_not_data((u64)msg.msg_control, msg.msg_controllen))
+				return 0;
+			call_iovecs(d, (u64)msg.msg_iov, msg.msg_iovlen, ret);
+			break;
+		}
+		case NR_SPLICE:
+		case NR_SENDFILE:
+			/* The bytes come from a file or go by a pipe: counted, not seen. */
+			d->nseg = 1;
+			d->len[0] = ret;
+			break;
+		}
 	if (!plain)
 		d->total = ret;
 	/* An HTTP/2 client's connection (request/h2c.h): where its frames are. */
@@ -422,16 +422,16 @@ int req_enter_setsockopt(struct trace_event_raw_sys_enter *ctx)
 	return 0;
 }
 
-#define SOCKET_CALL(name, nr)                                                   \
-	SEC("tracepoint/syscalls/sys_enter_" #name)                              \
-	int req_enter_##name(struct trace_event_raw_sys_enter *ctx)              \
-	{                                                                        \
-		return call_enter(ctx, nr);                                      \
-	}                                                                        \
-	SEC("tracepoint/syscalls/sys_exit_" #name)                               \
-	int req_exit_##name(struct trace_event_raw_sys_exit *ctx)                \
-	{                                                                        \
-		return call_exit(ctx, nr);                                       \
+#define SOCKET_CALL(name, nr)                                       \
+	SEC("tracepoint/syscalls/sys_enter_" #name)                 \
+	int req_enter_##name(struct trace_event_raw_sys_enter *ctx) \
+	{                                                           \
+		return call_enter(ctx, nr);                         \
+	}                                                           \
+	SEC("tracepoint/syscalls/sys_exit_" #name)                  \
+	int req_exit_##name(struct trace_event_raw_sys_exit *ctx)   \
+	{                                                           \
+		return call_exit(ctx, nr);                          \
 	}
 
 SOCKET_CALL(read, NR_READ)

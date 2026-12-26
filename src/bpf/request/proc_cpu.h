@@ -224,7 +224,8 @@ static __always_inline struct cfs_rq *proc_queue(struct task_struct *p)
  * This CPU goes from `prev` to the next thread; `tgid`: the next one's
  * process, if traced; `idle`: the next one is the idle thread.
  */
-static __always_inline void proc_cpu_switch(u32 cpu, u64 now, struct task_struct *prev, u32 tgid, bool idle)
+static __always_inline void proc_cpu_switch(u32 cpu, u64 now, struct task_struct *prev, u32 tgid,
+					    bool idle)
 {
 	struct cpu_now *cn = bpf_map_lookup_elem(&CPU_NOW, &cpu);
 
@@ -299,7 +300,8 @@ static __always_inline u64 proc_wait_limit(struct carrier *cr, struct cfs_rq *q,
 }
 
 /* The thread `p` runs on `cpu` after waiting `wait` ns. */
-static __always_inline void proc_wait_end(struct carrier *cr, struct task_struct *p, u32 cpu, u64 now, u64 wait)
+static __always_inline void proc_wait_end(struct carrier *cr, struct task_struct *p, u32 cpu,
+					  u64 now, u64 wait)
 {
 	struct proc_cpu *pc;
 	u64 own, limit, idle, rest;

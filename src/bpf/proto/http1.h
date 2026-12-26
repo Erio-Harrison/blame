@@ -315,7 +315,8 @@ static __always_inline void http_headers_done(struct http_run *x)
 		 * With both a length and a coding, a chunked body is read as
 		 * chunked; with any other coding the message is given up.
 		 */
-		if ((h->flags & HF_LENGTH) && (h->flags & HF_ENCODING) && !(h->flags & HF_CHUNKED)) {
+		if ((h->flags & HF_LENGTH) && (h->flags & HF_ENCODING) &&
+		    !(h->flags & HF_CHUNKED)) {
 			http_lost(x);
 			return;
 		}
@@ -575,7 +576,8 @@ static __always_inline void http_byte(struct http_run *x, u8 ch)
 		return;
 	case HS_PROXY_HEAD:
 		/* npos: bytes from the signature's NUL on. 8: version and command, 9: family, 10 and 11: length. */
-		if (h->npos < 8 ? ch != (u8)PROXY_V2_SIG[h->npos & 7] : h->npos == 8 && (ch >> 4) != 2) {
+		if (h->npos < 8 ? ch != (u8)PROXY_V2_SIG[h->npos & 7] :
+				  h->npos == 8 && (ch >> 4) != 2) {
 			http_lost(x);
 			return;
 		}
@@ -839,7 +841,8 @@ static long http_step(u32 i, void *ctx)
 			} else {
 				x->iov_next++;
 				x->seg_base[si & (HTTP_SEGS - 1)] = (u64)v.iov_base;
-				x->seg_len[si & (HTTP_SEGS - 1)] = v.iov_len < x->iov_left ? v.iov_len : x->iov_left;
+				x->seg_len[si & (HTTP_SEGS - 1)] =
+					v.iov_len < x->iov_left ? v.iov_len : x->iov_left;
 				x->iov_left -= x->seg_len[si & (HTTP_SEGS - 1)];
 			}
 			x->so = 0;
@@ -898,7 +901,8 @@ static long http_step(u32 i, void *ctx)
 	 * line, as far as they are fetched: a header value that is not looked
 	 * at (a cookie of kilobytes), a request line past its path.
 	 */
-	if ((h->st == HS_HVAL && !h->hk) || (h->st == HS_LINE && !x->is_resp && h->lsp == 2 && h->lpos >= 4)) {
+	if ((h->st == HS_HVAL && !h->hk) ||
+	    (h->st == HS_LINE && !x->is_resp && h->lsp == 2 && h->lpos >= 4)) {
 		u32 n = http_line_rest(x, x->so - x->buf_so);
 
 		if (n) {

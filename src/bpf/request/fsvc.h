@@ -61,8 +61,8 @@ static __always_inline bool fsvc_name(const char *n)
 	if (n[0] == 'f' && n[1] == 'u' && n[2] == 's' && n[3] == 'e' && (n[4] == 0 || n[4] == 'b'))
 		return true;
 	/* virtiofs: the host answers */
-	if (n[0] == 'v' && n[1] == 'i' && n[2] == 'r' && n[3] == 't' && n[4] == 'i' && n[5] == 'o' &&
-	    n[6] == 'f' && n[7] == 's' && n[8] == 0)
+	if (n[0] == 'v' && n[1] == 'i' && n[2] == 'r' && n[3] == 't' && n[4] == 'i' &&
+	    n[5] == 'o' && n[6] == 'f' && n[7] == 's' && n[8] == 0)
 		return true;
 	/* 9p, ceph */
 	if (n[0] == '9' && n[1] == 'p' && n[2] == 0)
@@ -185,16 +185,16 @@ static __always_inline int fsvc_leave(void)
  * (return). Those in modules (sunrpc, nfs, fuse, cifs, 9p, ceph) are loaded
  * only when the module is (user space, cmd/slow/attach.rs).
  */
-#define FSVC_HOOK(fn, how)                                                     \
-	SEC("fentry/" #fn)                                                     \
-	int BPF_PROG(req_fsvc_##fn, u64 arg)                                   \
-	{                                                                      \
-		return fsvc_enter(how, arg);                                   \
-	}                                                                      \
-	SEC("fexit/" #fn)                                                      \
-	int BPF_PROG(req_fsvcx_##fn)                                           \
-	{                                                                      \
-		return fsvc_leave();                                           \
+#define FSVC_HOOK(fn, how)                   \
+	SEC("fentry/" #fn)                   \
+	int BPF_PROG(req_fsvc_##fn, u64 arg) \
+	{                                    \
+		return fsvc_enter(how, arg); \
+	}                                    \
+	SEC("fexit/" #fn)                    \
+	int BPF_PROG(req_fsvcx_##fn)         \
+	{                                    \
+		return fsvc_leave();         \
 	}
 
 /* Waits on a page of a file, by the file's filesystem. */
@@ -249,16 +249,16 @@ static __always_inline int lock_step(bool enter)
 	return 0;
 }
 
-#define FSVC_LOCK_HOOK(fn)                                                     \
-	SEC("fentry/" #fn)                                                     \
-	int BPF_PROG(req_fsvc_##fn)                                            \
-	{                                                                      \
-		return lock_step(true);                                        \
-	}                                                                      \
-	SEC("fexit/" #fn)                                                      \
-	int BPF_PROG(req_fsvcx_##fn)                                           \
-	{                                                                      \
-		return lock_step(false);                                       \
+#define FSVC_LOCK_HOOK(fn)               \
+	SEC("fentry/" #fn)               \
+	int BPF_PROG(req_fsvc_##fn)      \
+	{                                \
+		return lock_step(true);  \
+	}                                \
+	SEC("fexit/" #fn)                \
+	int BPF_PROG(req_fsvcx_##fn)     \
+	{                                \
+		return lock_step(false); \
 	}
 
 /* Read-write semaphores (a file's i_rwsem) and mutexes. */

@@ -147,7 +147,7 @@ int up_omp_fn(struct pt_regs *ctx)
 		if (cr->rq_to > region->open_ns)
 			add_time(cr, SEG_RUNQ,
 				 cr->rq_to - (cr->rq_from > region->open_ns ? cr->rq_from :
-									       region->open_ns));
+									      region->open_ns));
 		cr->omp_team = region->master;
 	}
 	cr->omp_wait_ns = 0;

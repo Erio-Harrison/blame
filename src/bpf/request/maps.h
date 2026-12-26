@@ -153,7 +153,10 @@ enum park {
 	PARK_MAX,
 };
 /* The first seven are request_event.parked_ns, the rest come after it. */
-_Static_assert(PARK_MAX == 16, "request_event.parked_ns, parked_task_ns, parked_blocking_ns, parked_waker_ns, parked_busy_ns, parked_waker_gc_ns, parked_waker_disk_ns, parked_waker_down_ns, parked_waker_sleep_ns, parked_waker_client_ns");
+_Static_assert(PARK_MAX == 16,
+	       "request_event.parked_ns, parked_task_ns, parked_blocking_ns, parked_waker_ns, "
+	       "parked_busy_ns, parked_waker_gc_ns, parked_waker_disk_ns, parked_waker_down_ns, "
+	       "parked_waker_sleep_ns, parked_waker_client_ns");
 
 /*
  * What a thread or a unit waited for, kept over time so that what it wakes

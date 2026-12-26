@@ -120,11 +120,26 @@ static __always_inline u32 runq_bucket(u64 delta_ns)
 		return us;
 	/* Bit length by halving; clang 18 cannot lower ctlz for BPF. */
 	top = us;
-	if (top >> 16) { bits += 16; top >>= 16; }
-	if (top >> 8) { bits += 8; top >>= 8; }
-	if (top >> 4) { bits += 4; top >>= 4; }
-	if (top >> 2) { bits += 2; top >>= 2; }
-	if (top >> 1) { bits += 1; top >>= 1; }
+	if (top >> 16) {
+		bits += 16;
+		top >>= 16;
+	}
+	if (top >> 8) {
+		bits += 8;
+		top >>= 8;
+	}
+	if (top >> 4) {
+		bits += 4;
+		top >>= 4;
+	}
+	if (top >> 2) {
+		bits += 2;
+		top >>= 2;
+	}
+	if (top >> 1) {
+		bits += 1;
+		top >>= 1;
+	}
 	/* bits = floor(log2(us)) >= 2; the two bits below the top pick the quarter. */
 	return ((bits - 1) << 2) | ((us >> (bits - 2)) & 3);
 }

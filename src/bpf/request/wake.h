@@ -330,7 +330,8 @@ static __always_inline void classify_sleep(struct carrier *cr, u64 asleep)
 		 */
 		if (cr->off_seg == SEG_BLK_IO && cr->self_tid) {
 			bool own = unit_moves(&cr->unit) && cr->unit.id;
-			struct unit_key me = own ? cr->unit : thread_unit(cr->unit.tgid, cr->self_tid);
+			struct unit_key me =
+				own ? cr->unit : thread_unit(cr->unit.tgid, cr->self_tid);
 			struct wait_tl *tl = tl_of(&me, TL_DISK, true);
 			u64 end = cr->off_ns + asleep;
 
@@ -644,13 +645,16 @@ int BPF_PROG(req_switch, bool preempt, struct task_struct *prev, struct task_str
 
 				if (b && b->taken_ns && b->taken_from == cr->self_tid) {
 					if (b->taken_ns < until) {
-						until = b->taken_ns > cr->on_ns ? b->taken_ns : cr->on_ns;
+						until = b->taken_ns > cr->on_ns ? b->taken_ns :
+										  cr->on_ns;
 					} else {
 						/* Taken as it left the CPU: it waited to be run in between. */
-						struct req_state *req = bpf_map_lookup_elem(&REQ_TABLE, &b->req_id);
+						struct req_state *req =
+							bpf_map_lookup_elem(&REQ_TABLE, &b->req_id);
 
 						if (req && park_followed(cr))
-							__sync_fetch_and_add(&req->park[PARK_QUEUE], b->taken_ns - until);
+							__sync_fetch_and_add(&req->park[PARK_QUEUE],
+									     b->taken_ns - until);
 					}
 					b->taken_ns = 0;
 					cr->taken = 1;
@@ -719,8 +723,10 @@ int BPF_PROG(req_switch, bool preempt, struct task_struct *prev, struct task_str
 				u64 left = cr->off_ns ? cr->off_ns : runnable;
 				struct req_state *req = bpf_map_lookup_elem(&REQ_TABLE, &b->req_id);
 
-				if (req && park_followed(cr) && b->taken_ns > left && !b->taken_paid)
-					__sync_fetch_and_add(&req->park[PARK_QUEUE], b->taken_ns - left);
+				if (req && park_followed(cr) && b->taken_ns > left &&
+				    !b->taken_paid)
+					__sync_fetch_and_add(&req->park[PARK_QUEUE],
+							     b->taken_ns - left);
 				b->taken_ns = 0;
 				cr->taken = 1;
 			} else if (b && b->on_tid == cr->self_tid && !b->off_ns) {
@@ -732,7 +738,8 @@ int BPF_PROG(req_switch, bool preempt, struct task_struct *prev, struct task_str
 				 * by a thread that counts the wait itself (unit_on).
 				 */
 				if ((doing == BIND_WAITING || doing == BIND_ASLEEP) &&
-				    __sync_val_compare_and_swap(&b->doing, doing, BIND_RUNNING) != doing)
+				    __sync_val_compare_and_swap(&b->doing, doing, BIND_RUNNING) !=
+					    doing)
 					cr->taken = 1;
 				else if (doing == BIND_TAKEN)
 					cr->taken = 1;

@@ -94,8 +94,9 @@ static __always_inline bool h2_sync(struct h2_dir *dir, bool rx, bool fresh, str
 		__builtin_memset(dir, 0, sizeof(*dir));
 		/* The preface, then frames. */
 		dir->skip = 24;
-	} else if (len == d->total ? h2_chain(base, len) :
-				     d->iov && h2_chain_iov(d->iov, d->iovcnt, d->total, d->iov_kern)) {
+	} else if (len == d->total ?
+			   h2_chain(base, len) :
+			   d->iov && h2_chain_iov(d->iov, d->iovcnt, d->total, d->iov_kern)) {
 		__builtin_memset(dir, 0, sizeof(*dir));
 		dir->joined = 1;
 	} else if (len != d->total) {

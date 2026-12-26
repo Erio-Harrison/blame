@@ -61,8 +61,9 @@
 
 static __always_inline bool is_grpc_status(const char *n)
 {
-	return n[0] == 'g' && n[1] == 'r' && n[2] == 'p' && n[3] == 'c' && n[4] == '-' && n[5] == 's' &&
-	       n[6] == 't' && n[7] == 'a' && n[8] == 't' && n[9] == 'u' && n[10] == 's';
+	return n[0] == 'g' && n[1] == 'r' && n[2] == 'p' && n[3] == 'c' && n[4] == '-' &&
+	       n[5] == 's' && n[6] == 't' && n[7] == 'a' && n[8] == 't' && n[9] == 'u' &&
+	       n[10] == 's';
 }
 
 /*
@@ -95,7 +96,8 @@ static __always_inline void rs_scan(u64 map, const struct proc_cfg *cfg, struct 
 		if (!name || !value || bpf_probe_read_user(key, sizeof(key), (void *)name))
 			continue;
 		if (is_traceparent(key)) {
-			if (value_len >= 55 && !bpf_probe_read_user(e->trace, sizeof(e->trace), (void *)(value + 3)))
+			if (value_len >= 55 &&
+			    !bpf_probe_read_user(e->trace, sizeof(e->trace), (void *)(value + 3)))
 				e->has_trace = 1;
 		} else if (is_grpc_status(key)) {
 			char digits[2] = {};
@@ -124,7 +126,8 @@ static __always_inline void rs_path(u64 pseudo, struct h2_fields_event *e)
 	len = user_u64(pseudo + RS_PSEUDO_PATH + RS_BYTES_LEN);
 	if (len > H2F_PATH_LEN)
 		len = H2F_PATH_LEN;
-	if (len && !bpf_probe_read_user(e->path, len, (void *)user_u64(pseudo + RS_PSEUDO_PATH + RS_BYTES_PTR)))
+	if (len && !bpf_probe_read_user(e->path, len,
+					(void *)user_u64(pseudo + RS_PSEUDO_PATH + RS_BYTES_PTR)))
 		e->path_len = len;
 }
 
@@ -162,7 +165,8 @@ static __always_inline bool rs_stream(u64 ptr, u64 *store, u32 *sid)
 	if (!ptr)
 		return false;
 	*store = user_u64(ptr);
-	return *store && !bpf_probe_read_user(sid, sizeof(*sid), (void *)(ptr + RS_PTR_STREAM_ID)) && *sid;
+	return *store &&
+	       !bpf_probe_read_user(sid, sizeof(*sid), (void *)(ptr + RS_PTR_STREAM_ID)) && *sid;
 }
 
 SEC("uprobe")

@@ -232,8 +232,10 @@ static __always_inline int tokio_poll_leave(void)
 	cr->poll_hdr = 0;
 	cr->poll_over = 0;
 	/* Done with this poll: it waits for whatever wakes it (request/path.h). */
-	if (!ended && (cr->rt.flags & PROC_F_PARK) && cr->unit.kind == UNIT_TOKIO_TASK && cr->unit.id) {
-		path_park(&cr->unit, now, cr->would_block ? cr->wb_sk : cr->last_sk, !cr->would_block, false, 0);
+	if (!ended && (cr->rt.flags & PROC_F_PARK) && cr->unit.kind == UNIT_TOKIO_TASK &&
+	    cr->unit.id) {
+		path_park(&cr->unit, now, cr->would_block ? cr->wb_sk : cr->last_sk,
+			  !cr->would_block, false, 0);
 		/*
 		 * It asked to be run again (up_tokio_defer): from here it waits
 		 * for a thread, whenever the runtime gets to say so.
@@ -789,7 +791,8 @@ int up_tokio_wake(struct pt_regs *ctx)
 		 * Not a task that is scheduled again by its own thread because it
 		 * was woken while it ran: who woke it then is not seen here.
 		 */
-		if (!cr->drv && cr->unit.kind == UNIT_TOKIO_TASK && cr->unit.id && cr->unit.id != id) {
+		if (!cr->drv && cr->unit.kind == UNIT_TOKIO_TASK && cr->unit.id &&
+		    cr->unit.id != id) {
 			down_handed_back(cr, &unit);
 			path_woken_for(p, cr, &unit);
 		}
@@ -862,15 +865,17 @@ int up_tokio_wake(struct pt_regs *ctx)
 			__sync_fetch_and_add(&req->at_run_ns, own - late);
 		} else if (req_where && own > late) {
 			bool polls = cr && cr->unit.kind == UNIT_TOKIO_TASK && cr->unit.id;
-			u8 by = why == PARK_QUEUE ? WOKEN_ITSELF :
-				why == PARK_SLEEP ? WOKEN_TIMER :
-				why == PARK_NET ? WOKEN_NET :
+			u8 by = why == PARK_QUEUE		    ? WOKEN_ITSELF :
+				why == PARK_SLEEP		    ? WOKEN_TIMER :
+				why == PARK_NET			    ? WOKEN_NET :
 				cr && !polls && cr->left_task == id ? WOKEN_ITSELF :
-				why == PARK_TASK ? WOKEN_TASK :
-				why == PARK_BLOCKING ? WOKEN_BLOCKING : WOKEN_OTHER;
+				why == PARK_TASK		    ? WOKEN_TASK :
+				why == PARK_BLOCKING		    ? WOKEN_BLOCKING :
+								      WOKEN_OTHER;
 
 			wait_add(req, &unit, own - late, by,
-				 by >= WOKEN_TASK && by != WOKEN_ITSELF ? wait_stack(ctx, tgid) : 0);
+				 by >= WOKEN_TASK && by != WOKEN_ITSELF ? wait_stack(ctx, tgid) :
+									  0);
 		}
 		b->cov0 = req_cov(req);
 	}

@@ -130,8 +130,8 @@ static void put_vec(struct http_run *x, const u8 *p, size_t n)
 	}
 }
 
-static void blame_run(const u8 *data, size_t len, const size_t *cuts, int ncuts,
-		      const int *segcuts, int nseg_cuts, struct result *r)
+static void blame_run(const u8 *data, size_t len, const size_t *cuts, int ncuts, const int *segcuts,
+		      int nseg_cuts, struct result *r)
 {
 	static struct http_run X;
 	struct http_run *x = &X;
@@ -219,7 +219,8 @@ static void blame_run(const u8 *data, size_t len, const size_t *cuts, int ncuts,
 					long stop = http_step(i, &ctx);
 
 					if (rec && body_state(st) && x->si == si)
-						for (u64 k = so; k < x->so && off + (k - so) < MAXLEN; k++)
+						for (u64 k = so;
+						     k < x->so && off + (k - so) < MAXLEN; k++)
 							in_body[off + (k - so)] = 1;
 					if (stop)
 						break;
@@ -232,8 +233,8 @@ static void blame_run(const u8 *data, size_t len, const size_t *cuts, int ncuts,
 			}
 		}
 		for (int i = 0; i < HTTP_SEGS; i++) {
-			if (x->si >= x->nseg || x->si >= HTTP_SEGS || x->so < x->seg_len[x->si & 3] ||
-			    (x->si == x->iov_seg && x->iov_left))
+			if (x->si >= x->nseg || x->si >= HTTP_SEGS ||
+			    x->so < x->seg_len[x->si & 3] || (x->si == x->iov_seg && x->iov_left))
 				break;
 			x->si++;
 			x->so = 0;
@@ -256,7 +257,8 @@ static void blame_run(const u8 *data, size_t len, const size_t *cuts, int ncuts,
 			if (seq >= pushed || seq >= MAXREQ)
 				continue;
 			memcpy(r->line[seq], x->lines[i], REQ_LINE_LEN);
-			r->line[seq][x->line_len[i] < REQ_LINE_LEN ? x->line_len[i] : REQ_LINE_LEN] = 0;
+			r->line[seq]
+			       [x->line_len[i] < REQ_LINE_LEN ? x->line_len[i] : REQ_LINE_LEN] = 0;
 			r->has_line[seq] = 1;
 			if ((x->trace_mask >> i) & 1) {
 				memcpy(r->trace[seq], x->traces[i], 16);
@@ -493,10 +495,10 @@ static struct result B, B1, R, U, V;
 static void report(const char *what, int i, const u8 *data, size_t len)
 {
 	fprintf(stderr, "MISMATCH %s at request %d\n", what, i);
-	fprintf(stderr, "  blame: nreq=%d line=[%s] trace=%d\n", B.nreq, i < B.nreq ? B.line[i] : "",
-		i < B.nreq ? B.has_trace[i] : -1);
-	fprintf(stderr, "  ref:   nreq=%d line=[%s] trace=%d\n", R.nreq, i < R.nreq ? R.line[i] : "",
-		i < R.nreq ? R.has_trace[i] : -1);
+	fprintf(stderr, "  blame: nreq=%d line=[%s] trace=%d\n", B.nreq,
+		i < B.nreq ? B.line[i] : "", i < B.nreq ? B.has_trace[i] : -1);
+	fprintf(stderr, "  ref:   nreq=%d line=[%s] trace=%d\n", R.nreq,
+		i < R.nreq ? R.line[i] : "", i < R.nreq ? R.has_trace[i] : -1);
 	if (getenv("H1_LOG")) {
 		static char seen[256][160];
 		static int nseen;

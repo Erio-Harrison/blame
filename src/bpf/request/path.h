@@ -395,7 +395,8 @@ static __noinline int call_mark(struct carrier *cr, u64 sk, u64 at)
 		}
 	}
 	f = !(cr->req_id && cr->source != SRC_SPAWN) && unit_moves(&cr->unit) ?
-		bpf_map_lookup_elem(&UNIT_FOR, &cr->unit) : NULL;
+		    bpf_map_lookup_elem(&UNIT_FOR, &cr->unit) :
+		    NULL;
 	if (!f || !f->cur[0]) {
 		id = cr->req_id;
 		req = id ? bpf_map_lookup_elem(&REQ_TABLE, &id) : NULL;
@@ -493,7 +494,8 @@ static __noinline int for_route(const struct unit_key *first, u64 id)
  * a socket, a timer), which says nothing; one that finds it running is for
  * the rest of that run and for the one after.
  */
-static __noinline int path_woken_for(struct unit_path *p, struct carrier *cr, const struct unit_key *wakee)
+static __noinline int path_woken_for(struct unit_path *p, struct carrier *cr,
+				     const struct unit_key *wakee)
 {
 	struct unit_for *w = NULL, *f;
 	struct binding *b;
@@ -627,7 +629,8 @@ static __always_inline u64 path_sum(const struct unit_path *p, u64 from, u64 to)
  * `clip` on (when it began to wait), and from when the data `src` read last
  * had all arrived.
  */
-static __always_inline void path_inherit(struct unit_path *dst, const struct unit_path *src, u64 clip)
+static __always_inline void path_inherit(struct unit_path *dst, const struct unit_path *src,
+					 u64 clip)
 {
 	if (src->data_clip > clip)
 		clip = src->data_clip;
@@ -676,7 +679,8 @@ static __always_inline u64 sk_arrived(u64 sk)
  * from the socket's latest arrival. Nothing if the socket or its arrival is
  * not known.
  */
-static __always_inline void path_from_thread(struct unit_path *dst, const struct carrier *cr, u64 clip, u64 now)
+static __always_inline void path_from_thread(struct unit_path *dst, const struct carrier *cr,
+					     u64 clip, u64 now)
 {
 	u64 arrived = 0;
 
@@ -750,8 +754,8 @@ static __noinline int for_turn(const struct unit_key *unit)
  * `why`: what its runtime said it parked for (enum park; 0 where it says
  * nothing).
  */
-static __always_inline void path_park(const struct unit_key *unit, u64 now, u64 sk, bool guess, bool gc,
-				      u8 why)
+static __always_inline void path_park(const struct unit_key *unit, u64 now, u64 sk, bool guess,
+				      bool gc, u8 why)
 {
 	struct unit_path *p = path_of(unit, true);
 
@@ -994,7 +998,8 @@ static __always_inline int tl_credit_here(const struct unit_key *unit, u32 kind,
 	if (unit_moves(unit)) {
 		struct binding *b = bpf_map_lookup_elem(&UNIT_BINDING, unit);
 		struct req_state *req = b && b->source == SRC_SPAWN ?
-						bpf_map_lookup_elem(&REQ_TABLE, &b->req_id) : NULL;
+						bpf_map_lookup_elem(&REQ_TABLE, &b->req_id) :
+						NULL;
 
 		if (req)
 			__sync_fetch_and_add(&req->helper_wait[kind & 3], dur);
@@ -1128,7 +1133,8 @@ static __noinline int path_takeover(struct unit_path *p, const struct unit_key *
 		 * has none (it never left a thread: a closure of tokio's
 		 * blocking pool), by what the thread it is on noted of it.
 		 */
-		bool unit = waker && waker->kind && ((w && w->tl_last[k] > t0) || (self && self->utl_last > t0));
+		bool unit = waker && waker->kind &&
+			    ((w && w->tl_last[k] > t0) || (self && self->utl_last > t0));
 		u64 d = 0, from = now;
 
 		if (thr || unit) {
@@ -1388,7 +1394,8 @@ __noinline u64 path_waker(struct req_state *req, const struct unit_path *p, u64 
 		waker = room;
 #pragma unroll
 	for (int i = 0; i < 2; i++) {
-		u64 f = p->bfrom[i] > off ? p->bfrom[i] : off, t = p->bto[i] < woken ? p->bto[i] : woken;
+		u64 f = p->bfrom[i] > off ? p->bfrom[i] : off,
+		    t = p->bto[i] < woken ? p->bto[i] : woken;
 
 		if (p->bto[i] && t > f)
 			busy += t - f;
@@ -1401,7 +1408,8 @@ __noinline u64 path_waker(struct req_state *req, const struct unit_path *p, u64 
 		__sync_fetch_and_add(&req->park[PARK_BUSY], busy);
 #pragma unroll
 	for (int i = 0; i < PATH_GCS; i++) {
-		u64 f = p->gfrom[i] > off ? p->gfrom[i] : off, t = p->gto[i] < woken ? p->gto[i] : woken;
+		u64 f = p->gfrom[i] > off ? p->gfrom[i] : off,
+		    t = p->gto[i] < woken ? p->gto[i] : woken;
 
 		if (p->gto[i] && t > f)
 			gc += t - f;
@@ -1416,7 +1424,8 @@ __noinline u64 path_waker(struct req_state *req, const struct unit_path *p, u64 
 		u64 d = 0;
 
 		if (p->tl_ns[k] && p->dto) {
-			u64 f = p->dfrom > off ? p->dfrom : off, t = p->dto < woken ? p->dto : woken;
+			u64 f = p->dfrom > off ? p->dfrom : off,
+			    t = p->dto < woken ? p->dto : woken;
 
 			if (t > f)
 				d = p->tl_ns[k] < t - f ? p->tl_ns[k] : t - f;

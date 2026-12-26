@@ -45,7 +45,8 @@ static __always_inline u32 pidns_nr(struct pid *pid)
 			return 0;
 		if (BPF_CORE_READ(ns, ns.inum) != (u32)pidns_ino)
 			continue;
-		bpf_probe_read_kernel(&nr, sizeof(nr), upid + bpf_core_field_offset(struct upid, nr));
+		bpf_probe_read_kernel(&nr, sizeof(nr),
+				      upid + bpf_core_field_offset(struct upid, nr));
 		return nr;
 	}
 	return 0;

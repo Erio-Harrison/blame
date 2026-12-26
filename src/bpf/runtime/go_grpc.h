@@ -98,8 +98,9 @@ static __always_inline struct unit_key goroutine(u32 tgid, u64 goid)
 
 static __always_inline bool is_traceparent(const char *n)
 {
-	return n[0] == 't' && n[1] == 'r' && n[2] == 'a' && n[3] == 'c' && n[4] == 'e' && n[5] == 'p' &&
-	       n[6] == 'a' && n[7] == 'r' && n[8] == 'e' && n[9] == 'n' && n[10] == 't';
+	return n[0] == 't' && n[1] == 'r' && n[2] == 'a' && n[3] == 'c' && n[4] == 'e' &&
+	       n[5] == 'p' && n[6] == 'a' && n[7] == 'r' && n[8] == 'e' && n[9] == 'n' &&
+	       n[10] == 't';
 }
 
 /* Whether the header blocks of a connection cannot be decoded by the agent: the process's own view of a stream is sent. */
@@ -133,8 +134,8 @@ static __always_inline struct h2_fields_event *h2_fields_begin(u32 tgid, u64 con
  * frame header, the trace id in the "traceparent" field, the method in the
  * ":path" pseudo-header.
  */
-static __always_inline void go_request_fields(struct pt_regs *ctx, const struct proc_cfg *cfg, u32 tgid,
-					      const struct conn *c)
+static __always_inline void go_request_fields(struct pt_regs *ctx, const struct proc_cfg *cfg,
+					      u32 tgid, const struct conn *c)
 {
 	struct h2_fields_event *e;
 	u64 frame, fields, n, headers_frame;
@@ -150,7 +151,9 @@ static __always_inline void go_request_fields(struct pt_regs *ctx, const struct 
 	n = user_u64(frame + GO_FRAME_FIELDS + 8);
 	headers_frame = user_u64(frame);
 	if (!fields || !n || !headers_frame ||
-	    bpf_probe_read_user(&sid, sizeof(sid), (void *)(headers_frame + GO_HEADERS_FRAME_STREAM_ID)) || !sid)
+	    bpf_probe_read_user(&sid, sizeof(sid),
+				(void *)(headers_frame + GO_HEADERS_FRAME_STREAM_ID)) ||
+	    !sid)
 		return;
 	e = h2_fields_begin(tgid, c->ref.id, sid, H2F_REQUEST);
 	if (!e)
@@ -164,7 +167,8 @@ static __always_inline void go_request_fields(struct pt_regs *ctx, const struct 
 
 		if (i >= n)
 			break;
-		if (bpf_probe_read_user(&f, sizeof(f), (void *)(fields + (u64)i * GO_HEADER_FIELD_SIZE)))
+		if (bpf_probe_read_user(&f, sizeof(f),
+					(void *)(fields + (u64)i * GO_HEADER_FIELD_SIZE)))
 			break;
 		if (f.name_len == H2F_NAME11) {
 			if (bpf_probe_read_user(name, sizeof(name), (void *)f.name))
@@ -178,7 +182,8 @@ static __always_inline void go_request_fields(struct pt_regs *ctx, const struct 
 
 			if (bpf_probe_read_user(p5, sizeof(p5), (void *)f.name))
 				continue;
-			if (p5[0] == ':' && p5[1] == 'p' && p5[2] == 'a' && p5[3] == 't' && p5[4] == 'h') {
+			if (p5[0] == ':' && p5[1] == 'p' && p5[2] == 'a' && p5[3] == 't' &&
+			    p5[4] == 'h') {
 				u64 len = f.value_len;
 
 				if (len > H2F_PATH_LEN)
@@ -222,8 +227,8 @@ static __always_inline void go_run_path(struct carrier *cr, const struct unit_ke
 		return;
 	b = bpf_map_lookup_elem(&UNIT_BINDING, unit);
 	off = b ? off_since(b) : 0;
-	if (!b || b->source == SRC_SPAWN || !off || woken <= off ||
-	    b->off_why == PARK_QUEUE || b->off_why == PARK_GC)
+	if (!b || b->source == SRC_SPAWN || !off || woken <= off || b->off_why == PARK_QUEUE ||
+	    b->off_why == PARK_GC)
 		return;
 	req = bpf_map_lookup_elem(&REQ_TABLE, &b->req_id);
 	waker = path_waker(req, p, off, woken, req ? park_own(req, b, now - off) : 0);
@@ -276,8 +281,8 @@ int up_go_execute(struct pt_regs *ctx)
 	 * a g of the thread's m, and if the m found from it does not name
 	 * the thread, the offsets are not this runtime's.
 	 */
-	if (!go_m_seen(&cr->rt, &cr->go_m, &cr->go_tid, (struct task_struct *)bpf_get_current_task(),
-		       ctx))
+	if (!go_m_seen(&cr->rt, &cr->go_m, &cr->go_tid,
+		       (struct task_struct *)bpf_get_current_task(), ctx))
 		bump(UNIT_READ_INCONSISTENT);
 	gp = go_arg(ctx, 0);
 	goid = gp ? user_u64(gp + cr->rt.go_g_goid) : 0;
@@ -468,7 +473,8 @@ int up_go_grpc_handle(struct pt_regs *ctx)
 }
 
 /* writeStatus(t, s, st): the status the handler answers with; nil is OK. */
-static __always_inline void go_status_field(struct pt_regs *ctx, const struct proc_cfg *cfg, u32 tgid)
+static __always_inline void go_status_field(struct pt_regs *ctx, const struct proc_cfg *cfg,
+					    u32 tgid)
 {
 	struct transport_key tkey = {};
 	struct h2_fields_event *e;
@@ -488,7 +494,8 @@ static __always_inline void go_status_field(struct pt_regs *ctx, const struct pr
 		return;
 	if (cfg->grpc_id_how == GRPC_ID_BEHIND_PTR)
 		stream = user_u64(stream);
-	if (!stream || bpf_probe_read_user(&sid, sizeof(sid), (void *)(stream + cfg->grpc_id_off)) || !sid)
+	if (!stream ||
+	    bpf_probe_read_user(&sid, sizeof(sid), (void *)(stream + cfg->grpc_id_off)) || !sid)
 		return;
 	st = go_arg(ctx, 2);
 	status = st ? user_u64(st) : 0;

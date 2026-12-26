@@ -275,7 +275,8 @@ int up_rs_tls_tx(struct pt_regs *ctx)
 	 * no task's runs one connection after another: what it holds of the
 	 * last one is not seen then.
 	 */
-	if (cr->rs_tx && (!unit_eq(&cr->rs_tx_unit, &cr->unit) || cr->rs_tx_p.conn != c_arg(ctx, 0)))
+	if (cr->rs_tx &&
+	    (!unit_eq(&cr->rs_tx_unit, &cr->unit) || cr->rs_tx_p.conn != c_arg(ctx, 0)))
 		rs_tx_park(cr);
 	if (!cr->rs_tx && rs_parked_n > 0)
 		rs_tx_unpark(cr, 0);

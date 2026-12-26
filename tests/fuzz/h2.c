@@ -135,7 +135,8 @@ static void walk(const u8 *d, size_t len, size_t from, int tx, u32 max_sid, cons
 		size_t pay, stop;
 
 		/* A header some of which is not seen. */
-		for (c = call_of(cs, at); c < cs->n && cs->start[c] < at + 9 && cs->start[c] < len; c++) {
+		for (c = call_of(cs, at); c < cs->n && cs->start[c] < at + 9 && cs->start[c] < len;
+		     c++) {
 			if (cs->hole[c] < cs->end[c] && cs->hole[c] < at + 9 && cs->hole[c] < len &&
 			    cs->end[c] > at) {
 				o->lost_call = c;
@@ -148,7 +149,8 @@ static void walk(const u8 *d, size_t len, size_t from, int tx, u32 max_sid, cons
 		flen = (u32)d[at] << 16 | (u32)d[at + 1] << 8 | d[at + 2];
 		type = d[at + 3];
 		flags = d[at + 4];
-		sid = ((u32)d[at + 5] << 24 | (u32)d[at + 6] << 16 | (u32)d[at + 7] << 8 | d[at + 8]) &
+		sid = ((u32)d[at + 5] << 24 | (u32)d[at + 6] << 16 | (u32)d[at + 7] << 8 |
+		       d[at + 8]) &
 		      0x7fffffff;
 		pay = at + 9;
 		if (type != 9)
@@ -273,10 +275,10 @@ static void stat_print(void)
 static void fail(const char *what, int call)
 {
 	fprintf(stderr, "MISMATCH %s (call %d)\n", what, call);
-	fprintf(stderr, "  blame: nev=%d lost_call=%d hb=%zu gaps=%u\n", A.nev, A.lost_call, A.hb_len,
-		A.hb_gaps);
-	fprintf(stderr, "  ref:   nev=%d lost_call=%d hb=%zu gaps=%u\n", R.nev, R.lost_call, R.hb_len,
-		R.hb_gaps);
+	fprintf(stderr, "  blame: nev=%d lost_call=%d hb=%zu gaps=%u\n", A.nev, A.lost_call,
+		A.hb_len, A.hb_gaps);
+	fprintf(stderr, "  ref:   nev=%d lost_call=%d hb=%zu gaps=%u\n", R.nev, R.lost_call,
+		R.hb_len, R.hb_gaps);
 	abort();
 }
 
@@ -456,7 +458,8 @@ int LLVMFuzzerTestOneInput(const u8 *in, size_t n)
 			bound[at] = 1;
 			if (at + 9 > len)
 				break;
-			at += 9 + ((size_t)data[at] << 16 | (size_t)data[at + 1] << 8 | data[at + 2]);
+			at += 9 +
+			      ((size_t)data[at] << 16 | (size_t)data[at + 1] << 8 | data[at + 2]);
 		}
 	}
 
@@ -483,7 +486,8 @@ int LLVMFuzzerTestOneInput(const u8 *in, size_t n)
 		if (clen >= 9 && clen == cs.len[c][0] && cs.base[c][0]) {
 			size_t piece = clen / (1 + (in[1] >> 4)) + 1;
 
-			if (chain_iov(data + cs.start[c], clen, piece) != h2_chain(cs.base[c][0], clen))
+			if (chain_iov(data + cs.start[c], clen, piece) !=
+			    h2_chain(cs.base[c][0], clen))
 				fail("vectored-chain-differs", c);
 		}
 		if (!dir.synced) {
@@ -528,7 +532,8 @@ int LLVMFuzzerTestOneInput(const u8 *in, size_t n)
 			if (from > len || !bound[from < len ? from : len]) {
 				const char *fs = getenv("H2_FALSE_SYNC");
 
-				if (truth_ok && from <= len && fs && (strcmp(fs, "across") || kind != 2))
+				if (truth_ok && from <= len && fs &&
+				    (strcmp(fs, "across") || kind != 2))
 					fail("false-sync", c);
 				return 0;
 			}

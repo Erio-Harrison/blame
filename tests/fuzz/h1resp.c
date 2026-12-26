@@ -178,8 +178,8 @@ static void blame_run(const u8 *data, size_t len, const size_t *cuts, int ncuts,
 			}
 		}
 		for (int i = 0; i < HTTP_SEGS; i++) {
-			if (x->si >= x->nseg || x->si >= HTTP_SEGS || x->so < x->seg_len[x->si & 3] ||
-			    (x->si == x->iov_seg && x->iov_left))
+			if (x->si >= x->nseg || x->si >= HTTP_SEGS ||
+			    x->so < x->seg_len[x->si & 3] || (x->si == x->iov_seg && x->iov_left))
 				break;
 			x->si++;
 			x->so = 0;
@@ -265,8 +265,10 @@ static struct result B, B1, R, U, V;
 static void report(const char *what, int i, const u8 *data, size_t len)
 {
 	fprintf(stderr, "MISMATCH %s at response %d\n", what, i);
-	fprintf(stderr, "  blame: n=%d status=%d gave_up=%d\n", B.n, i < B.n ? B.status[i] : -1, B.gave_up);
-	fprintf(stderr, "  ref:   n=%d status=%d (%s)\n", R.n, i < R.n ? R.status[i] : -1, ref_reason);
+	fprintf(stderr, "  blame: n=%d status=%d gave_up=%d\n", B.n, i < B.n ? B.status[i] : -1,
+		B.gave_up);
+	fprintf(stderr, "  ref:   n=%d status=%d (%s)\n", R.n, i < R.n ? R.status[i] : -1,
+		ref_reason);
 	if (getenv("H1_LOG")) {
 		static char seen[256][160];
 		static int nseen;

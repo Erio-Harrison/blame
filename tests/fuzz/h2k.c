@@ -32,8 +32,8 @@ static long h2_shim_output(struct h2_headers_event *e, u64 size)
 {
 	if (size != __builtin_offsetof(struct h2_headers_event, data) + e->len)
 		abort();
-	return part_fn(part_ctx, e->seq, e->sid, e->tx, e->frame_type, e->frame_flags, e->bits, e->len,
-		       e->left, e->data);
+	return part_fn(part_ctx, e->seq, e->sid, e->tx, e->frame_type, e->frame_flags, e->bits,
+		       e->len, e->left, e->data);
 }
 
 size_t h2k_conn_size(void)
@@ -63,8 +63,8 @@ static bool chain_iov(const struct iovec *v, u64 n, u64 total)
 }
 
 /* h2_sync() */
-static bool sync_dir(struct h2_dir *dir, bool rx, bool fresh, const u64 *base, const u64 *len, int nseg,
-		     const struct iovec *iov, u64 total)
+static bool sync_dir(struct h2_dir *dir, bool rx, bool fresh, const u64 *base, const u64 *len,
+		     int nseg, const struct iovec *iov, u64 total)
 {
 	u8 missed = dir->missed;
 
@@ -77,7 +77,8 @@ static bool sync_dir(struct h2_dir *dir, bool rx, bool fresh, const u64 *base, c
 	if (rx && h2_preface(base[0], len[0], fresh)) {
 		memset(dir, 0, sizeof(*dir));
 		dir->skip = 24;
-	} else if (len[0] == total ? h2_chain(base[0], len[0]) : iov && chain_iov(iov, nseg, total)) {
+	} else if (len[0] == total ? h2_chain(base[0], len[0]) :
+				     iov && chain_iov(iov, nseg, total)) {
 		memset(dir, 0, sizeof(*dir));
 		dir->joined = 1;
 	} else if (len[0] != total) {
@@ -100,8 +101,8 @@ static bool sync_dir(struct h2_dir *dir, bool rx, bool fresh, const u64 *base, c
  * followed; 2: lost (out of step from here, both directions, and every
  * stream given up).
  */
-int h2k_call(struct h2k_conn *c, int rx, const u64 *base, const u64 *len, int nseg, int vec, u64 total,
-	     h2k_part_fn part, h2k_stream_fn stream, void *ctx)
+int h2k_call(struct h2k_conn *c, int rx, const u64 *base, const u64 *len, int nseg, int vec,
+	     u64 total, h2k_part_fn part, h2k_stream_fn stream, void *ctx)
 {
 	static struct h2_run X;
 	struct h2_run *x = &X;

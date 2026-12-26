@@ -267,9 +267,9 @@ static __noinline void retro_clip(u64 req_id, struct seg_acc *pend, u64 now)
 		return;
 	over = total - lasted;
 	bump(REQ_RETRO_CLIPPED);
-#define RETRO_CUT(seg)                                       \
-	cut = pend->ns[seg] < over ? pend->ns[seg] : over;   \
-	pend->ns[seg] -= cut;                                \
+#define RETRO_CUT(seg)                                     \
+	cut = pend->ns[seg] < over ? pend->ns[seg] : over; \
+	pend->ns[seg] -= cut;                              \
 	over -= cut;
 	RETRO_CUT(SEG_BLK_OTHER)
 	RETRO_CUT(SEG_BLK_DOWN)
@@ -328,14 +328,14 @@ __noinline u64 http_answered(struct conn *c, struct carrier *cr, struct http_run
 	}
 	id = c->queue[c->popped & (REQ_QUEUE - 1)];
 	c->popped++;
-	return req_end_mark(id, now, i < REQ_QUEUE ? x->status[i & (REQ_QUEUE - 1)] : 0, 0, &cr->unit,
-			    (u32)cur_pid_tgid(), true) ?
+	return req_end_mark(id, now, i < REQ_QUEUE ? x->status[i & (REQ_QUEUE - 1)] : 0, 0,
+			    &cr->unit, (u32)cur_pid_tgid(), true) ?
 		       id :
 		       0;
 }
 
-static __always_inline void on_client_write(struct conn *c, struct carrier *cr,
-					    struct call_data *d, u64 now)
+static __always_inline void on_client_write(struct conn *c, struct carrier *cr, struct call_data *d,
+					    u64 now)
 {
 	struct http_run *x;
 
@@ -486,7 +486,7 @@ static __always_inline void down_charge(struct conn *c, struct req_state *req, u
 	arrived = c->arrived_ns > c->sent_ns && c->arrived_ns < now ? c->arrived_ns : now;
 	if (!c->read_ns) {
 		u64 answer = c->answer_ns > c->sent_ns && c->answer_ns < arrived ? c->answer_ns :
-										    arrived;
+										   arrived;
 
 		c->read_answer_ns = answer;
 		c->charged = 1;
@@ -553,7 +553,8 @@ static __always_inline void down_handed_back(struct carrier *cr, const struct un
 		__sync_fetch_and_sub(&was->down_calls, 1);
 		__sync_fetch_and_sub(&was->down_wait_ns, at - c->sent_ns);
 		__sync_fetch_and_sub(&was->down_service_ns, c->read_answer_ns - c->sent_ns);
-		__sync_fetch_and_sub(&was->down_transfer_ns, c->read_arrived_ns - c->read_answer_ns);
+		__sync_fetch_and_sub(&was->down_transfer_ns,
+				     c->read_arrived_ns - c->read_answer_ns);
 	}
 	c->owner_req = b->req_id;
 	c->read_ns = 0;
