@@ -807,8 +807,12 @@ fuzz_target!(|data: &[u8]| {
     // in order.
     let mut whole = from_start;
     let mut next_seq = [0u32; 2];
-    // Streams the kernel side has a request of.
+    // No buffer of a call went by unseen so far.
+    let mut all_seen = true;
+    // Streams the kernel side has a request of; it ever had; it ended.
     let mut opened: HashSet<u32> = HashSet::new();
+    let mut ever_opened: HashSet<u32> = HashSet::new();
+    let mut ended: HashSet<u32> = HashSet::new();
     for call in &calls[first..] {
         let mut base = Vec::new();
         let mut len = Vec::new();
@@ -823,6 +827,7 @@ fuzz_target!(|data: &[u8]| {
             *base.last_mut().unwrap() = 0;
             // Of a header block, it is a part lost (counted, and not sent).
             whole[d] = false;
+            all_seen = false;
         }
         ctx.said.clear();
         ctx.dropped = false;
@@ -890,6 +895,7 @@ fuzz_target!(|data: &[u8]| {
                 }
                 Said::Stream(kind, _, sid) if kind == EV_OPEN => {
                     opened.insert(sid);
+                    ever_opened.insert(sid);
                 }
                 Said::Stream(kind, tx, sid) => {
                     if debug {
@@ -898,6 +904,7 @@ fuzz_target!(|data: &[u8]| {
                     if !opened.remove(&sid) {
                         continue;
                     }
+                    ended.insert(sid);
                     let Some(t) = truth.get(&sid) else {
                         continue;
                     };
@@ -906,11 +913,34 @@ fuzz_target!(|data: &[u8]| {
                 }
             }
         }
+        // Frames followed from the first byte, every byte seen, a call
+        // far from the steps the kernel side takes for one: nothing to lose.
+        if r == 2 && from_start[d] && all_seen {
+            panic!("side {d}: lost, followed from its first byte and every byte seen");
+        }
         if r == 2 {
             // Lost: every stream given up, and the tables with them.
             whole = [false; 2];
             from_start = [false; 2];
             opened.clear();
+        }
+    }
+    // All of the connection went by, every byte seen: a side followed from
+    // its first byte and never lost has every stream it carried. Every
+    // request opens on the client's side; every stream ends, on the client's
+    // (a reset) or the server's.
+    if all_seen && from_start[0] {
+        let mut sids: Vec<_> = truth.keys().copied().collect();
+        sids.sort_unstable();
+        for sid in sids {
+            if !ever_opened.contains(&sid) {
+                panic!(
+                    "stream {sid}: not made a request of, on a side followed from its first byte"
+                );
+            }
+            if from_start[1] && !ended.contains(&sid) {
+                panic!("stream {sid}: not ended, on a connection followed from its first byte");
+            }
         }
     }
 });
