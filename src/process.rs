@@ -49,20 +49,6 @@ impl ProcessNote {
         }
     }
 
-    /// A tokio process whose tasks were found to keep their HTTP/2 stream
-    /// id at `a` and `b` (`inbox::place_stream_ids`).
-    pub(super) fn stream_handlers(pid: u32, a: u16, b: u16) -> Self {
-        Self {
-            pid,
-            units: "task",
-            http2_handlers_followed: true,
-            note: Some(format!(
-                "stream handlers found (stream id at {a} and {b} in the task)"
-            )),
-            unsupported: Vec::new(),
-        }
-    }
-
     /// Say what blame does not know of the process, on stderr whatever the
     /// output: easy to miss among the records otherwise.
     pub(super) fn warn(&self) {
@@ -111,6 +97,7 @@ fn attach_probes(skel: &Skel, opt: &Opt, pid: u32, probes: &[Probe]) -> Result<V
             }
             ProbeAt::RsRequest => at(&progs.up_rs_request, false)?,
             ProbeAt::RsQueueFrame => at(&progs.up_rs_queue_frame, false)?,
+            ProbeAt::RsStreamOut => at(&progs.up_rs_stream_out, false)?,
             ProbeAt::TokioPoll => {
                 at(&progs.up_tokio_poll, false)?;
                 at(&progs.up_tokio_poll_ret, true)?;

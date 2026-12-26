@@ -14,7 +14,6 @@
 pub(crate) mod elf;
 pub(crate) mod go;
 pub mod omp;
-pub mod tasks;
 mod tokio;
 
 use std::path::Path;
@@ -107,6 +106,9 @@ pub enum ProbeAt {
     /// Rust h2: `Prioritize::queue_frame`, with every frame a stream sends,
     /// a response's headers and trailers among them.
     RsQueueFrame,
+    /// Rust h2: `OpaqueStreamRef::new`, with each stream h2 hands to the
+    /// server, right before the server spawns the stream's task.
+    RsStreamOut,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -26,9 +26,20 @@
  *   that serves the stream, which the stream's request is bound to
  *   (runtime/tokio_tasks.h): the binding gives the request and its
  *   connection, and the stream id in `stream` has to be that request's.
- *   A task that is not bound (spawned before blame knew where such tasks
- *   keep their stream id: runtime/tasks.rs) gives nothing, as it gives no
- *   time to its request either.
+ *   A task that is not bound (its stream was handed out before blame
+ *   attached) gives nothing, as it gives no time to its request either.
+ * - OpaqueStreamRef::new(inner, stream: &mut store::Ptr) makes the
+ *   reference to a stream that h2 hands out. A server is handed each
+ *   stream once, when it accepts it, in the task that reads the
+ *   connection, and hyper spawns the stream's task right then
+ *   (runtime/tokio_tasks.h: up_tokio_spawn): the stream is kept for that
+ *   (cr->h2_out_sid). A request h2 refused (malformed) is never handed
+ *   out. It is called from several places and a function of its own in
+ *   every build measured; `stream` is its second argument, or its third
+ *   where the build gave it another calling convention (fat LTO): told
+ *   per call by which of the two points to a store::Ptr, whose first
+ *   word is a pointer (the other argument is a counted reference, whose
+ *   first word is its count).
  *
  * Pseudo.path is an Option<BytesStr> (None: the vtable word is 0). A
  * HeaderMap keeps its fields in a Vec of buckets; each bucket holds the
@@ -213,6 +224,39 @@ int up_rs_request(struct pt_regs *ctx)
 	rs_path(c_arg(ctx, at), e);
 	bpf_ringbuf_submit(e, 0);
 	bump(EVENTS_PRODUCED);
+	return 0;
+}
+
+/* The id of the stream a `store::Ptr` at `ptr` names; 0 if that is not one. */
+static __always_inline u32 rs_ptr_sid(u64 ptr)
+{
+	u64 store;
+
+	u32 sid = 0;
+
+	/* The store it is in comes first: a pointer. */
+	if (bpf_probe_read_user(&store, sizeof(store), (void *)ptr) || store < 65536 || (store & 7))
+		return 0;
+	bpf_probe_read_user(&sid, sizeof(sid), (void *)(ptr + RS_PTR_STREAM_ID));
+	/* A server is handed the streams its client opened. */
+	return sid & 1 ? sid : 0;
+}
+
+SEC("uprobe")
+int up_rs_stream_out(struct pt_regs *ctx)
+{
+	struct carrier *cr = carrier_of_current(false);
+	u32 sid;
+
+	/* Only in a task that reads a connection: handlers take references to their own stream. */
+	if (!cr || cr->unit.kind != UNIT_TOKIO_TASK || !bpf_map_lookup_elem(&UNIT_READS, &cr->unit))
+		return 0;
+	sid = rs_ptr_sid(c_arg(ctx, 1));
+	if (!sid)
+		sid = rs_ptr_sid(c_arg(ctx, 2));
+	if (!sid)
+		bump(GRPC_HANDOFF_UNMATCHED);
+	cr->h2_out_sid = sid;
 	return 0;
 }
 

@@ -1,18 +1,12 @@
-//! What the ring buffer brings in, kept for the main loop; and finding
-//! where tokio tasks keep their HTTP/2 stream id, from samples of them.
+//! What the ring buffer brings in, kept for the main loop.
 
 use crate::wire::{
-    CgroupMkdirEvent, ConnClosedEvent, Counter, EVENT_VERSION, EventHeader, EventKind, H2Fields,
-    H2Headers, RequestEvent, TaskSampleEvent,
+    CgroupMkdirEvent, ConnClosedEvent, EVENT_VERSION, EventHeader, EventKind, H2Fields, H2Headers,
+    RequestEvent,
 };
-use libbpf_rs::{MapCore, MapFlags};
 
-use super::{methods::Methods, process::ProcessNote};
-use crate::{
-    bpf::{Skel, percpu_u64_sum},
-    proto::h2meta::{H2Meta, Meta},
-    runtime::tasks::{Calibrator, Found},
-};
+use super::methods::Methods;
+use crate::proto::h2meta::{H2Meta, Meta};
 
 /// A slow request kept for the end of the run, ordered by how long it took
 /// (shortest first out of the heap), then by which came first.
@@ -57,14 +51,6 @@ pub(super) struct Inbox {
     pub(super) listed: u64,
     /// With `--list N`: the N slowest so far, to be listed at the end.
     pub(super) slowest: std::collections::BinaryHeap<Slowest>,
-    /// New tasks to look at, with the values in them that were streams the
-    /// client had opened when the task's record came in.
-    pub(super) samples: Vec<(TaskSampleEvent, Vec<u32>)>,
-    pub(super) calibrator: Calibrator,
-    /// Records the ring buffer had dropped when samples were last looked at,
-    /// and how many more batches of samples to set aside because of drops.
-    pub(super) ring_lost: u64,
-    pub(super) samples_unsure: u8,
     /// Records that are not a known event of this build's version.
     pub(super) rejected: u64,
 }
@@ -94,91 +80,8 @@ pub(super) fn receive(inbox: &mut Inbox, record: &[u8]) {
             Some(event) => inbox.meta.on_fields(event),
             None => inbox.rejected += 1,
         },
-        Some(EventKind::TaskSample) => match TaskSampleEvent::parse(record) {
-            // Which values are open streams is asked now, in the order the
-            // records were written: by the end of the batch the connection
-            // may have opened so many streams since that this one's opening
-            // is no longer remembered.
-            Some(event) => {
-                let open = event
-                    .mem
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|word| u32::from_ne_bytes(*word))
-                    .filter(|&value| value & 1 == 1 && inbox.meta.opened(event.conn, value))
-                    .collect();
-                inbox.samples.push((*event, open));
-            }
-            None => inbox.rejected += 1,
-        },
         None => inbox.rejected += 1,
     }
-}
-
-/// Tell the kernel side where tasks of a kind keep their stream id, once
-/// enough new tasks have been looked at to know (or to know they do not).
-/// The processes it was found for, for the user.
-pub(super) fn place_stream_ids(inbox: &mut Inbox, skel: &Skel) -> Vec<ProcessNote> {
-    let mut notes = Vec::new();
-    let Inbox {
-        samples,
-        calibrator,
-        ring_lost,
-        samples_unsure,
-        ..
-    } = inbox;
-    if samples.is_empty() {
-        return notes;
-    }
-    // A sample rules a place out when the id there is not a stream the
-    // client opened, which is known from the header events. If records were
-    // dropped, the opening of a stream may be among them, and the right
-    // place would be ruled out for good. The kernel side keeps sending
-    // samples until there is a verdict, so those of this batch and of the
-    // next (where a stream whose opening was dropped may still turn up) are
-    // set aside.
-    if let Ok(lost) = percpu_u64_sum(&skel.maps.COUNTERS, Counter::RingbufFull as u32)
-        && lost > *ring_lost
-    {
-        *ring_lost = lost;
-        *samples_unsure = 2;
-    }
-    if *samples_unsure > 0 {
-        *samples_unsure -= 1;
-        samples.clear();
-        return notes;
-    }
-    for (event, open) in samples.drain(..) {
-        let Some(found) = calibrator.sample(&event, |_, sid| open.contains(&sid)) else {
-            continue;
-        };
-        let (a, b) = match found {
-            Found::At(a, b) => (a, b),
-            // The kernel side's "looked for and not found".
-            Found::Nowhere => (u16::MAX, u16::MAX),
-        };
-        let mut key = [0u8; 16];
-        key[..8].copy_from_slice(&event.vtable.to_ne_bytes());
-        key[8..12].copy_from_slice(&event.hdr.pid.to_ne_bytes());
-        let mut value = [0u8; 4];
-        value[..2].copy_from_slice(&a.to_ne_bytes());
-        value[2..].copy_from_slice(&b.to_ne_bytes());
-        match skel
-            .maps
-            .TASK_STREAM_OFF
-            .update(&key, &value, MapFlags::ANY)
-        {
-            Ok(()) => match found {
-                Found::At(a, b) => {
-                    notes.push(ProcessNote::stream_handlers(event.hdr.pid, a, b));
-                }
-                Found::Nowhere => {}
-            },
-            Err(err) => eprintln!("blame: pid {}: {err:#}", event.hdr.pid),
-        }
-    }
-    notes
 }
 
 #[cfg(test)]

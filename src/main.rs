@@ -56,7 +56,7 @@ use crate::{
 };
 
 use attach::attach;
-use inbox::{Inbox, Slowest, place_stream_ids, receive};
+use inbox::{Inbox, Slowest, receive};
 use output::{Output, Request, RunEnd, Start, Summary};
 use process::{
     ProcessNote, follow_openmp_functions, inspect_new_processes, raise_open_files_limit,
@@ -456,7 +456,6 @@ fn take_requests(
     out: &mut dyn Output,
 ) {
     let mut inbox = inbox.borrow_mut();
-    tell(out, &place_stream_ids(&mut inbox, skel));
     let Inbox {
         cgroups,
         requests,

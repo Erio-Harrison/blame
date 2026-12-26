@@ -20,14 +20,11 @@
 #define REQ_LINE_LEN 64
 /* Bytes of an HTTP/2 header block carried by one event. */
 #define H2_HDR_CHUNK 256
-/* Bytes of a new task looked at to find which stream it serves. */
-#define TASK_SAMPLE_LEN 512
 
 enum event_kind {
 	EVENT_CGROUP_MKDIR = 2,
 	EVENT_REQUEST = 3,
 	EVENT_H2_HEADERS = 4,
-	EVENT_TASK_SAMPLE = 5,
 	EVENT_H2_FIELDS = 6,
 	EVENT_CONN_CLOSED = 7,
 };
@@ -506,20 +503,6 @@ struct h2_headers_event {
 	u8 data[H2_HDR_CHUNK];
 };
 
-/*
- * The start of a task a connection's task has just spawned, for user space
- * to find where the task keeps its stream id (see runtime/tokio_tasks.h).
- */
-struct task_sample_event {
-	struct event_header hdr;
-	u64 conn;
-	u64 parent;
-	u64 child;
-	/* What kind of task: the address of its vtable. */
-	u64 vtable;
-	u8 mem[TASK_SAMPLE_LEN];
-};
-
 /* h2_fields_event.what */
 #define H2F_REQUEST 1
 #define H2F_RESPONSE 2
@@ -796,7 +779,5 @@ ASSERT_OFFSET(struct conn_closed_event, conn, 40);
 ASSERT_LAYOUT(struct h2_fields_event, 208);
 ASSERT_OFFSET(struct h2_fields_event, trace, 64);
 ASSERT_OFFSET(struct h2_fields_event, path, 96);
-ASSERT_LAYOUT(struct task_sample_event, 584);
-ASSERT_OFFSET(struct task_sample_event, mem, 72);
 
 #endif

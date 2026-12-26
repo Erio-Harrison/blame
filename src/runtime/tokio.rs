@@ -501,6 +501,32 @@ fn is_queue_frame(name: &[u8]) -> bool {
         )
 }
 
+/// h2's `OpaqueStreamRef::new`, which makes the reference to each stream h2
+/// hands out, in either mangling.
+fn is_stream_out(name: &[u8]) -> bool {
+    let name = without_llvm_suffix(name);
+    (name.starts_with(b"_RNvM")
+        && find(name, b"2h25proto7streams7streamsNtB").is_some()
+        && name.ends_with(b"15OpaqueStreamRef3new"))
+        || legacy_exact(
+            name,
+            b"_ZN2h25proto7streams7streams15OpaqueStreamRef3new17h",
+        )
+}
+
+/// The probe that says which stream the task a connection spawns next is
+/// for; none if the build has no such function.
+fn stream_out_probes(elf: &Elf) -> Vec<Probe> {
+    elf.functions_where(is_stream_out)
+        .into_iter()
+        .filter_map(|addr| elf.file_offset(addr))
+        .map(|offset| Probe {
+            at: ProbeAt::RsStreamOut,
+            offset,
+        })
+        .collect()
+}
+
 /// The probes that read decoded headers, and where the entries are in a
 /// header map; the note says what was done and why not.
 fn header_probes(elf: &Elf) -> (Vec<Probe>, Option<(u16, u16)>, String) {
@@ -625,7 +651,17 @@ pub(super) fn inspect(elf: &Elf) -> Option<Inspected> {
             let mut headers_note = String::new();
             let mut unsupported = Vec::new();
             let mut cfg_with_headers = cfg;
+            let mut handlers = false;
             if h2 && !probes.is_empty() {
+                let stream_out = stream_out_probes(elf);
+                handlers = !stream_out.is_empty();
+                probes.extend(stream_out);
+                if !handlers {
+                    unsupported.push(
+                        "h2's function that hands a stream to the server is not in this build (inlined, or no symbols): HTTP/2 calls of this process have no handler and no time"
+                            .to_string(),
+                    );
+                }
                 let (header, entries, note) = header_probes(elf);
                 probes.extend(header);
                 if let Some((ptr, len)) = entries {
@@ -709,8 +745,10 @@ pub(super) fn inspect(elf: &Elf) -> Option<Inspected> {
                         "; spawned tasks followed{blocking_note} (the multi-thread runtime's spawn has no function of its own in this build: if it was merged with the current-thread one its spawns are seen, if inlined they are not)"
                     )
                 };
-                let h2_note = if h2 {
+                let h2_note = if handlers {
                     format!("; HTTP/2 handlers followed{headers_note}")
+                } else if h2 {
+                    format!("; HTTP/2 handlers not followed{headers_note}")
                 } else {
                     String::new()
                 };
@@ -734,7 +772,7 @@ pub(super) fn inspect(elf: &Elf) -> Option<Inspected> {
                     go_wait_kinds: Vec::new(),
                     go_park_base: 0,
                     go_sema_callers: Vec::new(),
-                    http2_handlers: h2,
+                    http2_handlers: handlers,
                     unsupported,
                 }
             }
@@ -962,5 +1000,27 @@ mod tests {
         assert_eq!(tokio_version(image), Some((52, "1.52.1".to_string())));
         assert_eq!(tokio_version(b"/tokio-1.x/src/"), None);
         assert_eq!(tokio_version(b"nothing here"), None);
+    }
+    #[test]
+    fn the_function_that_hands_a_stream_out_is_told_by_name() {
+        assert!(is_stream_out(
+            b"_RNvMs7_NtNtNtCs3qDEvan1Rmb_2h25proto7streams7streamsNtB5_15OpaqueStreamRef3new"
+        ));
+        assert!(is_stream_out(
+            b"_RNvMs7_NtNtNtCsipMywyYNhsu_2h25proto7streams7streamsNtB5_15OpaqueStreamRef3new.llvm.1234"
+        ));
+        assert!(is_stream_out(
+            b"_ZN2h25proto7streams7streams15OpaqueStreamRef3new17h0123456789abcdefE"
+        ));
+        // Other functions of the type, and the same name elsewhere.
+        assert!(!is_stream_out(
+            b"_RNvMs7_NtNtNtCs3qDEvan1Rmb_2h25proto7streams7streamsNtB5_15OpaqueStreamRef9stream_id"
+        ));
+        assert!(!is_stream_out(
+            b"_ZN2h25proto7streams7streams15OpaqueStreamRef3new28_$u7b$$u7b$closure$u7d$$u7d$17h0123456789abcdefE"
+        ));
+        assert!(!is_stream_out(
+            b"_RNvMs7_NtNtNtCs3qDEvan1Rmb_2h25proto7streams5storeNtB5_3Ptr3new"
+        ));
     }
 }

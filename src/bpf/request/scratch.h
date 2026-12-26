@@ -56,12 +56,4 @@ struct {
 	__type(value, struct call_data);
 } REQ_SCRATCH_CALL SEC(".maps");
 
-/* Per-CPU scratch for a task sample (too large for the stack). */
-struct {
-	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
-	__uint(max_entries, 1);
-	__type(key, u32);
-	__type(value, struct task_sample_event);
-} REQ_SCRATCH_TASK SEC(".maps");
-
 #endif

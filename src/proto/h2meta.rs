@@ -26,7 +26,7 @@
 //! it is closed.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque},
     rc::Rc,
 };
 
@@ -47,8 +47,6 @@ const FLAG_PRIORITY: u8 = 0x20;
 const TABLE_MAX: usize = 1 << 20;
 /// Streams kept per connection whose end was never seen (reset streams).
 const STREAMS_PER_CONN: usize = 4096;
-/// Stream ids remembered per connection as opened.
-const OPENED_PER_CONN: usize = 4096;
 /// Finished streams kept until their request is shown, or pushed out.
 const FINISHED_MAX: usize = 16384;
 /// Streams whose fields were read in the process and not yet shown.
@@ -186,7 +184,6 @@ struct Conn {
     rx: Dir,
     tx: Dir,
     streams: BTreeMap<u32, Meta>,
-    opened: BTreeSet<u32>,
     used: u64,
 }
 
@@ -276,7 +273,6 @@ impl H2Meta {
             rx: Dir::new(false),
             tx: Dir::new(false),
             streams: BTreeMap::new(),
-            opened: BTreeSet::new(),
             used: 0,
         });
         conn.used = self.clock;
@@ -290,7 +286,6 @@ impl H2Meta {
             // that the table gave was lost with it).
             if !tx {
                 conn.streams.clear();
-                conn.opened.clear();
             }
             let dir = if tx { &mut conn.tx } else { &mut conn.rx };
             *dir = Dir::new(head.bits & H2H_FROM_START != 0);
@@ -302,12 +297,6 @@ impl H2Meta {
         }
         dir.next_seq = head.seq.wrapping_add(1);
         let starts_frame = head.bits & H2H_FRAME_START != 0;
-        if !tx && starts_frame && head.frame_type == FRAME_HEADERS {
-            conn.opened.insert(head.sid);
-            if conn.opened.len() > OPENED_PER_CONN {
-                conn.opened.pop_first();
-            }
-        }
         if head.bits & H2H_PICKED_UP != 0 {
             // Of the call the direction got in step at by the look of its
             // bytes, which may be a body's (frames sent as data): a block
@@ -552,13 +541,6 @@ impl H2Meta {
         }
         meta
     }
-
-    /// Whether the client opened this stream on this connection.
-    pub fn opened(&self, conn: u64, sid: u32) -> bool {
-        self.conns
-            .get(&conn)
-            .is_some_and(|conn| conn.opened.contains(&sid))
-    }
 }
 
 #[cfg(test)]
@@ -629,7 +611,6 @@ mod tests {
                 ),
                 b,
             );
-            assert!(meta.opened(7, sid));
         }
         let trailers = server.encode(vec![(&b"grpc-status"[..], &b"5"[..])]);
         meta.on_headers(
@@ -1069,7 +1050,6 @@ mod tests {
         assert_eq!(next.len(), 1);
         meta.on_headers(&head(2, 2, 5, false, FLAG_END_HEADERS, WHOLE, 0), &next);
         assert_eq!(meta.take(2, 5), Some(Meta::default()));
-        assert!(meta.opened(2, 5));
     }
 
     #[test]

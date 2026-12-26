@@ -27,7 +27,6 @@ pub enum EventKind {
     CgroupMkdir = 2,
     Request = 3,
     H2Headers = 4,
-    TaskSample = 5,
     H2Fields = 6,
     ConnClosed = 7,
 }
@@ -38,7 +37,6 @@ impl EventKind {
             2 => Some(Self::CgroupMkdir),
             3 => Some(Self::Request),
             4 => Some(Self::H2Headers),
-            5 => Some(Self::TaskSample),
             6 => Some(Self::H2Fields),
             7 => Some(Self::ConnClosed),
             _ => None,
@@ -515,9 +513,6 @@ impl Woken {
     }
 }
 
-/// Bytes of a new task looked at to find which stream it serves.
-pub const TASK_SAMPLE_LEN: usize = 512;
-
 /// [`H2Headers::bits`]: the first bytes of the frame's payload.
 pub const H2H_FRAME_START: u8 = 1;
 /// [`H2Headers::bits`]: the direction was followed from its first byte, so
@@ -593,20 +588,6 @@ pub struct H2Fields {
 pub struct ConnClosedEvent {
     pub hdr: EventHeader,
     pub conn: u64,
-}
-
-/// The start of a task that a connection's task has just spawned, for the
-/// agent to find where such tasks keep their stream id.
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct TaskSampleEvent {
-    pub hdr: EventHeader,
-    pub conn: u64,
-    pub parent: u64,
-    pub child: u64,
-    /// What kind of task: the address of its vtable.
-    pub vtable: u64,
-    pub mem: [u8; TASK_SAMPLE_LEN],
 }
 
 /// Index into the per-CPU counter array shared by all programs.
@@ -1005,13 +986,11 @@ const _: () = {
     assert!(offset_of!(RequestEvent, helpers) == 344);
     assert!(offset_of!(RequestEvent, conn) == 280);
     assert!(size_of::<H2Headers>() == 64);
-    assert!(size_of::<TaskSampleEvent>() == 584);
     assert!(size_of::<ConnClosedEvent>() == 48);
     assert!(offset_of!(ConnClosedEvent, conn) == 40);
     assert!(size_of::<H2Fields>() == 208);
     assert!(offset_of!(H2Fields, trace) == 64);
     assert!(offset_of!(H2Fields, path) == 96);
-    assert!(offset_of!(TaskSampleEvent, mem) == 72);
     assert!(offset_of!(RequestEvent, req_id) == 40);
     assert!(offset_of!(RequestEvent, first_unit) == 64);
     assert!(offset_of!(RequestEvent, cpu_ns) == 96);
@@ -1137,12 +1116,6 @@ impl H2Headers {
         let head: &Self = parse_prefix(buf)?;
         let data = buf.get(size_of::<Self>()..size_of::<Self>() + head.len as usize)?;
         Some((head, data))
-    }
-}
-
-impl TaskSampleEvent {
-    pub fn parse(buf: &[u8]) -> Option<&Self> {
-        parse_prefix(buf)
     }
 }
 

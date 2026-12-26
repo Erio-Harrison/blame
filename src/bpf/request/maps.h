@@ -277,11 +277,7 @@ struct req_state {
 	u8 flags;
 	/* Over with its handler still waiting for its helpers (core.h: req_handler_settle). */
 	u8 handler_waiting;
-	/*
-	 * Its handler was told after it had begun (tokio_tasks.h: task_place):
-	 * when it first ran for it is not known.
-	 */
-	u8 handler_late;
+	u8 _pad[1];
 	/* HTTP/2: the stream. */
 	u32 stream_id;
 	u32 _pad2;
@@ -677,7 +673,12 @@ struct carrier {
 	/* The socket was full: they wait for a write, whatever the thread's next socket call is. */
 	u8 rs_tx_wait;
 	u8 rs_tx_res_arg;
-	u8 _pad6[4];
+	/*
+	 * tokio: the stream h2 last handed to the server in the poll the thread
+	 * is in (runtime/rust_h2.h: up_rs_stream_out); 0: none. The task that
+	 * poll spawns next serves it.
+	 */
+	u32 h2_out_sid;
 	u64 rs_tx_want;
 	u64 rs_tx_res;
 	struct rs_parked rs_tx_p;
