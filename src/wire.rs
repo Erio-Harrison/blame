@@ -10,7 +10,7 @@
 ///
 /// The agent rejects records carrying a version it does not know rather than
 /// reinterpreting their bytes. Bump this on any layout change.
-pub const EVENT_VERSION: u16 = 8;
+pub const EVENT_VERSION: u16 = 9;
 
 /// Bytes reserved for a cgroup path. Longer paths are truncated and counted in
 /// [`Counter::CgroupPathTruncated`].
@@ -24,21 +24,21 @@ pub const REQ_LINE_LEN: usize = 64;
 #[repr(u16)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EventKind {
-    CgroupMkdir = 2,
-    Request = 3,
-    H2Headers = 4,
-    H2Fields = 6,
-    ConnClosed = 7,
+    CgroupMkdir = 1,
+    Request = 2,
+    H2Headers = 3,
+    H2Fields = 4,
+    ConnClosed = 5,
 }
 
 impl EventKind {
     pub const fn from_raw(raw: u16) -> Option<Self> {
         match raw {
-            2 => Some(Self::CgroupMkdir),
-            3 => Some(Self::Request),
-            4 => Some(Self::H2Headers),
-            6 => Some(Self::H2Fields),
-            7 => Some(Self::ConnClosed),
+            1 => Some(Self::CgroupMkdir),
+            2 => Some(Self::Request),
+            3 => Some(Self::H2Headers),
+            4 => Some(Self::H2Fields),
+            5 => Some(Self::ConnClosed),
             _ => None,
         }
     }

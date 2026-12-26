@@ -8,7 +8,7 @@
 #ifndef BLAME_H
 #define BLAME_H
 
-#define EVENT_VERSION 8
+#define EVENT_VERSION 9
 #define CGROUP_PATH_LEN 512
 /*
  * Run-queue histogram: 0-3 us one bucket each, then 4 linear buckets per power
@@ -22,11 +22,11 @@
 #define H2_HDR_CHUNK 256
 
 enum event_kind {
-	EVENT_CGROUP_MKDIR = 2,
-	EVENT_REQUEST = 3,
-	EVENT_H2_HEADERS = 4,
-	EVENT_H2_FIELDS = 6,
-	EVENT_CONN_CLOSED = 7,
+	EVENT_CGROUP_MKDIR = 1,
+	EVENT_REQUEST = 2,
+	EVENT_H2_HEADERS = 3,
+	EVENT_H2_FIELDS = 4,
+	EVENT_CONN_CLOSED = 5,
 };
 
 struct event_header {
