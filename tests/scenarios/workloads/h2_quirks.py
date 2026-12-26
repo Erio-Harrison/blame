@@ -8,6 +8,7 @@
     h2_quirks.py decoy PORT SECONDS
     h2_quirks.py orphan PORT SECONDS
     h2_quirks.py hpack PORT
+    h2_quirks.py poison PORT
 
 Neither side uses an HTTP/2 library or compresses headers (but `hpack`,
 below): both only care about frames. The server is the process `blame`
@@ -66,6 +67,13 @@ CONTINUATION after an empty HEADERS frame and stream 3's in a HEADERS frame
 before an empty CONTINUATION, both added to the table; then pairs of streams
 that name them by the table only, `/b/Two` (the newest) and `/a/One`; all
 answered `valid`.
+
+`poison` puts `/a/One` in the table with stream 1's request, and waits, to
+be attached to, for SIGUSR1. Then stream 1's body, read alone: a HEADERS
+frame of stream 1 whose block adds `/decoy/Wrong` to a table, the one of no
+encoder; stream 1 is reset. Stream 3 adds `/b/Two`; stream 5 names the entry
+before it, `/a/One`, by the table; then pairs that add `/b/Two` and name it.
+All answered `valid`.
 """
 import heapq
 import select
@@ -472,6 +480,57 @@ def hpack(port, pairs=60):
     print(f"h2 opened={(sid - 1) // 2}")
 
 
+def poison(port, pairs=60):
+    """A body that is frames where the agent picks the connection up."""
+    import signal
+
+    go = []
+    signal.signal(signal.SIGUSR1, lambda *_: go.append(1))
+
+    def literal(path):
+        # :method GET, :scheme http, :path added to the table.
+        return b"\x82\x86\x44" + bytes([len(path)]) + path
+
+    sock = socket.create_connection((HOST, port))
+    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    sock.sendall(PREFACE + frame(SETTINGS, 0, 0) + frame(HEADERS, END_HEADERS, 1, literal(b"/a/One")))
+    while not go:
+        time.sleep(0.05)
+    inner = frame(HEADERS, END_HEADERS | END_STREAM, 1, literal(b"/decoy/Wrong"))
+    sock.sendall(frame(DATA, 0, 1, inner)[:9])
+    time.sleep(0.05)
+    sock.sendall(inner)
+    time.sleep(0.05)
+    sock.sendall(frame(RST, 0, 1, b"\0\0\0\x08"))
+    time.sleep(0.05)
+    sock.sendall(
+        frame(HEADERS, END_HEADERS, 3, literal(b"/b/Two"))
+        + frame(DATA, END_STREAM, 3, b"0,valid")
+        + frame(HEADERS, END_HEADERS, 5, b"\x82\x86\xbf")
+        + frame(DATA, END_STREAM, 5, b"0,valid")
+    )
+    sock.setblocking(False)
+    sid = 7
+    for _ in range(pairs):
+        sock.setblocking(True)
+        sock.sendall(
+            frame(HEADERS, END_HEADERS, sid, literal(b"/b/Two"))
+            + frame(DATA, END_STREAM, sid, b"0,valid")
+            + frame(HEADERS, END_HEADERS, sid + 2, b"\x82\x86\xbe")
+            + frame(DATA, END_STREAM, sid + 2, b"0,valid")
+        )
+        sock.setblocking(False)
+        try:
+            while sock.recv(65536):
+                pass
+        except BlockingIOError:
+            pass
+        sid += 4
+        time.sleep(0.002)
+    time.sleep(0.2)
+    print(f"h2 opened={(sid - 1) // 2}")
+
+
 if __name__ == "__main__":
     if sys.argv[1] == "serve":
         import signal
@@ -482,6 +541,8 @@ if __name__ == "__main__":
         steady(int(sys.argv[2]), float(sys.argv[3]))
     elif sys.argv[1] == "hpack":
         hpack(int(sys.argv[2]))
+    elif sys.argv[1] == "poison":
+        poison(int(sys.argv[2]))
     elif sys.argv[1] in ("decoy", "orphan"):
         decoy(int(sys.argv[2]), float(sys.argv[3]), orphan=sys.argv[1] == "orphan")
     else:

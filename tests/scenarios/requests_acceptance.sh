@@ -1728,6 +1728,44 @@ PY
         || bad "header blocks with an empty first or last frame: $n streams, $right named rightly, $wrong wrongly"
 }
 
+# Picked up at a body that is frames, read alone: the connection gets in
+# step there (nothing tells it from frames), and the block in it is not
+# believed: it names no stream, and what it adds to a table is not taken
+# for the connection's. (It was: stream 1 was named by it, and so was
+# stream 5, by the entry the real table has /a/One at.)
+spawn python3 "$WORKLOADS/h2_quirks.py" serve "$PORT" "$WORK/h2_poison.srv"
+SERVER_PID="${_TRACKED[-1]}"
+sleep 0.5
+python3 "$WORKLOADS/h2_quirks.py" poison "$PORT" >/dev/null &
+decoy=$!
+start_agent "$WORK/h2_poison.log" --pid "$SERVER_PID" && {
+    sleep 0.5
+    kill -USR1 "$decoy"
+    wait "$decoy"
+    stop_agent
+    stop_servers
+    read -r n right wrong <<<"$(python3 - "$WORK/h2_poison.log" <<'PY'
+import sys
+n = right = wrong = 0
+for line in open(sys.argv[1], errors="replace"):
+    if not line.startswith("req "):
+        continue
+    f = dict(p.split("=", 1) for p in line.split() if "=" in p and not p.startswith("line="))
+    sid = int(f["stream"])
+    want = "/a/One" if sid in (1, 5) else "/b/Two"
+    n += 1
+    right += f["path"] == "GET?" + want
+    wrong += f["path"] not in ("-", "GET?" + want)
+print(n, right, wrong)
+PY
+)"
+    (( n >= 120 && wrong == 0 && right >= n - 2 )) \
+        && ok "picked up at a body that is frames: its block names nothing, the table is not filled by it ($right of $n named, none wrongly)" \
+        || bad "picked up at a body that is frames: $n streams, $right named rightly, $wrong wrongly"
+}
+kill "$decoy" 2>/dev/null
+wait "$decoy" 2>/dev/null
+
 # The table for people.
 spawn python3 "$WORKLOADS/h2_quirks.py" serve "$PORT" "$WORK/h2_text.srv"
 SERVER_PID="${_TRACKED[-1]}"
