@@ -306,8 +306,14 @@ static __always_inline void http_headers_done(struct http_run *x)
 			http_reset(h);
 			return;
 		}
+		/*
+		 * Only the first REQ_QUEUE responses of a call can answer queued
+		 * requests, HEADs among them; those after answer requests left
+		 * out, which are never HEADs (http_queue_starts).
+		 */
 		if (h->status == 204 || h->status == 304 ||
-		    ((x->head_mask >> (x->ndone & (REQ_QUEUE - 1))) & 1)) {
+		    (x->ndone < REQ_QUEUE &&
+		     ((x->head_mask >> (x->ndone & (REQ_QUEUE - 1))) & 1))) {
 			http_message_done(x);
 			return;
 		}
