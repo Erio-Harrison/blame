@@ -663,14 +663,19 @@ struct carrier {
 	 * write. rs_tx_d: the same as the write's data will be given to the
 	 * protocol code, made up once rustls has said how much it took of what
 	 * it was offered (rs_tx_shape); until then rs_tx_n more buffers of
-	 * rs_tx_want bytes are on offer behind them (want 0 = none).
+	 * rs_tx_want bytes are on offer behind them (want 0 = none), and how
+	 * many of them it took is to be read at rs_tx_res where the call returns
+	 * (0: from what it returns in a register), which the call was given as
+	 * an argument (rs_tx_res_arg) or in the register for that.
 	 */
 	u8 rs_tx;
 	u8 rs_tx_n;
 	/* The socket was full: they wait for a write, whatever the thread's next socket call is. */
 	u8 rs_tx_wait;
-	u8 _pad6[5];
+	u8 rs_tx_res_arg;
+	u8 _pad6[4];
 	u64 rs_tx_want;
+	u64 rs_tx_res;
 	struct rs_parked rs_tx_p;
 	struct call_data rs_tx_d;
 	struct unit_key rs_tx_unit;

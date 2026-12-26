@@ -760,10 +760,15 @@ pub enum Counter {
     /// lasted: what could only be from before the request was left out, the
     /// waits first, and what the request is given may not be what was its.
     ReqRetroClipped = 45,
+    /// Calls of a TLS library's function whose plaintext, or how much of it
+    /// the library took, was not at any place it is known to be given at:
+    /// their bytes are not looked at, and the requests and responses they
+    /// carry are not seen.
+    TlsCallUnread = 46,
 }
 
 /// Number of slots in the counter array.
-pub const COUNTER_MAX: u32 = 46;
+pub const COUNTER_MAX: u32 = 47;
 
 impl Counter {
     pub const ALL: [Self; COUNTER_MAX as usize] = [
@@ -813,6 +818,7 @@ impl Counter {
         Self::TimerLate,
         Self::TimerLateNs,
         Self::ReqRetroClipped,
+        Self::TlsCallUnread,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -863,6 +869,7 @@ impl Counter {
             Self::TimerLate => "timer_late",
             Self::TimerLateNs => "timer_late_ns",
             Self::ReqRetroClipped => "req_retro_clipped",
+            Self::TlsCallUnread => "tls_call_unread",
         }
     }
 
@@ -916,7 +923,8 @@ impl Counter {
             | Self::H2cUnsynced
             | Self::H2cUnplaced
             | Self::WaitStackFailed
-            | Self::ReqRetroClipped => true,
+            | Self::ReqRetroClipped
+            | Self::TlsCallUnread => true,
         }
     }
 }

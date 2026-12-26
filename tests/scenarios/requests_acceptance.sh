@@ -1465,8 +1465,26 @@ if [[ -n "$HAVE_TLS" ]]; then
                 && ok "tokio-tls: the server's rustls is read" \
                 || bad "tokio-tls: $(grep "^blame: pid $SERVER_PID" "$WORK/r_tokio-tls.log")"
             rt_attributed tokio-tls
-            expect_no_loss tokio-tls "$WORK/r_tokio-tls.log" tls_no_socket tls_unread
+            expect_no_loss tokio-tls "$WORK/r_tokio-tls.log" tls_no_socket tls_unread tls_call_unread
         }
+        # rustls gives what it sends, and says how much it took, in other
+        # places from one build to the next: an older rustls, which returns
+        # the count in a register, and one built for size, which is told
+        # where to put its result in a register of its own.
+        for build in old small; do
+            ttr_build() { cargo build --release --quiet "$@" --manifest-path "$SCN_DIR/../tools/tokio_truth_rustls/$build/Cargo.toml" --target-dir "$TT_TARGET-tls-$build"; }
+            if { ttr_build --offline 2>/dev/null || ttr_build; }; then
+                rt_run "tokio-tls-$build" "$TT_TARGET-tls-$build/release/tokio_truth" 8 2000 "$RT_PATHS" && {
+                    grep -q "^blame: pid $SERVER_PID: .*TLS read from rustls" "$WORK/r_tokio-tls-$build.log" \
+                        && ok "tokio-tls-$build: the server's rustls is read" \
+                        || bad "tokio-tls-$build: $(grep "^blame: pid $SERVER_PID" "$WORK/r_tokio-tls-$build.log")"
+                    rt_attributed "tokio-tls-$build"
+                    expect_no_loss "tokio-tls-$build" "$WORK/r_tokio-tls-$build.log" tls_no_socket tls_unread tls_call_unread req_aborted
+                }
+            else
+                bad "tokio-tls-$build: the test server did not build"
+            fi
+        done
         rt_run tokio-tls-busy "$TT_TARGET-tls/release/tokio_truth" 32 0 "$RT_PATHS" && rt_attributed tokio-tls-busy
         # rustls is handed lists of many buffers (the head in twelve, in
         # forty), and more than it takes at once: its buffer of records
@@ -1480,7 +1498,7 @@ if [[ -n "$HAVE_TLS" ]]; then
             ge "$(val paired_pct)" "$PAIRED_PCT_MIN" \
                 && ok "tokio-tls-big: starts and ends match the server's ($(val paired_pct)%)" \
                 || bad "tokio-tls-big: paired $(val paired_pct)%, spurious $(val spurious)"
-            expect_no_loss tokio-tls-big "$WORK/r_tokio-tls-big.log" tls_no_socket req_parse_desync req_aborted
+            expect_no_loss tokio-tls-big "$WORK/r_tokio-tls-big.log" tls_no_socket tls_call_unread req_parse_desync req_aborted
         }
         # A connection's first request has waited since its own bytes came,
         # not since the handshake's: thirty connections of one request each.
@@ -1531,7 +1549,7 @@ if [[ -n "$HAVE_TLS" ]]; then
                 (( slow_n == 12 )) \
                     && ok "tokio-tls-slow: every response to a client that reads slowly is seen (12)" \
                     || bad "tokio-tls-slow: 12 requests, the agent reported $slow_n"
-                expect_no_loss tokio-tls-slow "$WORK/r_tokio-tls-slow.log" tls_no_socket req_parse_desync req_aborted
+                expect_no_loss tokio-tls-slow "$WORK/r_tokio-tls-slow.log" tls_no_socket tls_call_unread req_parse_desync req_aborted
             }
         fi
         tls_off

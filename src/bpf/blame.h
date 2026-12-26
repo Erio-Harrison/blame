@@ -725,7 +725,14 @@ enum counter {
 	 * waits first, and what the request is given may not be what was its.
 	 */
 	REQ_RETRO_CLIPPED = 45,
-	COUNTER_MAX = 46,
+	/*
+	 * Calls of a TLS library's function whose plaintext, or how much of it
+	 * the library took, was not at any place it is known to be given at
+	 * (tls/rustls.h): their bytes are not looked at, and the requests and
+	 * responses they carry are not seen.
+	 */
+	TLS_CALL_UNREAD = 46,
+	COUNTER_MAX = 47,
 };
 
 struct runq_hist {

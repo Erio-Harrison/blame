@@ -86,6 +86,18 @@ static __always_inline u64 c_arg(struct pt_regs *regs, int n)
 	}
 }
 
+/*
+ * Where a function following the C register order is told to put a result
+ * too large for registers, on a machine that has a register for that
+ * (arm64, x8): 0 where it has none (x86-64 passes it as the first argument).
+ */
+static __always_inline u64 c_result_at(struct pt_regs *regs)
+{
+	if (bpf_core_field_exists(regs->regs))
+		return BPF_CORE_READ(regs, regs[8]);
+	return 0;
+}
+
 /* What a function following the C register order returns. */
 static __always_inline u64 c_ret(struct pt_regs *regs)
 {

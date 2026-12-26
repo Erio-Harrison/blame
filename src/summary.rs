@@ -168,13 +168,15 @@ pub(super) fn kernel_line(counters: &Counters) -> String {
         || counters.get(Counter::TlsNoSocket) > 0
         || counters.get(Counter::TlsUnread) > 0
         || counters.get(Counter::TlsKernel) > 0
+        || counters.get(Counter::TlsCallUnread) > 0
     {
         line += &format!(
-            "  {}  {}  {}  {}",
+            "  {}  {}  {}  {}  {}",
             render_counter(counters, Counter::TlsFollowed),
             render_counter(counters, Counter::TlsNoSocket),
             render_counter(counters, Counter::TlsUnread),
-            render_counter(counters, Counter::TlsKernel)
+            render_counter(counters, Counter::TlsKernel),
+            render_counter(counters, Counter::TlsCallUnread)
         );
     }
     // Only where HTTP/2 client connections were followed by stream.

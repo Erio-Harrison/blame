@@ -1,0 +1,26 @@
+# tokio_truth (../../tokio_truth) over the rustls this directory's Cargo.lock
+# names, whose send_appdata_encrypt returns the count it took in a register.
+[package]
+name = "tokio_truth_rustls_old"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "tokio_truth"
+path = "../../tokio_truth/src/main.rs"
+
+[dependencies]
+libc = "0.2"
+tokio = { version = "1.49", default-features = false, features = ["rt-multi-thread", "net", "time", "io-util", "signal", "sync"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+rustls-pki-types = { version = "1", features = ["std"] }
+
+[features]
+default = ["tls"]
+tls = []
+
+[profile.release]
+strip = false
+
+[workspace]

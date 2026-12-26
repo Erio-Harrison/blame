@@ -144,8 +144,12 @@ With `--tls`, requests over TLS (HTTPS, gRPC over TLS) are read where the
 TLS library hands their plaintext over: OpenSSL's libssl loaded as a shared
 library (`SSL_read`, `SSL_write` and their `_ex` forms), Go's `crypto/tls`
 (`(*Conn).Read` and `Write`, found in stripped binaries too), and
-rustls 0.23 (`take_received_plaintext` and `send_appdata_encrypt`, which
-keep their symbols with fat or thin LTO). A session that is given its socket
+rustls 0.23 (the `handle` of its `ExpectTraffic` states and
+`send_appdata_encrypt`, found in builds with fat or thin LTO or optimised
+for size; where the second has its arguments and its result differs between
+0.23.46 and 0.23.47 and from one build to the next, and is told at each
+call, and a call that fits no known place is counted as `tls_call_unread`).
+A session that is given its socket
 other than by `SSL_set_fd` (Apache's mod_ssl, HAProxy) is placed by the socket
 calls made inside its calls, its handshake's too (`SSL_do_handshake`,
 `SSL_accept`). Without `--pid`, libssl's probes go on the file, for every
