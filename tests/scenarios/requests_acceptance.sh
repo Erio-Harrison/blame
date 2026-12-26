@@ -2125,6 +2125,31 @@ if [[ -n "${GO_CMD:=${GO:-$(command -v go || true)}}" ]] \
         # where every call is stream 1 of its connection.
         tonic_first tonic-long 8 2
         tonic_first tonic-one 16 1
+        # Six workers and sixteen calls that only pass messages, one every
+        # 50 ms: a task woken while it runs is put back to be run again, and
+        # another worker may poll it before the first is out of its poll.
+        # Its next wait, for the next message, is still that: a call whose
+        # wait for a message was taken as a wait for its turn stood 50 ms
+        # above the others.
+        spawn "$GT_TARGET/release/tonic_truth" "$PORT" "$WORK/g_tonic-wide.srv" 6
+        SERVER_PID="${_TRACKED[-1]}"
+        sleep 0.5
+        if start_agent "$WORK/g_tonic-wide.log" --pid "$SERVER_PID"; then
+            GRPC_GAP_MS=50 "$WORK/grpc_client" "$PORT" 16 1 10 "BI,CS" "0,0,0,0" >"$WORK/g_tonic-wide.cli"
+            stop_agent
+            stop_servers
+            read -r wide_n wide_med wide_max < <(python3 - "$WORK/g_tonic-wide.log" <<'PY'
+import re, sys
+v = sorted(int(m.group(1)) // 1000 for l in open(sys.argv[1], errors="replace") if l.startswith("req ")
+           and " observed_ns=0 " not in l for m in [re.search(r" parked_runnable_ns=(\d+)", l)] if m)
+print(len(v), v[len(v) // 2] if v else 0, v[-1] if v else 0)
+PY
+            )
+            (( wide_n == 16 && wide_max - wide_med < 25000 )) \
+                && ok "tonic-wide: no call's wait for a message is taken as a wait for its turn (runnable: median ${wide_med}us, most ${wide_max}us, $wide_n calls)" \
+                || bad "tonic-wide: runnable median ${wide_med}us, most ${wide_max}us, $wide_n calls"
+            expect_no_loss tonic-wide "$WORK/g_tonic-wide.log" grpc_handoff_unmatched req_h2_lost ringbuf_full req_aborted
+        fi
         # Requests the server refuses as it decodes them, between calls in
         # the same read: no task is spawned for those, and the calls around
         # them are still their own tasks'.

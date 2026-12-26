@@ -186,6 +186,27 @@ static __always_inline int tokio_poll_enter(u64 header, bool blocking)
 	return 0;
 }
 
+/*
+ * The task `cr`'s thread polls is done with this poll and not over: it
+ * waits for whatever wakes it (request/path.h), or, if it asked to be run
+ * again (cr->deferred), for a thread from here on.
+ */
+static __always_inline void tokio_task_waits(struct carrier *cr, u64 now)
+{
+	if (!(cr->rt.flags & PROC_F_PARK) || cr->unit.kind != UNIT_TOKIO_TASK || !cr->unit.id)
+		return;
+	path_park(&cr->unit, now, cr->would_block ? cr->wb_sk : cr->last_sk, !cr->would_block,
+		  false, 0);
+	if (cr->deferred) {
+		struct unit_path *p = path_of(&cr->unit, false);
+
+		if (p) {
+			p->woken_ns = now;
+			p->deferred = 1;
+		}
+	}
+}
+
 static __always_inline int tokio_poll_leave(void)
 {
 	struct carrier *cr = carrier_of_current(false);
@@ -209,24 +230,8 @@ static __always_inline int tokio_poll_leave(void)
 		(cr->poll_over || (user_u64(cr->poll_hdr) & TOKIO_COMPLETE));
 	cr->poll_hdr = 0;
 	cr->poll_over = 0;
-	/* Done with this poll: it waits for whatever wakes it (request/path.h). */
-	if (!ended && (cr->rt.flags & PROC_F_PARK) && cr->unit.kind == UNIT_TOKIO_TASK &&
-	    cr->unit.id) {
-		path_park(&cr->unit, now, cr->would_block ? cr->wb_sk : cr->last_sk,
-			  !cr->would_block, false, 0);
-		/*
-		 * It asked to be run again (up_tokio_defer): from here it waits
-		 * for a thread, whenever the runtime gets to say so.
-		 */
-		if (cr->deferred) {
-			struct unit_path *p = path_of(&cr->unit, false);
-
-			if (p) {
-				p->woken_ns = now;
-				p->deferred = 1;
-			}
-		}
-	}
+	if (!ended)
+		tokio_task_waits(cr, now);
 	cr->deferred = 0;
 	cr->left_task = cr->unit.kind == UNIT_TOKIO_TASK ? cr->unit.id : 0;
 	gone = cr->unit;
@@ -765,12 +770,21 @@ int up_tokio_wake(struct pt_regs *ctx)
 	now = bpf_ktime_get_boot_ns();
 	/*
 	 * Scheduled by the thread that polls it, before the poll is over: it
-	 * was woken while it ran (the runtime runs it again then). From when
-	 * it leaves, it waits for its turn, as one that yielded does
-	 * (up_tokio_defer): no wake follows that would say so.
+	 * was woken while it ran, and the runtime, done with its future, puts
+	 * it back to be run again. It has left this thread here, not where
+	 * the poll's function returns: another thread may take it and poll it
+	 * before that. From here it waits for its turn, as one that yielded
+	 * does (up_tokio_defer).
 	 */
-	if (cr && cr->poll_hdr && cr->unit.kind == UNIT_TOKIO_TASK && cr->unit.id == id)
+	if (cr && cr->poll_hdr && cr->unit.kind == UNIT_TOKIO_TASK && cr->unit.id == id) {
+		struct unit_key none = tokio_task(tgid, 0);
+
 		cr->deferred = 1;
+		tokio_task_waits(cr, now);
+		cr->deferred = 0;
+		unit_set(cr, &none, now);
+		return 0;
+	}
 	/*
 	 * Every task's path (request/path.h): woken by the task this thread
 	 * polls, or by the I/O driver this thread runs for a socket.
