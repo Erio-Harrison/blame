@@ -90,24 +90,15 @@ static __always_inline struct conn *conn_new(struct sock *sk, u8 cls)
 	c->tgid = cur_pid_tgid() >> 32;
 	c->lport = BPF_CORE_READ(sk, __sk_common.skc_num);
 	c->rport = bpf_ntohs(BPF_CORE_READ(sk, __sk_common.skc_dport));
-	if (cls && !req_attaching) {
-		c->cls = cls;
-		c->fresh = 1;
-		c->rx.first = 1;
-		c->rx.st = HS_START;
-		c->tx.st = HS_START;
-	} else if (cls) {
-		c->cls = cls;
-		c->rx.st = HS_UNSYNC;
-		c->tx.st = HS_UNSYNC;
+	if (cls) {
+		conn_begin(c, cls, !req_attaching);
 	} else {
 		struct listen_key lk = {};
 
 		lk.netns = BPF_CORE_READ(sk, __sk_common.skc_net.net, ns.inum);
 		lk.port = c->lport;
-		c->cls = bpf_map_lookup_elem(&REQ_LISTEN, &lk) ? CONN_CLIENT : CONN_DOWN;
-		c->rx.st = HS_UNSYNC;
-		c->tx.st = HS_UNSYNC;
+		conn_begin(c, bpf_map_lookup_elem(&REQ_LISTEN, &lk) ? CONN_CLIENT : CONN_DOWN,
+			   false);
 	}
 	c->ref.sk = key;
 	c->ref.id = __sync_fetch_and_add(&conn_next_id, 1) + 1;

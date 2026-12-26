@@ -71,16 +71,8 @@ static __always_inline void on_data(struct sock *sk, struct carrier *cr, bool rx
 			on_down_read(c, cr, now);
 		else
 			on_down_write(sk, c, cr, cr->sc_ns && cr->sc_ns < now ? cr->sc_ns : now);
-	} else if (c->proto != PROTO_HTTP1 && h2_call(c, key, cr, rx, d, now)) {
-		/* HTTP/2. */
 	} else {
-		/* Segments with no address to read them at; those of an iovec array are fetched (http_parse). */
-		if (d->truncated && !d->iov)
-			bump(REQ_IOV_TRUNCATED);
-		if (rx)
-			on_client_read(c, key, cr, d, now);
-		else
-			on_client_write(c, cr, d, now);
+		on_client_data(c, key, cr, rx, d, now);
 	}
 }
 
@@ -174,37 +166,6 @@ static __always_inline void path_read(const struct carrier *cr, u64 sk)
 	p->rd_at = arrived;
 	if (arrived > p->data_clip)
 		p->data_clip = arrived;
-}
-
-/*
- * The user buffers of a vectored call, cut down to the bytes transferred. A
- * segment with no address stands for bytes that are counted but not seen.
- */
-static __always_inline void call_iovecs(struct call_data *d, u64 iov, u64 count, u64 total)
-{
-	u64 left = total;
-
-	for (int i = 0; i < HTTP_SEGS - 1; i++) {
-		struct iovec v;
-
-		if (i >= count || !left)
-			break;
-		if (bpf_probe_read_user(&v, sizeof(v), (void *)(iov + i * sizeof(v))))
-			break;
-		d->base[i] = (u64)v.iov_base;
-		d->len[i] = v.iov_len < left ? v.iov_len : left;
-		left -= d->len[i];
-		d->nseg = i + 1;
-	}
-	d->iov = iov;
-	d->iovcnt = count;
-	if (left) {
-		/* Present but not looked at: fine inside a body, a desync in headers. */
-		d->truncated = 1;
-		d->base[d->nseg & (HTTP_SEGS - 1)] = 0;
-		d->len[d->nseg & (HTTP_SEGS - 1)] = left;
-		d->nseg++;
-	}
 }
 
 /* What the socket calls tell the probes of TLS libraries (tls/). */

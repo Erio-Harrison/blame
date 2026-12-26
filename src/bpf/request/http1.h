@@ -7,6 +7,32 @@
 #ifndef BLAME_REQUEST_HTTP1_H
 #define BLAME_REQUEST_HTTP1_H
 
+/* Give up on every request still awaiting a response. */
+static __always_inline void conn_abort_pending(struct conn *c)
+{
+	for (int i = 0; i < REQ_QUEUE; i++) {
+		if (c->popped == c->pushed)
+			break;
+		req_abort(c->queue[c->popped & (REQ_QUEUE - 1)]);
+		c->popped++;
+	}
+	c->skip = 0;
+}
+
+/*
+ * The parser lost track of the connection: which response answers which
+ * request is no longer known. Pending requests are given up, and both sides
+ * wait for a message start; requests are taken up again only once a whole
+ * response has been seen, so a response still owed to a lost request cannot
+ * be paired with a new one (bar pipelining across the loss).
+ */
+static __always_inline void conn_lose(struct conn *c)
+{
+	conn_abort_pending(c);
+	c->rx.st = HS_UNSYNC;
+	c->tx.st = HS_UNSYNC;
+}
+
 /* Run one direction's parser over the call. NULL if there is no scratch. */
 static __always_inline struct http_run *http_parse(struct conn *c, struct call_data *d, bool resp)
 {
@@ -504,61 +530,6 @@ static __always_inline void down_charge(struct conn *c, struct req_state *req, u
 	}
 	c->read_ns = now;
 	c->read_arrived_ns = arrived;
-}
-
-/*
- * The unit on `cr`'s thread wakes `wakee`. If `wakee` is a request's own
- * and the waker, which is no request's own, has just read the answer of a
- * call, the call was that request's: the answer is handed to the one that
- * asked.
- * Who a call is for is first taken from who woke its writer (works_for),
- * and that is not always seen: tokio schedules a task once however often it
- * is woken before it runs, so of two wakes only the first is seen. The task
- * that owns a pooled connection is woken by a handler when it lets go of
- * the answer before, and again, unseen, when the next request is sent: the
- * call would be the request's that is over. A task woken while it runs is
- * scheduled again by its own thread, with nothing to say who woke it. So
- * the hand-over says, and what the call was given to before is taken back.
- * Not a call sent before the request began (a connection that is only read
- * from, whose reader wakes whoever listens), nor one that more than one
- * request wrote of.
- */
-static __always_inline void down_handed_back(struct carrier *cr, const struct unit_key *wakee)
-{
-	struct req_state *req, *was;
-	struct unit_path *w;
-	struct binding *b;
-	struct conn *c;
-	u64 sk, at;
-
-	if (cr->req_id && cr->source != SRC_SPAWN)
-		return;
-	w = path_of(&cr->unit, false);
-	if (!w || !w->rd_run || !w->rd_sk)
-		return;
-	sk = w->rd_sk;
-	c = bpf_map_lookup_elem(&REQ_CONNS, &sk);
-	if (!c || c->cls != CONN_DOWN || c->mixed || !c->sent_ns || c->read_ns <= c->sent_ns)
-		return;
-	b = bpf_map_lookup_elem(&UNIT_BINDING, wakee);
-	if (!b || !b->req_id || b->source == SRC_SPAWN || b->req_id == c->owner_req)
-		return;
-	req = bpf_map_lookup_elem(&REQ_TABLE, &b->req_id);
-	if (!req || c->sent_ns < req->start_ns)
-		return;
-	at = c->read_ns;
-	was = c->charged ? bpf_map_lookup_elem(&REQ_TABLE, &c->owner_req) : NULL;
-	if (was) {
-		/* All that the reads so far gave it (down_charge). */
-		__sync_fetch_and_sub(&was->down_calls, 1);
-		__sync_fetch_and_sub(&was->down_wait_ns, at - c->sent_ns);
-		__sync_fetch_and_sub(&was->down_service_ns, c->read_answer_ns - c->sent_ns);
-		__sync_fetch_and_sub(&was->down_transfer_ns,
-				     c->read_arrived_ns - c->read_answer_ns);
-	}
-	c->owner_req = b->req_id;
-	c->read_ns = 0;
-	down_charge(c, req, at);
 }
 
 #endif

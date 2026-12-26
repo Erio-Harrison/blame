@@ -368,6 +368,37 @@ struct call_data {
 };
 
 /*
+ * The user buffers of a vectored call, cut down to the bytes transferred. A
+ * segment with no address stands for bytes that are counted but not seen.
+ */
+static __always_inline void call_iovecs(struct call_data *d, u64 iov, u64 count, u64 total)
+{
+	u64 left = total;
+
+	for (int i = 0; i < HTTP_SEGS - 1; i++) {
+		struct iovec v;
+
+		if (i >= count || !left)
+			break;
+		if (bpf_probe_read_user(&v, sizeof(v), (void *)(iov + i * sizeof(v))))
+			break;
+		d->base[i] = (u64)v.iov_base;
+		d->len[i] = v.iov_len < left ? v.iov_len : left;
+		left -= d->len[i];
+		d->nseg = i + 1;
+	}
+	d->iov = iov;
+	d->iovcnt = count;
+	if (left) {
+		/* Present but not looked at: fine inside a body, a desync in headers. */
+		d->truncated = 1;
+		d->base[d->nseg & (HTTP_SEGS - 1)] = 0;
+		d->len[d->nseg & (HTTP_SEGS - 1)] = left;
+		d->nseg++;
+	}
+}
+
+/*
  * Plaintext rustls took and no write has sent yet (tls/rustls.h): `n`
  * buffers of `total` bytes, each a pointer and a length as an iovec has
  * them. In the carrier of the thread that handed it over; by unit
@@ -730,6 +761,24 @@ struct {
 } REQ_CONNS SEC(".maps");
 
 u64 conn_next_id;
+
+/*
+ * A connection as it is first seen (conn_new), of class `cls`: followed from
+ * its first byte, its parsers at a message start; otherwise they wait for one.
+ */
+static __always_inline void conn_begin(struct conn *c, u8 cls, bool followed)
+{
+	c->cls = cls;
+	if (followed) {
+		c->fresh = 1;
+		c->rx.first = 1;
+		c->rx.st = HS_START;
+		c->tx.st = HS_START;
+	} else {
+		c->rx.st = HS_UNSYNC;
+		c->tx.st = HS_UNSYNC;
+	}
+}
 
 /* The connection `ref` was made of, if it is still there. */
 static __always_inline struct conn *conn_of(const struct conn_ref *ref)

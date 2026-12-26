@@ -385,4 +385,21 @@ static __always_inline bool h2_call(struct conn *c, u64 sk, struct carrier *cr, 
 	return true;
 }
 
+/* A call on a client connection: HTTP/2's if that is what it speaks (h2_call), HTTP/1's if not. */
+static __always_inline void on_client_data(struct conn *c, u64 sk, struct carrier *cr, bool rx,
+					   struct call_data *d, u64 now)
+{
+	if (c->proto != PROTO_HTTP1 && h2_call(c, sk, cr, rx, d, now)) {
+		/* HTTP/2. */
+	} else {
+		/* Segments with no address to read them at; those of an iovec array are fetched (http_parse). */
+		if (d->truncated && !d->iov)
+			bump(REQ_IOV_TRUNCATED);
+		if (rx)
+			on_client_read(c, sk, cr, d, now);
+		else
+			on_client_write(c, cr, d, now);
+	}
+}
+
 #endif

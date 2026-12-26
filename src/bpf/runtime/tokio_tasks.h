@@ -750,6 +750,61 @@ int up_tokio_defer(struct pt_regs *ctx)
 	return 0;
 }
 
+/*
+ * The unit on `cr`'s thread wakes `wakee`. If `wakee` is a request's own
+ * and the waker, which is no request's own, has just read the answer of a
+ * call, the call was that request's: the answer is handed to the one that
+ * asked.
+ * Who a call is for is first taken from who woke its writer (works_for),
+ * and that is not always seen: tokio schedules a task once however often it
+ * is woken before it runs, so of two wakes only the first is seen. The task
+ * that owns a pooled connection is woken by a handler when it lets go of
+ * the answer before, and again, unseen, when the next request is sent: the
+ * call would be the request's that is over. A task woken while it runs is
+ * scheduled again by its own thread, with nothing to say who woke it. So
+ * the hand-over says, and what the call was given to before is taken back.
+ * Not a call sent before the request began (a connection that is only read
+ * from, whose reader wakes whoever listens), nor one that more than one
+ * request wrote of.
+ */
+static __always_inline void down_handed_back(struct carrier *cr, const struct unit_key *wakee)
+{
+	struct req_state *req, *was;
+	struct unit_path *w;
+	struct binding *b;
+	struct conn *c;
+	u64 sk, at;
+
+	if (cr->req_id && cr->source != SRC_SPAWN)
+		return;
+	w = path_of(&cr->unit, false);
+	if (!w || !w->rd_run || !w->rd_sk)
+		return;
+	sk = w->rd_sk;
+	c = bpf_map_lookup_elem(&REQ_CONNS, &sk);
+	if (!c || c->cls != CONN_DOWN || c->mixed || !c->sent_ns || c->read_ns <= c->sent_ns)
+		return;
+	b = bpf_map_lookup_elem(&UNIT_BINDING, wakee);
+	if (!b || !b->req_id || b->source == SRC_SPAWN || b->req_id == c->owner_req)
+		return;
+	req = bpf_map_lookup_elem(&REQ_TABLE, &b->req_id);
+	if (!req || c->sent_ns < req->start_ns)
+		return;
+	at = c->read_ns;
+	was = c->charged ? bpf_map_lookup_elem(&REQ_TABLE, &c->owner_req) : NULL;
+	if (was) {
+		/* All that the reads so far gave it (down_charge). */
+		__sync_fetch_and_sub(&was->down_calls, 1);
+		__sync_fetch_and_sub(&was->down_wait_ns, at - c->sent_ns);
+		__sync_fetch_and_sub(&was->down_service_ns, c->read_answer_ns - c->sent_ns);
+		__sync_fetch_and_sub(&was->down_transfer_ns,
+				     c->read_arrived_ns - c->read_answer_ns);
+	}
+	c->owner_req = b->req_id;
+	c->read_ns = 0;
+	down_charge(c, req, at);
+}
+
 SEC("uprobe")
 int up_tokio_wake(struct pt_regs *ctx)
 {

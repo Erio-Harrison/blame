@@ -401,30 +401,4 @@ static __always_inline void req_finish(u64 id, u64 end_ns, u16 status, u8 flags,
 	req_end(id, end_ns, status, flags, last_unit, last_tid, true);
 }
 
-/* Give up on every request still awaiting a response. */
-static __always_inline void conn_abort_pending(struct conn *c)
-{
-	for (int i = 0; i < REQ_QUEUE; i++) {
-		if (c->popped == c->pushed)
-			break;
-		req_abort(c->queue[c->popped & (REQ_QUEUE - 1)]);
-		c->popped++;
-	}
-	c->skip = 0;
-}
-
-/*
- * The parser lost track of the connection: which response answers which
- * request is no longer known. Pending requests are given up, and both sides
- * wait for a message start; requests are taken up again only once a whole
- * response has been seen, so a response still owed to a lost request cannot
- * be paired with a new one (bar pipelining across the loss).
- */
-static __always_inline void conn_lose(struct conn *c)
-{
-	conn_abort_pending(c);
-	c->rx.st = HS_UNSYNC;
-	c->tx.st = HS_UNSYNC;
-}
-
 #endif
