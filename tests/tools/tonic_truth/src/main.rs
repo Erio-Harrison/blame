@@ -3,8 +3,9 @@
 //!     tonic_truth PORT LOGFILE [WORKERS]
 //!
 //! One method, /helloworld.Greeter/SayHello. The request's name is
-//! "cpu_us,sleep_us,cpu2_us,code": compute, sleep, compute, then answer
-//! with that gRPC status code. WORKERS 0 runs a current-thread runtime.
+//! "cpu_us,sleep_us,cpu2_us,code[,bytes]": compute, sleep, compute, then
+//! answer with that gRPC status code, and a message of that many bytes
+//! (default: "ok"). WORKERS 0 runs a current-thread runtime.
 //!
 //! On SIGTERM it writes one line per call whose headers it read, and one per
 //! call its handler answered:
@@ -106,7 +107,7 @@ impl Greeter for Hello {
             return Err(Status::new(Code::from(code), "as asked"));
         }
         Ok(Response::new(pb::HelloReply {
-            message: "ok".into(),
+            message: answer(at(4) as usize),
         }))
     }
 }
@@ -186,4 +187,9 @@ fn main() {
             .await
             .unwrap();
     });
+}
+
+/// An answer of `bytes` bytes; 0: "ok".
+fn answer(bytes: usize) -> String {
+    if bytes == 0 { "ok".into() } else { "a".repeat(bytes) }
 }

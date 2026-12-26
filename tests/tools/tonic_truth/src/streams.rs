@@ -1,7 +1,8 @@
 //! Service x.S: the calls of the grpc-go server (tests/tools/grpc_go_truth),
 //! streaming ones too, without generated code: a message is raw bytes,
-//! "cpu_us,sleep_us,cpu2_us,code" (compute, sleep, compute, then end the
-//! call with that status code).
+//! "cpu_us,sleep_us,cpu2_us,code[,bytes]" (compute, sleep, compute, then
+//! end the call with that status code; answers of that many bytes, default
+//! "ok").
 //!
 //! U answers its one message. SS answers its one message three times,
 //! computing 50 us before each. CS reads messages until the client is done,
@@ -90,6 +91,8 @@ struct Call {
     t0: u64,
     cpu: u64,
     code: i32,
+    /// Bytes of an answer; 0: "ok".
+    bytes: usize,
 }
 
 impl Call {
@@ -102,6 +105,7 @@ impl Call {
             t0: now(),
             cpu: 0,
             code: 0,
+            bytes: 0,
         }
     }
 
@@ -120,6 +124,7 @@ impl Call {
         if at(3) != 0 {
             self.code = at(3) as i32;
         }
+        self.bytes = at(4) as usize;
     }
 
     /// The call is over: its line, and the status it ends with.
@@ -132,6 +137,7 @@ impl Call {
             t0,
             cpu,
             code,
+            ..
         } = self;
         let t1 = now();
         LOG.lock().unwrap().push(format!(
@@ -141,6 +147,16 @@ impl Call {
             0 => Ok(()),
             code => Err(Status::new(Code::from(code), "as asked")),
         }
+    }
+}
+
+impl Call {
+    /// An answer, as the last message asked.
+    fn answer(&self) -> Bytes {
+        if self.bytes == 0 {
+            return ok();
+        }
+        vec![b'a'; self.bytes].into()
     }
 }
 
@@ -158,7 +174,7 @@ impl UnaryService<Bytes> for Unary {
         Box::pin(async move {
             let mut call = Call::of("U", &request);
             call.work(request.get_ref()).await;
-            call.end().map(|()| Response::new(ok()))
+            call.end().map(|()| Response::new(call.answer()))
         })
     }
 }
@@ -190,7 +206,7 @@ impl ServerStreamingService<Bytes> for ServerStream {
                             }
                             call.cpu += spin(50);
                             Some((
-                                Ok(ok()),
+                                Ok(call.answer()),
                                 (call, message, left.min(3) - 1 + u8::from(left == 4)),
                             ))
                         }
@@ -215,7 +231,7 @@ impl ClientStreamingService<Bytes> for ClientStream {
             while let Some(message) = messages.message().await? {
                 call.work(&message).await;
             }
-            call.end().map(|()| Response::new(ok()))
+            call.end().map(|()| Response::new(call.answer()))
         })
     }
 }
@@ -239,7 +255,8 @@ impl StreamingService<Bytes> for Both {
                 match messages.message().await {
                     Ok(Some(message)) => {
                         call.work(&message).await;
-                        Some((Ok(ok()), Some((call, messages))))
+                        let answer = call.answer();
+                        Some((Ok(answer), Some((call, messages))))
                     }
                     Ok(None) => call.end().err().map(|status| (Err(status), None)),
                     Err(status) => Some((Err(status), None)),
@@ -256,7 +273,7 @@ fn spawned(mut call: Call, mut messages: Streaming<Bytes>) -> Answers {
     tokio::spawn(async move {
         while let Ok(Some(message)) = messages.message().await {
             call.work(&message).await;
-            if tx.send(Ok(ok())).await.is_err() {
+            if tx.send(Ok(call.answer())).await.is_err() {
                 return;
             }
         }
