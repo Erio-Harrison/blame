@@ -1,5 +1,8 @@
-# C (src/bpf, tests/fuzz, tests/tools, examples): the kernel's style, as the
-# code was written by hand. tests/check.sh checks it with clang-format 18.
+# C (src/bpf, tests/fuzz, tests/tools, examples): Linux kernel style.
+# Format with clang-format 18; tests/check.sh checks every tracked .c/.h file
+# with it. Other versions lay some code out differently: 20 and 21 put a space
+# in "int (*name)[val]", 13 indents after a broken "?:" otherwise, and 12 and
+# older cannot read this file.
 BasedOnStyle: LLVM
 ColumnLimit: 100
 IndentWidth: 8
