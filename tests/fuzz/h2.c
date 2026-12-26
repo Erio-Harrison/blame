@@ -1,7 +1,10 @@
 /*
- * Fuzz blame's HTTP/2 frame parser (src/bpf/proto/http2.h, unchanged) with
- * the per-call driver of src/bpf/request/http2.h (h2_sync, h2_call,
- * h2_round) copied here, against a plain frame walker.
+ * Fuzz blame's HTTP/2 frame parser (src/bpf/proto/http2.h) against a plain
+ * frame walker, one direction's calls as src/bpf/request/http2.h takes them:
+ * its h2_sync() gets the direction in step and h2_run_begin() starts each
+ * call, as they are (h2_shim.h); the rounds of a call are its h2_round()'s,
+ * less what the stream events do to requests (h2k.c, for h2names, runs all
+ * of h2_call()): here the events themselves are checked.
  *
  * Input:
  *   byte 0: bit 0 direction (0 = client's bytes, 1 = server's), bits 1-3
@@ -70,6 +73,20 @@ static long h2_shim_output(struct h2_headers_event *e, u64 size)
 		cur_out->hb_len += e->len;
 	}
 	return 0;
+}
+
+/* Requests are not made here: h2_call() is not run. */
+static void h2_shim_opened(u32 sid)
+{
+	(void)sid;
+	abort();
+}
+
+static void h2_shim_ended(u32 sid, u8 flags)
+{
+	(void)sid;
+	(void)flags;
+	abort();
 }
 
 /* The calls of an input. */
@@ -327,20 +344,13 @@ static void check(const u8 *d, size_t len, size_t from, int tx, u32 max_sid, con
 static bool chain_iov(const u8 *p, size_t n, size_t piece)
 {
 	static struct iovec v[H2_CHAIN_IOVS + 1];
-	struct h2_walk w = {}, *wp = &w;
 	size_t k = 0;
 
 	for (size_t off = 0; off < n && k < H2_CHAIN_IOVS + 1; off += piece, k++) {
 		v[k].iov_base = (void *)(p + off);
 		v[k].iov_len = n - off < piece ? n - off : piece;
 	}
-	w.iov = (u64)(uintptr_t)v;
-	w.iovcnt = k;
-	w.left = n;
-	for (u32 i = 0; i < H2_CHAIN_STEPS; i++)
-		if (h2_walk_step(i, &wp))
-			break;
-	return !w.bad && !w.left && !w.have && !w.skip && w.frames;
+	return h2_chain_iov((u64)(uintptr_t)v, k, n, 0);
 }
 
 int LLVMFuzzerTestOneInput(const u8 *in, size_t n)
@@ -480,6 +490,7 @@ int LLVMFuzzerTestOneInput(const u8 *in, size_t n)
 	cur_out = &A;
 	for (int c = join ? join - 1 : 0; c < cs.n; c++) {
 		struct iovec iov[HTTP_SEGS];
+		struct call_data d;
 		size_t clen = cs.end[c] - cs.start[c];
 
 		/* A call's bytes in up to 17 buffers are frames end to end, or not, as in one. */
@@ -490,44 +501,41 @@ int LLVMFuzzerTestOneInput(const u8 *in, size_t n)
 			    h2_chain(cs.base[c][0], clen))
 				fail("vectored-chain-differs", c);
 		}
+		memset(&d, 0, sizeof(d));
+		for (int i = 0; i < cs.nseg[c]; i++) {
+			iov[i].iov_base = (void *)(uintptr_t)cs.base[c][i];
+			iov[i].iov_len = cs.len[c][i];
+			d.base[i] = cs.base[c][i];
+			d.len[i] = cs.len[c][i];
+		}
+		d.nseg = cs.nseg[c];
+		d.total = clen;
+		if (vec) {
+			d.iov = (u64)(uintptr_t)iov;
+			d.iovcnt = cs.nseg[c];
+		}
 		if (!dir.synced) {
-			/* h2_sync */
 			u64 base = cs.base[c][0], blen = cs.len[c][0];
-			bool chain;
+			/* The bytes are frames end to end, 16 at most: it gets in step. */
+			bool chain = base && (blen == clen || vec) &&
+				     is_chain(data, cs.start[c], cs.end[c]);
+			/* How h2_sync() gets it in step, if it does: the preface, frames end to end, over calls. */
+			bool preface = !tx && base && h2_preface(base, blen, fresh);
+			bool chained =
+				!preface && base &&
+				(blen == clen ? h2_chain(base, blen) :
+						vec && h2_chain_iov(d.iov, d.iovcnt, clen, 0));
 
-			chain = base && blen == clen && is_chain(data, cs.start[c], cs.end[c]);
-			if (!clen)
-				continue;
-			if (!base) {
-				h2_try_over(&dir);
-				continue;
-			}
-			if (!tx && h2_preface(base, blen, fresh)) {
-				memset(&dir, 0, sizeof(dir));
-				dir.skip = 24;
-				from = cs.start[c] + 24;
-				kind = 1;
-			} else if (blen == clen && h2_chain(base, blen)) {
-				if (!chain)
-					fail("in-step-on-what-is-not-frames", c);
-				memset(&dir, 0, sizeof(dir));
-				dir.joined = 1;
-				from = cs.start[c];
-				kind = 2;
-			} else if (blen != clen) {
-				h2_try_over(&dir);
-				continue;
-			} else if (h2_across(&dir, base, blen)) {
-				/* In step over calls: from the end of the frame the trial was in. */
-				dir.joined = 1;
-				from = cs.start[c] + dir.skip;
-				kind = 3;
-			} else {
+			if (!h2_sync(&dir, !tx, fresh, &d)) {
 				if (chain)
 					fail("did-not-get-in-step", c);
 				continue;
 			}
-			dir.synced = 1;
+			if (chained && !chain)
+				fail("in-step-on-what-is-not-frames", c);
+			kind = preface ? 1 : chained ? 2 : 3;
+			/* From the frame the trial was in, over calls; after the preface. */
+			from = cs.start[c] + dir.skip;
 			/* In step where the stream has no frame boundary. */
 			if (from > len || !bound[from < len ? from : len]) {
 				const char *fs = getenv("H2_FALSE_SYNC");
@@ -535,6 +543,9 @@ int LLVMFuzzerTestOneInput(const u8 *in, size_t n)
 				if (truth_ok && from <= len && fs &&
 				    (strcmp(fs, "across") || kind != 2))
 					fail("false-sync", c);
+				/* A preface the stream begins with is no payload's: frames follow it. */
+				if (truth_ok && kind == 1 && !cs.start[c])
+					fail("preface-sync-off-a-frame", c);
 				return 0;
 			}
 			memset(&A, 0, sizeof(A));
@@ -549,56 +560,22 @@ int LLVMFuzzerTestOneInput(const u8 *in, size_t n)
 				st_chain++;
 		}
 		memset(x, 0x5a, sizeof(*x));
-		x->h = dir;
-		if (vec) {
-			for (int i = 0; i < cs.nseg[c]; i++) {
-				iov[i].iov_base = (void *)(uintptr_t)cs.base[c][i];
-				iov[i].iov_len = cs.len[c][i];
-			}
-			x->iov = (u64)(uintptr_t)iov;
-			x->iovcnt = cs.nseg[c];
-			x->seg_base = 0;
-			x->seg_len = 0;
-			x->si = 0;
-			x->nseg = 0;
-		} else {
-			x->iov = 0;
-			x->iovcnt = 0;
-			x->seg_base = cs.base[c][0];
-			x->seg_len = cs.len[c][0];
-			x->si = 1;
-			x->nseg = cs.nseg[c];
-		}
-		for (int i = 0; i < HTTP_SEGS; i++) {
-			x->sb[i] = cs.base[c][i];
-			x->sl[i] = cs.len[c][i];
-		}
-		x->so = 0;
-		x->left = clen;
-		x->max_sid = max_sid;
-		x->nev = 0;
-		x->steps = 0;
-		x->is_tx = tx;
-		x->lost = 0;
-		x->fresh = fresh;
-		x->opened = 0;
-		x->exported = 0;
+		/* Header blocks are this target's to check, not whether they can be decoded: not picked up. */
+		h2_run_begin(x, &dir, &d, max_sid, !tx, fresh, false);
 		x->conn = 1;
 		x->cgroup_id = 0;
 		x->tgid = 1;
 		x->tid = 1;
+		/* h2_round(), less h2_apply(). */
 		for (int round = 0; round < H2_ROUNDS; round++) {
 			void *ctx = x;
-			long done = 0;
+			long done;
 
 			if (x->steps >= H2_STEPS)
 				break;
-			for (u32 i = 0; i < H2_STEPS - x->steps; i++) {
-				done++;
-				if (h2_step(i, &ctx))
-					break;
-			}
-			x->steps += done;
+			done = bpf_loop(H2_STEPS - x->steps, h2_step, &ctx, 0);
+			if (done > 0)
+				x->steps += done;
 			if (x->lost)
 				break;
 			for (u32 i = 0; i < x->nev && i < H2_BATCH; i++)
