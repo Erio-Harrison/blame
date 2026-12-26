@@ -2,11 +2,11 @@
  * blame's kernel side of HTTP/2 on one connection, as it is: a call goes to
  * h2_call() of src/bpf/request/http2.h, which gets the direction in step,
  * runs the frame parser (src/bpf/proto/http2.h) over it and makes requests
- * of streams (h2_shim.h has the rest of the kernel's world), for
+ * of streams (shim.h has the rest of the kernel's world), for
  * hpack/fuzz_targets/h2names.rs: what it sends of each call goes to the
  * caller's functions, the header block parts as the agent gets them.
  */
-#include "h2_shim.h"
+#include "shim.h"
 
 /*
  * A header block part, its fields as struct h2_headers_event has them;
@@ -39,9 +39,21 @@ static void h2_shim_opened(u32 sid)
 	stream_fn(fn_ctx, H2_EV_OPEN, call_tx, sid);
 }
 
-static void h2_shim_ended(u32 sid, u8 flags)
+static void shim_started(u64 id)
 {
-	stream_fn(fn_ctx, flags ? H2_EV_RST : H2_EV_END, call_tx, sid);
+	(void)id;
+}
+
+static void shim_ended(u64 id, const struct req_state *req, u16 status, u8 flags)
+{
+	(void)id;
+	(void)status;
+	stream_fn(fn_ctx, flags ? H2_EV_RST : H2_EV_END, call_tx, req->stream_id);
+}
+
+static void shim_aborted(u64 id)
+{
+	(void)id;
 }
 
 size_t h2k_conn_size(void)
@@ -60,7 +72,7 @@ void h2k_conn_init(struct conn *c, u64 id, int fresh)
 	c->fresh = fresh;
 	c->ref.sk = 0x1000;
 	c->ref.id = id;
-	h2_shim_reset();
+	shim_reset();
 }
 
 /*
@@ -96,12 +108,10 @@ int h2k_call(struct conn *c, int rx, const u64 *base, const u64 *len, int nseg, 
 	stream_fn = stream;
 	fn_ctx = ctx;
 	call_tx = !rx;
-	h2_shim_lost = 0;
-	/* What the parser keeps between calls is the kernel's to set: not 0 by luck. */
-	memset(&shim_h2_run, 0x5a, sizeof(shim_h2_run));
-	memset(&shim_h2_walk, 0x5a, sizeof(shim_h2_walk));
+	shim_bumps[REQ_H2_LOST] = 0;
+	shim_scratch_dirty();
 	h2_call(c, c->ref.sk, &cr, rx, &d, 1);
-	if (h2_shim_lost)
+	if (shim_bumps[REQ_H2_LOST])
 		return 2;
 	return dir->synced;
 }

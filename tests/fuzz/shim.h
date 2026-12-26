@@ -1,23 +1,26 @@
 /*
- * The kernel side's HTTP/2 code built outside the kernel, as it is, for the
- * fuzz targets that run it (h2.c, h2k.c for hpack/fuzz_targets/h2names.rs):
- * the frame parser (src/bpf/proto/http2.h) and what drives it on a
- * connection (src/bpf/request/http2.h: h2_call, h2_sync, h2_round), with
+ * The kernel side's protocol code built outside the kernel, as it is, for
+ * the fuzz targets that run it (h1conn.c; h2.c; h2k.c for
+ * hpack/fuzz_targets/h2names.rs): the parsers (src/bpf/proto/http1.h,
+ * http2.h) and what drives them on a client connection
+ * (src/bpf/request/http1.h, http2.h: on_client_data, which hands a call to
+ * HTTP/2's h2_call or to HTTP/1's on_client_read and on_client_write), with
  * the kernel's own types (kernel.h, blame.h, request/maps.h), so that a
  * change there is a change here. What is not theirs is here:
  *
  * - the BPF helpers, over a few tables in memory: the scratch slots, the
  *   streams (REQ_STREAMS) and the requests (REQ_TABLE) of one connection;
  * - what a request is made of elsewhere (request/core.h, conn.h, units.h):
- *   a stream that becomes a request and one that ends are told to the
- *   target (h2_shim_opened, h2_shim_ended), and nothing else is kept;
- * - a header block part sent to user space goes to h2_shim_output(), and
- *   bump(REQ_H2_LOST) to h2_shim_lost.
+ *   a request begun, ended or given up is told to the target (shim_started,
+ *   shim_ended, shim_aborted), and what threads did for it is not kept;
+ * - a counter bumped is counted in shim_bumps; an HTTP/2 header block part
+ *   sent to user space goes to h2_shim_output(), and a stream made a request
+ *   of to h2_shim_opened().
  *
  * A table or helper the code reaches for that is not here aborts.
  */
-#ifndef BLAME_FUZZ_H2_SHIM_H
-#define BLAME_FUZZ_H2_SHIM_H
+#ifndef BLAME_FUZZ_SHIM_H
+#define BLAME_FUZZ_SHIM_H
 /* Before libc's headers: its types, and its struct iovec. */
 #include "../../src/bpf/kernel.h"
 #include <stddef.h>
@@ -35,28 +38,33 @@
 #define __always_inline inline __attribute__((always_inline))
 #undef __noinline
 #define __noinline __attribute__((noinline))
+#define BPF_CORE_READ(p, f) ((p)->f)
 
 #include "../../src/bpf/blame.h"
 
-/* The ring buffer, which the frame parser sends header block parts to. */
+/* The ring buffer, which the HTTP/2 frame parser sends header block parts to. */
 static struct {
 	int unused;
 } EVENTS;
 
 /* 0: sent; otherwise not (a full ring buffer). */
 static long h2_shim_output(struct h2_headers_event *e, u64 size);
-/* A stream the kernel side made a request of, and one it ended (h2_close). */
+/* A stream the kernel side made a request of. */
 static void h2_shim_opened(u32 sid);
-static void h2_shim_ended(u32 sid, u8 flags);
-/* bump(REQ_H2_LOST): the call was given up, both directions are out of step. */
-static int h2_shim_lost;
+struct req_state;
+/* A request begun (req_start), ended (req_end_mark: `req` as it is then), given up (req_abort). */
+static void shim_started(u64 id);
+static void shim_ended(u64 id, const struct req_state *req, u16 status, u8 flags);
+static void shim_aborted(u64 id);
+/* How often each counter was bumped since shim_reset(). */
+static u32 shim_bumps[COUNTER_MAX];
 
 static void bump(enum counter k)
 {
-	if (k == REQ_H2_LOST)
-		h2_shim_lost = 1;
-	else if (k == REQ_STREAM_INSERT_FAILED)
+	if (k == REQ_STREAM_INSERT_FAILED)
 		abort();
+	if ((unsigned)k < COUNTER_MAX)
+		shim_bumps[k]++;
 }
 
 static long bpf_probe_read_user(void *dst, u32 n, const void *src)
@@ -102,10 +110,11 @@ static long bpf_map_update_elem(void *map, const void *key, const void *value, u
 static long bpf_map_delete_elem(void *map, const void *key);
 static long bpf_for_each_map_elem(void *map, void *fn, void *ctx, u64 flags);
 
-/* Of request/core.h, request/conn.h, request/units.h, pidns.h: what is not HTTP/2's. */
+/* Of request/core.h, request/conn.h, request/units.h, pidns.h: what is not the protocols'. */
 struct conn;
 struct carrier;
 struct unit_key;
+struct seg_acc;
 static u64 req_start(const struct conn *c, const struct carrier *cr, u64 now, u64 ready,
 		     u64 pid_tgid);
 static void req_abort(u64 id);
@@ -119,11 +128,31 @@ static u64 cur_pid_tgid(void)
 {
 	return 1ull << 32 | 1;
 }
+/* What a thread did for a request (units.h): which request it works for is kept, nothing else. */
+static void bind_observed(struct carrier *cr, u64 req_id, u64 sk);
+static void unbind(struct carrier *cr);
+static int unbind_once(struct carrier *cr);
+static bool req_add(u64 req_id, struct seg_acc *acc, u8 source);
+static bool acc_empty(const struct seg_acc *acc)
+{
+	(void)acc;
+	return true;
+}
+static u64 acc_total(const struct seg_acc *acc)
+{
+	(void)acc;
+	return 0;
+}
+/* Downstream connections' (request/http1.h: on_down_*), which are not run. */
+static u64 works_for(struct carrier *cr);
+static void call_mark(struct carrier *cr, u64 sk, u64 start);
+static bool switches_exact(const struct carrier *cr);
 
 #include "../../src/bpf/proto/http1.h"
 #include "../../src/bpf/proto/http2.h"
 #include "../../src/bpf/request/maps.h"
 #include "../../src/bpf/request/scratch.h"
+#include "../../src/bpf/request/http1.h"
 #include "../../src/bpf/request/http2.h"
 
 /* The tables: one connection's. */
@@ -140,17 +169,26 @@ static struct {
 	bool used;
 } shim_reqs[SHIM_REQS];
 static u64 shim_next_id;
+static struct http_run shim_http_run;
 static struct h2_run shim_h2_run;
 static struct h2_walk shim_h2_walk;
 
-/* Every table and every request forgotten: a new connection. */
-static void h2_shim_reset(void)
+/* Every table, request and count forgotten: a new connection. */
+static __attribute__((unused)) void shim_reset(void)
 {
 	memset(shim_streams, 0, sizeof(shim_streams));
 	for (int i = 0; i < SHIM_REQS; i++)
 		shim_reqs[i].used = false;
 	shim_next_id = 0;
-	h2_shim_lost = 0;
+	memset(shim_bumps, 0, sizeof(shim_bumps));
+}
+
+/* What the parsers keep between calls is the kernel's to set: not 0 by luck. */
+static __attribute__((unused)) void shim_scratch_dirty(void)
+{
+	memset(&shim_http_run, 0x5a, sizeof(shim_http_run));
+	memset(&shim_h2_run, 0x5a, sizeof(shim_h2_run));
+	memset(&shim_h2_walk, 0x5a, sizeof(shim_h2_walk));
 }
 
 static int shim_stream_at(const struct stream_key *k)
@@ -174,6 +212,8 @@ static void *bpf_map_lookup_elem(void *map, const void *key)
 {
 	int i;
 
+	if (map == &REQ_SCRATCH_HTTP)
+		return &shim_http_run;
 	if (map == &REQ_SCRATCH_H2)
 		return &shim_h2_run;
 	if (map == &REQ_SCRATCH_H2_WALK)
@@ -261,6 +301,8 @@ static u64 req_start(const struct conn *c, const struct carrier *cr, u64 now, u6
 	memset(&shim_reqs[i].req, 0, sizeof(shim_reqs[i].req));
 	shim_reqs[i].id = ++shim_next_id;
 	shim_reqs[i].used = true;
+	bump(REQ_STARTED);
+	shim_started(shim_reqs[i].id);
 	return shim_reqs[i].id;
 }
 
@@ -274,7 +316,11 @@ static void req_forget(u64 id)
 
 static void req_abort(u64 id)
 {
+	if (shim_req_at(id) < 0)
+		return;
 	req_forget(id);
+	bump(REQ_ABORTED);
+	shim_aborted(id);
 }
 
 static bool req_end_mark(u64 id, u64 end_ns, u16 status, u8 flags, const struct unit_key *last_unit,
@@ -283,13 +329,12 @@ static bool req_end_mark(u64 id, u64 end_ns, u16 status, u8 flags, const struct 
 	int i = shim_req_at(id);
 
 	(void)end_ns;
-	(void)status;
 	(void)last_unit;
 	(void)last_tid;
 	(void)answered;
 	if (i < 0)
 		return false;
-	h2_shim_ended(shim_reqs[i].req.stream_id, flags);
+	shim_ended(id, &shim_reqs[i].req, status, flags);
 	return true;
 }
 
@@ -315,6 +360,51 @@ static bool unit_moves(const struct unit_key *unit)
 {
 	(void)unit;
 	return false;
+}
+
+static void bind_observed(struct carrier *cr, u64 req_id, u64 sk)
+{
+	(void)sk;
+	cr->req_id = req_id;
+}
+
+static void unbind(struct carrier *cr)
+{
+	cr->req_id = 0;
+}
+
+static int unbind_once(struct carrier *cr)
+{
+	cr->req_id = 0;
+	return 0;
+}
+
+static bool req_add(u64 req_id, struct seg_acc *acc, u8 source)
+{
+	(void)req_id;
+	(void)acc;
+	(void)source;
+	return true;
+}
+
+static u64 works_for(struct carrier *cr)
+{
+	(void)cr;
+	abort();
+}
+
+static void call_mark(struct carrier *cr, u64 sk, u64 start)
+{
+	(void)cr;
+	(void)sk;
+	(void)start;
+	abort();
+}
+
+static bool switches_exact(const struct carrier *cr)
+{
+	(void)cr;
+	abort();
 }
 
 #endif

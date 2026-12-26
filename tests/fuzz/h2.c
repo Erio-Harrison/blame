@@ -2,7 +2,7 @@
  * Fuzz blame's HTTP/2 frame parser (src/bpf/proto/http2.h) against a plain
  * frame walker, one direction's calls as src/bpf/request/http2.h takes them:
  * its h2_sync() gets the direction in step and h2_run_begin() starts each
- * call, as they are (h2_shim.h); the rounds of a call are its h2_round()'s,
+ * call, as they are (shim.h); the rounds of a call are its h2_round()'s,
  * less what the stream events do to requests (h2k.c, for h2names, runs all
  * of h2_call()): here the events themselves are checked.
  *
@@ -34,7 +34,7 @@
  * And: a call that is frames from first to last, 16 at most, gets a
  * direction that is out of step in step.
  */
-#include "h2_shim.h"
+#include "shim.h"
 
 #define MAXHB (1 << 16)
 #define MAXEV 4096
@@ -82,10 +82,24 @@ static void h2_shim_opened(u32 sid)
 	abort();
 }
 
-static void h2_shim_ended(u32 sid, u8 flags)
+static void shim_started(u64 id)
 {
-	(void)sid;
+	(void)id;
+	abort();
+}
+
+static void shim_ended(u64 id, const struct req_state *req, u16 status, u8 flags)
+{
+	(void)id;
+	(void)req;
+	(void)status;
 	(void)flags;
+	abort();
+}
+
+static void shim_aborted(u64 id)
+{
+	(void)id;
 	abort();
 }
 

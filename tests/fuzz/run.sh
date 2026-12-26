@@ -10,10 +10,12 @@
 # calls, or at a preface: one call of a payload's bytes that are frames end
 # to end cannot be told from frames); then it fuzzes for SECONDS
 # (default 30; 0 = replay only).
-# Targets: h1req h1resp h2 hpack h2names (default: all).
+# Targets: h1req h1resp h1conn h2 hpack h2names (default: all).
 #
 #   h1req   src/bpf/proto/http1.h, requests, against llhttp
 #   h1resp  src/bpf/proto/http1.h, responses, against llhttp
+#   h1conn  src/bpf/request/http1.h (on_client_data, through shim.h), a
+#           connection's requests and answers, against what they were
 #   h2      src/bpf/proto/http2.h against a plain frame walker
 #   hpack   src/proto/hpack.rs against fluke-hpack
 #   h2names src/bpf/proto/http2.h (driven by h2k.c) and src/proto/h2meta.rs,
@@ -27,7 +29,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 secs=${1:-30}
 shift || true
 targets=("$@")
-(( ${#targets[@]} )) || targets=(h1req h1resp h2 hpack h2names)
+(( ${#targets[@]} )) || targets=(h1req h1resp h1conn h2 hpack h2names)
 
 target_dir=$(cargo metadata --manifest-path "$here/../../Cargo.toml" --no-deps --format-version 1 |
     python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')
@@ -88,8 +90,8 @@ build_target() {
         fetch_llhttp
         clang "${cflags[@]}" -I"$llhttp/include" "$here/$1.c" \
             "$llhttp/src/api.c" "$llhttp/src/http.c" "$llhttp/src/llhttp.c" -o "$build/$1" ;;
-    h2)
-        clang "${cflags[@]}" "$here/h2.c" -o "$build/h2" ;;
+    h1conn | h2)
+        clang "${cflags[@]}" "$here/$1.c" -o "$build/$1" ;;
     hpack | h2names)
         # libFuzzer's coverage for Rust, as cargo-fuzz gives it; --target keeps
         # it out of build scripts. Overflow checks are on in the profile.
