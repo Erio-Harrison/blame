@@ -1,10 +1,13 @@
 /*
  * Fuzz blame's HTTP/2 frame parser (src/bpf/proto/http2.h) against a plain
- * frame walker, one direction's calls as src/bpf/request/http2.h takes them:
- * its h2_sync() gets the direction in step and h2_run_begin() starts each
- * call, as they are (shim.h); the rounds of a call are its h2_round()'s,
- * less what the stream events do to requests (h2k.c, for h2names, runs all
- * of h2_call()): here the events themselves are checked.
+ * frame walker, one direction's calls as the kernel side takes them: each
+ * goes to on_client_data() of src/bpf/request/http2.h, which hands it to
+ * h2_call(), as it is (shim.h). The stream events of each round are taken
+ * as the frame parser leaves them, before h2_apply() acts on them
+ * (shim_loop_seen); what they do to requests h2names checks (h2k.c). On a
+ * connection followed from its first byte the direction is in step before
+ * the stream: the client's preface, or the server's first frame (an empty
+ * SETTINGS), is a call of its own first.
  *
  * Input:
  *   byte 0: bit 0 direction (0 = client's bytes, 1 = server's), bits 1-3
@@ -60,6 +63,32 @@ struct out {
 };
 static struct out *cur_out;
 
+/* The direction got in step at the call: what the frame parser started from (h2_run_begin). */
+static struct h2_dir sync_dir;
+static bool sync_seen;
+
+/* The stream events of each round, before h2_apply() acts on them; none of a round given up in. */
+static void seen(void *fn, void *ctx, int when)
+{
+	struct h2_run *x;
+
+	if (fn != (void *)h2_step)
+		return;
+	x = *(struct h2_run **)ctx;
+	if (when == SHIM_STEP_BEFORE && !sync_seen) {
+		sync_dir = x->h;
+		sync_seen = true;
+	}
+	if (when != SHIM_LOOP_DONE || x->lost)
+		return;
+	for (u32 i = 0; i < x->nev && i < H2_BATCH; i++)
+		if (cur_out->nev < MAXEV) {
+			cur_out->ev_kind[cur_out->nev] = x->ev[i].kind;
+			cur_out->ev_sid[cur_out->nev] = x->ev[i].sid;
+			cur_out->nev++;
+		}
+}
+
 static long h2_shim_output(struct h2_headers_event *e, u64 size)
 {
 	if (size != __builtin_offsetof(struct h2_headers_event, data) + e->len)
@@ -75,17 +104,15 @@ static long h2_shim_output(struct h2_headers_event *e, u64 size)
 	return 0;
 }
 
-/* Requests are not made here: h2_call() is not run. */
+/* What the events make of requests is h2names' to check. */
 static void h2_shim_opened(u32 sid)
 {
 	(void)sid;
-	abort();
 }
 
 static void shim_started(u64 id)
 {
 	(void)id;
-	abort();
 }
 
 static void shim_ended(u64 id, const struct req_state *req, u16 status, u8 flags)
@@ -94,13 +121,11 @@ static void shim_ended(u64 id, const struct req_state *req, u16 status, u8 flags
 	(void)req;
 	(void)status;
 	(void)flags;
-	abort();
 }
 
 static void shim_aborted(u64 id)
 {
 	(void)id;
-	abort();
 }
 
 /* The calls of an input. */
@@ -369,18 +394,18 @@ static bool chain_iov(const u8 *p, size_t n, size_t piece)
 
 int LLVMFuzzerTestOneInput(const u8 *in, size_t n)
 {
-	static struct h2_run X;
 	static struct calls cs;
-	struct h2_run *x = &X;
+	static struct out C;
+	static struct conn conn;
+	static struct carrier carrier;
+	struct h2_dir *dir;
+	u64 now = 0;
 	size_t cuts[8];
 	int segcuts[3];
 	int tx, ncuts, nsegc, vec, unseen, join, hdr;
 	const u8 *data;
 	size_t len, pos = 0, from = 0, true_from = 0;
-	struct h2_dir dir;
-	u32 max_sid = 0, start_max = 0;
-	/* Followed from the first byte and never lost since (c->fresh). */
-	bool fresh;
+	u32 start_max = 0;
 	bool truth_ok;
 
 	static int stat = -1;
@@ -447,8 +472,11 @@ int LLVMFuzzerTestOneInput(const u8 *in, size_t n)
 		if (end > p) {
 			cs.base[k][ns] = (u64)(uintptr_t)(data + p);
 			cs.len[k][ns] = end - p;
-			/* The last of several, not seen. */
-			if (unseen && ns) {
+			/*
+			 * The last of several, not seen; or, of some calls, the
+			 * only one (h2_sync: the run of frames ends there).
+			 */
+			if (unseen && (ns || ((k ^ in[1]) & 1))) {
 				cs.base[k][ns] = 0;
 				cs.hole[k] = p;
 			}
@@ -460,6 +488,15 @@ int LLVMFuzzerTestOneInput(const u8 *in, size_t n)
 	}
 	if (!cs.n)
 		return 0;
+	if (getenv("H2_DEBUG"))
+		for (int c = 0; c < cs.n; c++) {
+			fprintf(stderr, "call %d %zu..%zu hole %zu:", c, cs.start[c], cs.end[c],
+				cs.hole[c]);
+			for (int s = 0; s < cs.nseg[c]; s++)
+				fprintf(stderr, " [%s%llu]", cs.base[c][s] ? "" : "unseen ",
+					(unsigned long long)cs.len[c][s]);
+			fprintf(stderr, "\n");
+		}
 
 	/*
 	 * The frame boundaries of the stream, as far as it is frames: where a
@@ -487,9 +524,29 @@ int LLVMFuzzerTestOneInput(const u8 *in, size_t n)
 		}
 	}
 
-	memset(&dir, 0, sizeof(dir));
-	dir.synced = !join;
-	fresh = !join;
+	/* The connection: followed from its first byte, or the calls before join - 1 not seen. */
+	memset(&conn, 0, sizeof(conn));
+	conn_begin(&conn, CONN_CLIENT, !join);
+	conn.ref.sk = 0x1000;
+	conn.ref.id = 1;
+	memset(&carrier, 0, sizeof(carrier));
+	shim_reset();
+	shim_loop_seen = seen;
+	dir = tx ? &conn.h2tx : &conn.h2rx;
+	if (!join) {
+		static const char preface[] = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+		static const u8 settings[9] = { 0, 0, 0, 4 };
+		struct call_data d = {};
+
+		d.nseg = 1;
+		d.base[0] = tx ? (u64)(uintptr_t)settings : (u64)(uintptr_t)preface;
+		d.len[0] = d.total = tx ? sizeof(settings) : 24;
+		cur_out = &C;
+		shim_scratch_dirty();
+		on_client_data(&conn, conn.ref.sk, &carrier, !tx, &d, ++now);
+		if (!dir->synced)
+			abort();
+	}
 	stretch_joined = 0;
 	stretches = !join;
 	st_first += !join;
@@ -501,11 +558,12 @@ int LLVMFuzzerTestOneInput(const u8 *in, size_t n)
 			}
 	memset(&A, 0, sizeof(A));
 	A.lost_call = -1;
-	cur_out = &A;
 	for (int c = join ? join - 1 : 0; c < cs.n; c++) {
-		struct iovec iov[HTTP_SEGS];
+		static struct iovec iov[HTTP_SEGS];
 		struct call_data d;
 		size_t clen = cs.end[c] - cs.start[c];
+		bool was_synced = dir->synced, chain = false, preface = false, chained = false;
+		u32 lost = shim_bumps[REQ_H2_LOST], max_before = conn.h2_max_sid;
 
 		/* A call's bytes in up to 17 buffers are frames end to end, or not, as in one. */
 		if (clen >= 9 && clen == cs.len[c][0] && cs.base[c][0]) {
@@ -525,31 +583,52 @@ int LLVMFuzzerTestOneInput(const u8 *in, size_t n)
 		d.nseg = cs.nseg[c];
 		d.total = clen;
 		if (vec) {
-			d.iov = (u64)(uintptr_t)iov;
-			d.iovcnt = cs.nseg[c];
+			memset(&d, 0, sizeof(d));
+			call_iovecs(&d, (u64)(uintptr_t)iov, cs.nseg[c], clen);
+			d.total = clen;
 		}
-		if (!dir.synced) {
-			u64 base = cs.base[c][0], blen = cs.len[c][0];
-			/* The bytes are frames end to end, 16 at most: it gets in step. */
-			bool chain = base && (blen == clen || vec) &&
-				     is_chain(data, cs.start[c], cs.end[c]);
-			/* How h2_sync() gets it in step, if it does: the preface, frames end to end, over calls. */
-			bool preface = !tx && base && h2_preface(base, blen, fresh);
-			bool chained =
-				!preface && base &&
-				(blen == clen ? h2_chain(base, blen) :
-						vec && h2_chain_iov(d.iov, d.iovcnt, clen, 0));
+		if (!was_synced) {
+			u64 base = d.base[0], blen = d.len[0];
 
-			if (!h2_sync(&dir, !tx, fresh, &d)) {
+			/* The bytes are frames end to end, 16 at most: it gets in step. */
+			chain = base && (blen == clen || vec) &&
+				is_chain(data, cs.start[c], cs.end[c]);
+			/* How h2_sync() gets it in step, if it does: the preface, frames end to end, over calls. */
+			preface = !tx && base && h2_preface(base, blen, conn.fresh);
+			chained = !preface && base &&
+				  (blen == clen ? h2_chain(base, blen) :
+						  vec && h2_chain_iov(d.iov, d.iovcnt, clen, 0));
+			/* What it says is kept only once it is in step. */
+			memset(&C, 0, offsetof(struct out, ev_kind));
+			C.nev = 0;
+			C.lost_call = -1;
+			cur_out = &C;
+		} else {
+			cur_out = &A;
+		}
+		sync_seen = false;
+		shim_scratch_dirty();
+		on_client_data(&conn, conn.ref.sk, &carrier, !tx, &d, ++now);
+		if (getenv("H2_DEBUG"))
+			fprintf(stderr, "after call %d: synced %u hseq %u parts %u\n", c,
+				dir->synced, dir->hseq, cur_out->parts);
+		lost = shim_bumps[REQ_H2_LOST] != lost;
+		if (conn.proto == PROTO_HTTP1)
+			abort(); /* one direction's bytes alone: HTTP/1 never gets both in step */
+		if (!was_synced) {
+			/* Not in step: a call lost in got in step first. */
+			if (!dir->synced && !lost) {
 				if (chain)
 					fail("did-not-get-in-step", c);
 				continue;
 			}
+			if (!sync_seen)
+				abort();
 			if (chained && !chain)
 				fail("in-step-on-what-is-not-frames", c);
 			kind = preface ? 1 : chained ? 2 : 3;
 			/* From the frame the trial was in, over calls; after the preface. */
-			from = cs.start[c] + dir.skip;
+			from = cs.start[c] + sync_dir.skip;
 			/* In step where the stream has no frame boundary. */
 			if (from > len || !bound[from < len ? from : len]) {
 				const char *fs = getenv("H2_FALSE_SYNC");
@@ -560,11 +639,11 @@ int LLVMFuzzerTestOneInput(const u8 *in, size_t n)
 				/* A preface the stream begins with is no payload's: frames follow it. */
 				if (truth_ok && kind == 1 && !cs.start[c])
 					fail("preface-sync-off-a-frame", c);
+				shim_loop_seen = NULL;
 				return 0;
 			}
-			memset(&A, 0, sizeof(A));
-			A.lost_call = -1;
-			start_max = max_sid;
+			memcpy(&A, &C, sizeof(A));
+			start_max = max_before;
 			stretch_joined = kind != 1;
 			if (stretches++)
 				st_again++;
@@ -573,48 +652,15 @@ int LLVMFuzzerTestOneInput(const u8 *in, size_t n)
 			else
 				st_chain++;
 		}
-		memset(x, 0x5a, sizeof(*x));
-		/* Header blocks are this target's to check, not whether they can be decoded: not picked up. */
-		h2_run_begin(x, &dir, &d, max_sid, !tx, fresh, false);
-		x->conn = 1;
-		x->cgroup_id = 0;
-		x->tgid = 1;
-		x->tid = 1;
-		/* h2_round(), less h2_apply(). */
-		for (int round = 0; round < H2_ROUNDS; round++) {
-			void *ctx = x;
-			long done;
-
-			if (x->steps >= H2_STEPS)
-				break;
-			done = bpf_loop(H2_STEPS - x->steps, h2_step, &ctx, 0);
-			if (done > 0)
-				x->steps += done;
-			if (x->lost)
-				break;
-			for (u32 i = 0; i < x->nev && i < H2_BATCH; i++)
-				if (A.nev < MAXEV) {
-					A.ev_kind[A.nev] = x->ev[i].kind;
-					A.ev_sid[A.nev] = x->ev[i].sid;
-					A.nev++;
-				}
-			x->nev = 0;
-			if (!x->left)
-				break;
-		}
-		if (x->left || x->lost) {
+		if (lost) {
 			/* The stretch ends here; the next call may start another. */
 			A.lost_call = c;
-			check(data, len, from, tx, start_max, &cs, x->h.hseq);
-			dir.synced = 0;
-			max_sid = 0;
-			fresh = 0;
+			check(data, len, from, tx, start_max, &cs, shim_h2_run.h.hseq);
 			continue;
 		}
-		dir = x->h;
-		max_sid = x->max_sid;
 	}
-	if (dir.synced)
-		check(data, len, from, tx, start_max, &cs, dir.hseq);
+	shim_loop_seen = NULL;
+	if (dir->synced)
+		check(data, len, from, tx, start_max, &cs, dir->hseq);
 	return 0;
 }

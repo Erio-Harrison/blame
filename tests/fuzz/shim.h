@@ -1,7 +1,7 @@
 /*
  * The kernel side's protocol code built outside the kernel, as it is, for
- * the fuzz targets that run it (h1conn.c; h2.c; h2k.c for
- * hpack/fuzz_targets/h2names.rs): the parsers (src/bpf/proto/http1.h,
+ * the fuzz targets that run it (h1req.c, h1resp.c, h1conn.c, h2.c; h2k.c
+ * for hpack/fuzz_targets/h2names.rs): the parsers (src/bpf/proto/http1.h,
  * http2.h) and what drives them on a client connection
  * (src/bpf/request/http1.h, http2.h: on_client_data, which hands a call to
  * HTTP/2's h2_call or to HTTP/1's on_client_read and on_client_write), with
@@ -15,7 +15,9 @@
  *   shim_ended, shim_aborted), and what threads did for it is not kept;
  * - a counter bumped is counted in shim_bumps; an HTTP/2 header block part
  *   sent to user space goes to h2_shim_output(), and a stream made a request
- *   of to h2_shim_opened().
+ *   of to h2_shim_opened();
+ * - what the parsers do step by step is for the target to see, if it wants
+ *   (shim_loop_seen).
  *
  * A table or helper the code reaches for that is not here aborts.
  */
@@ -88,15 +90,31 @@ static long bpf_ringbuf_output(void *m, void *data, u64 size, u64 flags)
 	return h2_shim_output(data, size);
 }
 
+/*
+ * What a target sees of the kernel side's loops (bpf_loop), which is where
+ * the parsers step: each turn before (SHIM_STEP_BEFORE) and after
+ * (SHIM_STEP_AFTER) it is taken, and the loop once it is over
+ * (SHIM_LOOP_DONE), with its callback and context. NULL: nothing is seen.
+ */
+enum { SHIM_STEP_BEFORE, SHIM_STEP_AFTER, SHIM_LOOP_DONE };
+static void (*shim_loop_seen)(void *fn, void *ctx, int when);
+
 static long bpf_loop(u32 n, void *fn, void *ctx, u64 flags)
 {
 	long (*cb)(u32, void *) = fn;
 	u32 i = 0;
+	long stop = 0;
 
 	(void)flags;
-	while (i < n)
-		if (cb(i++, ctx))
-			break;
+	while (i < n && !stop) {
+		if (shim_loop_seen)
+			shim_loop_seen(fn, ctx, SHIM_STEP_BEFORE);
+		stop = cb(i++, ctx);
+		if (shim_loop_seen)
+			shim_loop_seen(fn, ctx, SHIM_STEP_AFTER);
+	}
+	if (shim_loop_seen)
+		shim_loop_seen(fn, ctx, SHIM_LOOP_DONE);
 	return i;
 }
 

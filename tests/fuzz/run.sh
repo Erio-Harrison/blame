@@ -12,13 +12,16 @@
 # (default 30; 0 = replay only).
 # Targets: h1req h1resp h1conn h2 hpack h2names (default: all).
 #
-#   h1req   src/bpf/proto/http1.h, requests, against llhttp
-#   h1resp  src/bpf/proto/http1.h, responses, against llhttp
-#   h1conn  src/bpf/request/http1.h (on_client_data, through shim.h), a
-#           connection's requests and answers, against what they were
-#   h2      src/bpf/proto/http2.h against a plain frame walker
+# The kernel side's targets drive it as it is, through on_client_data()
+# (src/bpf/request/http2.h) and shim.h; hpack is the agent's decoder, as
+# the kernel side decodes no header block:
+#   h1req   src/bpf/request/http1.h and proto/http1.h, requests, against llhttp
+#   h1resp  src/bpf/request/http1.h and proto/http1.h, responses, against llhttp
+#   h1conn  src/bpf/request/http1.h, a connection's requests and answers,
+#           against what they were
+#   h2      src/bpf/request/http2.h and proto/http2.h against a plain frame walker
 #   hpack   src/proto/hpack.rs against fluke-hpack
-#   h2names src/bpf/proto/http2.h (driven by h2k.c) and src/proto/h2meta.rs,
+#   h2names src/bpf/request/http2.h (through h2k.c) and src/proto/h2meta.rs,
 #           from frames to the names of streams, against what the streams were
 #
 # Needs clang with libFuzzer. llhttp is fetched once, by release and by the

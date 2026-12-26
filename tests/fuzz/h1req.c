@@ -1,13 +1,18 @@
 /*
- * Fuzz blame's HTTP/1 request parser (src/bpf/proto/http1.h, unchanged)
- * against llhttp, with the per-call driver of src/bpf/request/http1.h
- * (http_parse + the line-to-request mapping of on_client_read) copied here.
+ * Fuzz blame's HTTP/1 request side against llhttp: every call goes to the
+ * kernel side's on_client_data() (src/bpf/request/http2.h, which hands it to
+ * on_client_read() of src/bpf/request/http1.h and the parser of
+ * src/bpf/proto/http1.h), as it is (shim.h). After each read, the requests
+ * begun before the last one are answered (a response of no length, in a
+ * write), so that blame keeps them all, and ends them with their lines and
+ * trace ids; the last is answered once it is followed by another or the
+ * stream ends, as its headers may still come.
  *
  * Input: byte 0 = number of call cuts (low 3 bits) and segment cuts (next 2 bits),
  * then that many cut bytes, then the client's byte stream.
  *
- * Checked when blame did not give up (no desync / conn_lose):
- *   - requests started == llhttp messages begun (before any llhttp error)
+ * Checked when blame did not give up (lost the connection):
+ *   - requests begun == llhttp messages begun (before any llhttp error)
  *   - each request's line == method + " " + path up to '?' (64 bytes)
  *   - each request's trace id == the reference rule's
  * Also: blame's result does not depend on how the bytes were cut (mode 2);
@@ -15,36 +20,16 @@
  * fraction of the call's last buffer), it is the same when all of those bytes
  * are body, and given up when one is not.
  */
-#include <stdint.h>
+#include "shim.h"
 #include <stdbool.h>
-#include <string.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <sys/uio.h>
 #include "llhttp.h"
-
-typedef uint8_t u8;
-typedef uint16_t u16;
-typedef uint32_t u32;
-typedef uint64_t u64;
-#undef __always_inline
-#define __always_inline inline __attribute__((always_inline))
-#undef __noinline
-#define __noinline __attribute__((noinline))
-#define REQ_LINE_LEN 64
-static long bpf_probe_read_user(void *dst, u32 n, const void *src)
-{
-	memcpy(dst, src, n);
-	return 0;
-}
-#define bpf_probe_read_kernel bpf_probe_read_user
-#include "../../src/bpf/proto/http1.h"
 
 #define MAXREQ 4096
 
 struct result {
 	int gave_up;
 	int gave_up_at; /* stream offset of the call where blame gave up */
+	int h2_taken;	/* given up as HTTP/2 took the connection */
 	int nreq;
 	u64 start_off[MAXREQ];
 	char line[MAXREQ][REQ_LINE_LEN + 1];
@@ -71,207 +56,289 @@ static bool body_state(u8 st)
 	return st == HS_BODY || st == HS_CHUNK_DATA || st == HS_BODY_EOF || st == HS_PROXY_SKIP;
 }
 
-/* The end of a call's last buffer, from `hole` on, as one more buffer not seen. */
-static void put_hole(struct http_run *x, size_t end)
-{
-	u32 last = x->nseg - 1;
-	u64 keep = x->seg_len[last] * hole / 256;
-	size_t from = end - (x->seg_len[last] - keep);
-
-	if (!hole || from == end || (!keep && !last))
-		return; /* nothing left out, or the first buffer, which is always seen */
-	if (keep && last + 1 < HTTP_SEGS) {
-		x->seg_base[last + 1] = 0;
-		x->seg_len[last + 1] = x->seg_len[last] - keep;
-		x->seg_len[last] = keep;
-		x->nseg++;
-	} else {
-		from = end - x->seg_len[last];
-		x->seg_base[last] = 0;
-	}
-	for (size_t i = from; i < end && i < MAXLEN; i++)
-		hole_bad |= !in_body[i];
-}
-
 /*
  * A run with `vec` set gives each call as an iovec of buffers of that many
- * bytes: the first as segments, the others fetched as the parser gets to
- * them, the way a writev of more buffers than segments is read.
+ * bytes (call_iovecs: the first as segments, the others fetched as the
+ * parser gets to them, the way a writev of more buffers than segments is
+ * read).
  */
 #define MAXVEC 8192
 static struct iovec VEC[MAXVEC];
 static int vec;
 
-static void put_vec(struct http_run *x, const u8 *p, size_t n)
-{
-	size_t k = 0, taken = 0;
+/* The run: its stream, what it found, and the requests begun so far (kept or left out). */
+static const u8 *stream;
+static struct result *cur;
+static u32 nstarted, nended;
+static u64 seq_of[MAXREQ + 1];
 
-	for (size_t off = 0; off < n; off += vec) {
-		VEC[k].iov_base = (void *)(p + off);
-		VEC[k].iov_len = n - off < (size_t)vec ? n - off : (size_t)vec;
-		k++;
+static u32 begun(void)
+{
+	return nstarted + shim_bumps[REQ_QUEUE_FULL];
+}
+
+/* The parser's steps on the request side: which bytes it passed as body, where requests begin. */
+static void seen(void *fn, void *ctx, int when)
+{
+	static u8 st;
+	static u32 si, nstart;
+	static u64 so, base;
+	struct http_run *x;
+
+	if (fn != (void *)http_step || when == SHIM_LOOP_DONE)
+		return;
+	x = *(struct http_run **)ctx;
+	if (x->is_resp)
+		return;
+	if (when == SHIM_STEP_BEFORE) {
+		st = x->h.st;
+		si = x->si;
+		so = x->so;
+		nstart = x->nstart;
+		base = si < x->nseg && si < HTTP_SEGS ? x->seg_base[si] : 0;
+		return;
 	}
-	x->nseg = 0;
-	for (size_t i = 0; i < k && i < HTTP_SEGS - 1; i++) {
-		x->seg_base[i] = (u64)(uintptr_t)VEC[i].iov_base;
-		x->seg_len[i] = VEC[i].iov_len;
-		taken += VEC[i].iov_len;
-		x->nseg = i + 1;
+	if (!base)
+		return;
+	if (rec && body_state(st) && x->si == si)
+		for (u64 k = so; k < x->so; k++) {
+			size_t off = base + k - (u64)(uintptr_t)stream;
+
+			if (off < MAXLEN)
+				in_body[off] = 1;
+		}
+	if (x->nstart != nstart) {
+		u32 seq = begun() + x->nstart - 1;
+
+		if (seq < MAXREQ)
+			cur->start_off[seq] = base + so - (u64)(uintptr_t)stream;
 	}
-	if (k > HTTP_SEGS - 1) {
-		x->iov = (u64)(uintptr_t)VEC;
-		x->iovcnt = k;
-		x->iov_seg = x->nseg;
-		x->iov_next = x->nseg;
-		x->iov_left = n - taken;
-		x->seg_base[x->nseg] = 0;
-		x->seg_len[x->nseg] = 0;
-		x->nseg++;
+}
+
+static void h2_shim_opened(u32 sid)
+{
+	(void)sid;
+}
+
+static long h2_shim_output(struct h2_headers_event *e, u64 size)
+{
+	(void)e;
+	(void)size;
+	return 0;
+}
+
+static void shim_started(u64 id)
+{
+	if (id <= MAXREQ)
+		seq_of[id] = begun();
+	nstarted++;
+}
+
+static void shim_ended(u64 id, const struct req_state *req, u16 status, u8 flags)
+{
+	u64 seq = id <= MAXREQ ? seq_of[id] : MAXREQ;
+
+	(void)status;
+	if (flags)
+		abort();
+	nended++;
+	if (seq >= MAXREQ)
+		return;
+	if (req->line_len) {
+		memcpy(cur->line[seq], req->line, REQ_LINE_LEN);
+		cur->line[seq][req->line_len < REQ_LINE_LEN ? req->line_len : REQ_LINE_LEN] = 0;
+		cur->has_line[seq] = 1;
+	}
+	if (req->flags & REQ_F_TRACE) {
+		memcpy(cur->trace[seq], req->trace, 16);
+		cur->has_trace[seq] = 1;
+	}
+}
+
+static void shim_aborted(u64 id)
+{
+	(void)id;
+}
+
+static struct conn conn;
+static struct carrier carrier;
+static u64 now;
+
+static void call(bool rx, struct call_data *d)
+{
+	shim_scratch_dirty();
+	on_client_data(&conn, conn.ref.sk, &carrier, rx, d, ++now);
+}
+
+/* Answer `n` more requests: a write of as many responses with no body. */
+static void answer(u32 n)
+{
+	static const char one[] = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+	static char buf[16 * (sizeof(one) - 1)];
+
+	while (n) {
+		u32 k = n < 16 ? n : 16;
+		struct call_data d = {};
+
+		for (u32 i = 0; i < k; i++)
+			memcpy(buf + i * (sizeof(one) - 1), one, sizeof(one) - 1);
+		d.nseg = 1;
+		d.base[0] = (u64)(uintptr_t)buf;
+		d.len[0] = d.total = k * (sizeof(one) - 1);
+		call(false, &d);
+		n -= k;
+	}
+}
+
+/*
+ * One call of the stream's bytes [p, end), cut into buffers at `segcuts`
+ * (fractions of 256): as an iovec array (call_iovecs), or, with `hole`, as
+ * given buffers the end of which is not seen.
+ */
+static void put_call(struct call_data *d, const u8 *data, size_t p, size_t end, const int *segcuts,
+		     int nseg_cuts)
+{
+	static struct iovec iov[HTTP_SEGS];
+	size_t clen = end - p, pos = p;
+	int ns = 0;
+
+	memset(d, 0, sizeof(*d));
+	if (vec) {
+		size_t k = 0;
+
+		for (size_t off = 0; off < clen; off += vec) {
+			VEC[k].iov_base = (void *)(data + p + off);
+			VEC[k].iov_len = clen - off < (size_t)vec ? clen - off : (size_t)vec;
+			k++;
+		}
+		call_iovecs(d, (u64)(uintptr_t)VEC, k, clen);
+		d->total = clen;
+		return;
+	}
+	for (int s = 0; s < nseg_cuts && ns < HTTP_SEGS - 1; s++) {
+		size_t q = pos + (clen ? (size_t)segcuts[s] * clen / 256 : 0);
+
+		if (q < p)
+			q = p;
+		iov[ns].iov_base = (void *)(data + p);
+		iov[ns].iov_len = q - p;
+		ns++;
+		p = q;
+	}
+	iov[ns].iov_base = (void *)(data + p);
+	iov[ns].iov_len = end - p;
+	ns++;
+	if (!hole) {
+		call_iovecs(d, (u64)(uintptr_t)iov, ns, clen);
+		d->total = clen;
+		return;
+	}
+	/* Given buffers, the end of the last from `hole` on not seen (no address). */
+	for (int i = 0; i < ns; i++) {
+		d->base[i] = (u64)(uintptr_t)iov[i].iov_base;
+		d->len[i] = iov[i].iov_len;
+	}
+	d->nseg = ns;
+	d->total = clen;
+	{
+		u32 last = ns - 1;
+		u64 keep = d->len[last] * hole / 256;
+		size_t from = end - (d->len[last] - keep);
+
+		if (from == end || (!keep && !last))
+			return; /* nothing left out, or the first buffer, which is always seen */
+		if (keep && last + 1 < HTTP_SEGS) {
+			d->base[last + 1] = 0;
+			d->len[last + 1] = d->len[last] - keep;
+			d->len[last] = keep;
+			d->nseg++;
+		} else {
+			from = end - d->len[last];
+			d->base[last] = 0;
+		}
+		for (size_t i = from; i < end && i < MAXLEN; i++)
+			hole_bad |= !in_body[i];
 	}
 }
 
 static void blame_run(const u8 *data, size_t len, const size_t *cuts, int ncuts, const int *segcuts,
 		      int nseg_cuts, struct result *r)
 {
-	static struct http_run X;
-	struct http_run *x = &X;
-	struct http_dir rx;
-	char rx_line[REQ_LINE_LEN];
-	u32 pushed = 0;
 	size_t pos = 0;
+	u32 answered = 0;
 
 	memset(r, 0, sizeof(*r));
-	memset(&rx, 0, sizeof(rx));
-	rx.first = 1; /* a connection followed from its accept (conn_new) */
-	memset(rx_line, 0, sizeof(rx_line));
-	for (int c = 0; c <= ncuts && !r->gave_up; c++) {
+	stream = data;
+	cur = r;
+	nstarted = 0;
+	nended = 0;
+	memset(&conn, 0, sizeof(conn));
+	/* A connection followed from its accept (conn_new). */
+	conn_begin(&conn, CONN_CLIENT, true);
+	conn.ref.sk = 0x1000;
+	conn.ref.id = 1;
+	memset(&carrier, 0, sizeof(carrier));
+	shim_reset();
+	shim_loop_seen = seen;
+	for (int c = 0; c <= ncuts; c++) {
 		size_t end = c < ncuts ? cuts[c] : len;
-		size_t clen = end - pos;
-		u32 carried, pushed_before = pushed;
+		struct call_data d;
+		u8 was;
 
 		if (end < pos)
 			continue;
-		memset(x, 0x5a, sizeof(*x)); /* scratch is not cleared between calls */
-		/* on_client_read */
-		carried = rx.st == HS_LINE && rx.lpos >= 4;
-		/* http_parse */
-		x->h = rx;
-		x->is_resp = 0;
-		x->nstart = 0;
-		x->head_new = 0;
-		x->nlines = 0;
-		x->trace_mask = 0;
-		x->trace_prev_ok = 0;
-		x->ndone = 0;
-		x->desync = 0;
-		x->upgraded = 0;
-		x->si = 0;
-		x->so = 0;
-		x->buf_si = ~0u;
-		x->buf_len = 0;
-		x->head_mask = 0;
-		x->iov_seg = HTTP_SEGS;
-		x->iov_left = 0;
-		/* split the call into up to 4 segments (an iovec) */
-		{
-			size_t p = pos;
-			int ns = 0;
-
-			for (int s = 0; s < nseg_cuts && ns < HTTP_SEGS - 1; s++) {
-				size_t q = pos + (clen ? (size_t)segcuts[s] * clen / 256 : 0);
-				if (q < p)
-					q = p;
-				x->seg_base[ns] = (u64)(uintptr_t)(data + p);
-				x->seg_len[ns] = q - p;
-				ns++;
-				p = q;
-			}
-			x->seg_base[ns] = (u64)(uintptr_t)(data + p);
-			x->seg_len[ns] = end - p;
-			ns++;
-			x->nseg = ns;
+		put_call(&d, data, pos, end, segcuts, nseg_cuts);
+		was = conn.proto;
+		call(true, &d);
+		/* A connection HTTP/1 has is never HTTP/2's after (on_client_data). */
+		if (was == PROTO_HTTP1 && conn.proto != PROTO_HTTP1) {
+			fprintf(stderr, "MISMATCH http1-taken-by-h2 at %zu\n", pos);
+			abort();
 		}
-		if (vec && end > pos)
-			put_vec(x, data + pos, end - pos);
-		put_hole(x, end);
-		if (x->h.st == HS_LINE)
-			memcpy(x->cur_line, rx_line, REQ_LINE_LEN);
-		if (x->h.st == HS_UNSYNC && x->nseg && x->seg_len[0] >= 4 && x->seg_base[0]) {
-			u32 word;
-			memcpy(&word, (void *)(uintptr_t)x->seg_base[0], 4);
-			if (http_method(word))
-				http_reset(&x->h);
+		if (getenv("H1_DEBUG")) {
+			fprintf(stderr, "call %zu..%zu rec %d hole %d vec %d:", pos, end, rec, hole,
+				vec);
+			for (u32 i = 0; i < d.nseg && i < HTTP_SEGS; i++)
+				fprintf(stderr, " [%s%llu]", d.base[i] ? "" : "unseen ",
+					(unsigned long long)d.len[i]);
+			fprintf(stderr, " -> st %u desync %u begun %u\n", conn.rx.st,
+				shim_bumps[REQ_PARSE_DESYNC], begun());
 		}
-		{
-			void *ctx = x;
-			u32 prev_nstart = 0;
-
-			for (u32 i = 0; i < HTTP_STEPS; i++) {
-				/* stream offset of the byte about to be stepped */
-				size_t off = pos;
-				for (u32 s = 0; s < x->si && s < x->nseg; s++)
-					off += x->seg_len[s];
-				off += x->so;
-				{
-					u8 st = x->h.st;
-					u32 si = x->si;
-					u64 so = x->so;
-					long stop = http_step(i, &ctx);
-
-					if (rec && body_state(st) && x->si == si)
-						for (u64 k = so;
-						     k < x->so && off + (k - so) < MAXLEN; k++)
-							in_body[off + (k - so)] = 1;
-					if (stop)
-						break;
-				}
-				if (x->nstart != prev_nstart) {
-					if (pushed_before + x->nstart - 1 < MAXREQ)
-						r->start_off[pushed_before + x->nstart - 1] = off;
-					prev_nstart = x->nstart;
-				}
-			}
-		}
-		for (int i = 0; i < HTTP_SEGS; i++) {
-			if (x->si >= x->nseg || x->si >= HTTP_SEGS ||
-			    x->so < x->seg_len[x->si & 3] || (x->si == x->iov_seg && x->iov_left))
-				break;
-			x->si++;
-			x->so = 0;
-		}
-		if (x->si < x->nseg && x->h.st != HS_UNSYNC)
-			http_lost(x);
-		rx = x->h;
-		if (x->h.st == HS_LINE)
-			memcpy(rx_line, x->cur_line, REQ_LINE_LEN);
-
-		/* on_client_read, after the parse */
-		if (x->desync || x->nstart > HTTP_BATCH) {
+		/*
+		 * Lost, or taken for HTTP/2: before the first request has begun,
+		 * a call that is the preface, or frames end to end, gets HTTP/2
+		 * in step (request/http2.h: h2_sync); one begun inside a PROXY
+		 * header never does. Not one of blame's requests is seen after.
+		 */
+		if (shim_bumps[REQ_PARSE_DESYNC] || conn.proto == PROTO_HTTP2) {
+			if (conn.proto == PROTO_HTTP2 && getenv("H1_H2_TAKEN"))
+				abort();
 			r->gave_up = 1;
 			r->gave_up_at = (int)pos;
+			r->h2_taken = conn.proto == PROTO_HTTP2;
 			break;
 		}
-		pushed += x->nstart;
-		for (u32 i = 0; i < REQ_QUEUE && i < x->nlines; i++) {
-			u32 seq = i < carried ? pushed_before - 1 : pushed_before + (i - carried);
-			if (seq >= pushed || seq >= MAXREQ)
-				continue;
-			memcpy(r->line[seq], x->lines[i], REQ_LINE_LEN);
-			r->line[seq]
-			       [x->line_len[i] < REQ_LINE_LEN ? x->line_len[i] : REQ_LINE_LEN] = 0;
-			r->has_line[seq] = 1;
-			if ((x->trace_mask >> i) & 1) {
-				memcpy(r->trace[seq], x->traces[i], 16);
-				r->has_trace[seq] = 1;
-			}
-		}
-		if (x->trace_prev_ok && pushed_before > 0 && pushed_before - 1 < MAXREQ) {
-			memcpy(r->trace[pushed_before - 1], x->trace_prev, 16);
-			r->has_trace[pushed_before - 1] = 1;
+		/* All but the last begun: its headers may still come. */
+		if (begun() > answered + 1) {
+			answer(begun() - 1 - answered);
+			answered = begun() - 1;
 		}
 		pos = end;
 	}
-	r->nreq = pushed < MAXREQ ? pushed : MAXREQ;
+	if (!r->gave_up) {
+		answer(begun() - answered);
+		/* Every request answered: each one blame started is over. */
+		if (nended != nstarted) {
+			fprintf(stderr, "MISMATCH not-ended (%u of %u)\n", nstarted - nended,
+				nstarted);
+			abort();
+		}
+	}
+	/* The answers are blame's own to read: they are never lost. */
+	if (!r->gave_up && shim_bumps[REQ_PARSE_DESYNC])
+		abort();
+	shim_loop_seen = NULL;
+	r->nreq = begun() < MAXREQ ? begun() : MAXREQ;
 }
 
 static const char *ref_reason;
@@ -587,11 +654,16 @@ int LLVMFuzzerTestOneInput(const u8 *in, size_t n)
 	vec = len ? 1 + data[len - 1] % 41 : 1;
 	if (len && !B.gave_up && len / vec < MAXVEC && 2 * len + 16 <= HTTP_STEPS) {
 		blame_run(data, len, cuts, ncuts, segcuts, 0, &V);
-		if (V.gave_up)
+		/*
+		 * Whether HTTP/2 can take the connection (before the first
+		 * request) depends on how the call is given: of buffers given
+		 * one by one, h2_sync reads only the first.
+		 */
+		if (V.gave_up && !V.h2_taken)
 			report("vectored-given-up", 0, data, len);
-		if (V.nreq != B.nreq)
+		if (!V.gave_up && V.nreq != B.nreq)
 			report("vectored-count", 0, data, len);
-		for (int i = 0; i < B.nreq && i < REQ_QUEUE; i++) {
+		for (int i = 0; !V.gave_up && i < B.nreq && i < REQ_QUEUE; i++) {
 			if (B.has_line[i] != V.has_line[i] ||
 			    (B.has_line[i] && strcmp(B.line[i], V.line[i])))
 				report("vectored-line", i, data, len);

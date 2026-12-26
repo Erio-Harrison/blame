@@ -1,8 +1,9 @@
 /*
  * blame's kernel side of HTTP/2 on one connection, as it is: a call goes to
- * h2_call() of src/bpf/request/http2.h, which gets the direction in step,
- * runs the frame parser (src/bpf/proto/http2.h) over it and makes requests
- * of streams (shim.h has the rest of the kernel's world), for
+ * on_client_data() of src/bpf/request/http2.h, whose h2_call() gets the
+ * direction in step, runs the frame parser (src/bpf/proto/http2.h) over it
+ * and makes requests of streams (shim.h has the rest of the kernel's world;
+ * a connection HTTP/1 takes is not followed here), for
  * hpack/fuzz_targets/h2names.rs: what it sends of each call goes to the
  * caller's functions, the header block parts as the agent gets them.
  */
@@ -68,8 +69,7 @@ size_t h2k_conn_size(void)
 void h2k_conn_init(struct conn *c, u64 id, int fresh)
 {
 	memset(c, 0, sizeof(*c));
-	c->cls = CONN_CLIENT;
-	c->fresh = fresh;
+	conn_begin(c, CONN_CLIENT, fresh);
 	c->ref.sk = 0x1000;
 	c->ref.id = id;
 	shim_reset();
@@ -77,8 +77,9 @@ void h2k_conn_init(struct conn *c, u64 id, int fresh)
 
 /*
  * One call of `rx` (the client's bytes) or not, of `total` bytes in `nseg`
- * buffers (a base of 0: not seen), vectored or given (`vec`), as h2_call()
- * takes it. Returns 0: not followed (the direction is not in step); 1:
+ * buffers (a base of 0: not seen), vectored or given (`vec`), as
+ * on_client_data() takes it. Returns 0: not followed (the direction is not
+ * in step, or HTTP/1 has the connection); 1:
  * followed; 2: lost (out of step from here, both directions, and every
  * stream given up).
  */
@@ -110,7 +111,9 @@ int h2k_call(struct conn *c, int rx, const u64 *base, const u64 *len, int nseg, 
 	call_tx = !rx;
 	shim_bumps[REQ_H2_LOST] = 0;
 	shim_scratch_dirty();
-	h2_call(c, c->ref.sk, &cr, rx, &d, 1);
+	on_client_data(c, c->ref.sk, &cr, rx, &d, 1);
+	if (c->proto == PROTO_HTTP1)
+		return 0;
 	if (shim_bumps[REQ_H2_LOST])
 		return 2;
 	return dir->synced;
