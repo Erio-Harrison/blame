@@ -17,7 +17,10 @@
  *           library's pieces);
  *   byte 1: low 4 bits, where the connection is joined: 0 = followed from
  *           its first byte; k = the direction is not in step, and calls
- *           before the k-th are not seen at all;
+ *           before the k-th are not seen at all; bit 7, followed from its
+ *           first byte, the client's: a PROXY protocol version 2 header
+ *           (bits 4-6: 12 address bytes and 7 bytes of TLVs a step) comes
+ *           with the preface, in its first read;
  *   then the cut bytes, then the stream.
  *
  * A stretch is the calls from where blame gets in step to where it gives
@@ -538,9 +541,19 @@ int LLVMFuzzerTestOneInput(const u8 *in, size_t n)
 		static const u8 settings[9] = { 0, 0, 0, 4 };
 		struct call_data d = {};
 
+		static u8 proxied[16 + 12 + 7 * 7 + 24] = "\r\n\r\n\0\r\nQUIT\n\x21\x11";
+		size_t plen = 12 + 7 * ((in[1] >> 4) & 7);
+
 		d.nseg = 1;
 		d.base[0] = tx ? (u64)(uintptr_t)settings : (u64)(uintptr_t)preface;
 		d.len[0] = d.total = tx ? sizeof(settings) : 24;
+		if (!tx && in[1] & 0x80) {
+			proxied[14] = 0;
+			proxied[15] = (u8)plen;
+			memcpy(proxied + 16 + plen, preface, 24);
+			d.base[0] = (u64)(uintptr_t)proxied;
+			d.len[0] = d.total = 16 + plen + 24;
+		}
 		cur_out = &C;
 		shim_scratch_dirty();
 		on_client_data(&conn, conn.ref.sk, &carrier, !tx, &d, ++now);
