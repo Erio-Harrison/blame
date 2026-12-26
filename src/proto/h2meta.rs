@@ -31,7 +31,8 @@ use std::{
 };
 
 use crate::wire::{
-    H2F_PATH_LEN, H2F_REQUEST, H2F_RESPONSE, H2Fields, H2H_FRAME_START, H2H_FROM_START, H2Headers,
+    H2F_PATH_LEN, H2F_REQUEST, H2F_RESPONSE, H2Fields, H2H_FRAME_START, H2H_FROM_START,
+    H2H_PICKED_UP, H2Headers,
 };
 
 use super::hpack::{Decoder, Seen};
@@ -206,13 +207,12 @@ pub struct H2Meta {
     clock: u64,
 }
 
-/// The trace id in `00-<32 hex>-<16 hex>-<2 hex>`.
+/// The trace id in `00-<32 hex>-<16 hex>-<2 hex>`; not one of zeros,
+/// which says there is none (as HTTP/1's and the process's are taken).
 fn trace_id(traceparent: &[u8]) -> Option<[u8; 32]> {
     let id: [u8; 32] = traceparent.get(3..35)?.try_into().ok()?;
-    (traceparent.get(2) == Some(&b'-')
-        && traceparent.get(35) == Some(&b'-')
-        && id.iter().all(u8::is_ascii_hexdigit))
-    .then_some(id)
+    (traceparent.get(2) == Some(&b'-') && traceparent.get(35) == Some(&b'-') && valid_id(&id))
+        .then_some(id)
 }
 
 /// A trace or span id as the header spells it: hex digits, not all zero.
@@ -283,11 +283,14 @@ impl H2Meta {
         let tx = head.tx != 0;
         if head.seq == 0 {
             // The direction got in step: a new connection, or one picked up
-            // again after it was lost.
+            // again after it was lost. The other gets in step on its own
+            // and starts again then (its own part 0): its table is not this
+            // one's, and the server's may well be in step already, its
+            // table known (it was dropped here, and every status after
+            // that the table gave was lost with it).
             if !tx {
                 conn.streams.clear();
                 conn.opened.clear();
-                conn.tx = Dir::new(false);
             }
             let dir = if tx { &mut conn.tx } else { &mut conn.rx };
             *dir = Dir::new(head.bits & H2H_FROM_START != 0);
@@ -304,6 +307,18 @@ impl H2Meta {
             if conn.opened.len() > OPENED_PER_CONN {
                 conn.opened.pop_first();
             }
+        }
+        if head.bits & H2H_PICKED_UP != 0 {
+            // Of the call the direction got in step at by the look of its
+            // bytes, which may be a body's (frames sent as data): a block
+            // read from them may name a stream wrongly, and what it added
+            // to the table the real one does not have. The table is picked
+            // up from the next block after it, as from any block: what is
+            // known of it from there on is right.
+            let seq = dir.next_seq;
+            *dir = Dir::new(false);
+            dir.next_seq = seq;
+            return;
         }
         if dir.midway {
             // A block starts with a HEADERS frame.
@@ -552,7 +567,7 @@ mod tests {
     use crate::wire::EventHeader;
     use fluke_hpack::Encoder;
 
-    use crate::proto::hpack::TestEncoder;
+    use super::super::hpack::TestEncoder;
 
     fn head(conn: u64, seq: u32, sid: u32, tx: bool, flags: u8, bits: u8, left: u16) -> H2Headers {
         // SAFETY: plain integers; all zeroes is a valid value.
@@ -761,6 +776,81 @@ mod tests {
             meta.take_at(7, 13, 2_000).unwrap().path.as_deref(),
             Some("/items")
         );
+    }
+
+    #[test]
+    fn blocks_of_the_call_a_direction_got_in_step_at_are_not_believed() {
+        // A body that is frames, read alone, got the direction in step:
+        // its block names a stream and adds a path to the table.
+        let mut fake = TestEncoder::new();
+        let mut real = TestEncoder::new();
+        let mut meta = H2Meta::default();
+        let picked = H2H_FRAME_START | H2H_PICKED_UP;
+        let block = fake.encode(&[(":path", "/decoy/Wrong")]);
+        meta.on_headers(&head(7, 0, 1, false, FLAG_END_HEADERS, picked, 0), &block);
+        // The real table had /a/One before; the next block adds /b/Two, and
+        // the one after names /a/One by the table, where the decoy's went.
+        let _ = real.encode(&[(":path", "/a/One")]);
+        let block = real.encode(&[(":path", "/b/Two")]);
+        meta.on_headers(
+            &head(7, 1, 3, false, FLAG_END_HEADERS, H2H_FRAME_START, 0),
+            &block,
+        );
+        let block = real.encode(&[(":path", "/a/One")]);
+        meta.on_headers(
+            &head(7, 2, 5, false, FLAG_END_HEADERS, H2H_FRAME_START, 0),
+            &block,
+        );
+        assert_eq!(meta.take(7, 1).and_then(|m| m.path), None);
+        assert_eq!(
+            meta.take(7, 3).and_then(|m| m.path).as_deref(),
+            Some("/b/Two")
+        );
+        assert_eq!(meta.take(7, 5).and_then(|m| m.path), None);
+    }
+
+    #[test]
+    fn the_server_s_table_is_kept_when_the_client_s_side_gets_in_step() {
+        let mut server = TestEncoder::new();
+        let mut meta = H2Meta::default();
+        let block = server.encode(&[(":status", "200"), ("grpc-status", "4")]);
+        meta.on_headers(
+            &head(7, 0, 1, true, FLAG_END_HEADERS | FLAG_END_STREAM, WHOLE, 0),
+            &block,
+        );
+        // The client's side gets in step after the server's did.
+        let block = TestEncoder::new().encode(&[(":path", "/x.S/U")]);
+        meta.on_headers(
+            &head(7, 0, 3, false, FLAG_END_HEADERS, H2H_FRAME_START, 0),
+            &block,
+        );
+        // Named by the server's table.
+        let block = server.encode(&[(":status", "200"), ("grpc-status", "4")]);
+        meta.on_headers(
+            &head(7, 1, 3, true, FLAG_END_HEADERS | FLAG_END_STREAM, WHOLE, 0),
+            &block,
+        );
+        let got = meta.take(7, 3).unwrap();
+        assert_eq!(
+            (got.path.as_deref(), got.grpc_status),
+            (Some("/x.S/U"), Some(4))
+        );
+    }
+
+    #[test]
+    fn a_trace_id_of_zeros_in_a_block_is_none() {
+        let mut client = Encoder::new();
+        let mut meta = H2Meta::default();
+        let block = client.encode(vec![
+            (&b":path"[..], &b"/x.S/U"[..]),
+            (
+                &b"traceparent"[..],
+                &b"00-00000000000000000000000000000000-00f067aa0ba902b7-01"[..],
+            ),
+        ]);
+        meta.on_headers(&head(7, 0, 1, false, FLAG_END_HEADERS, WHOLE, 0), &block);
+        let got = meta.take(7, 1).unwrap();
+        assert_eq!((got.path.as_deref(), got.trace), (Some("/x.S/U"), None));
     }
 
     #[test]

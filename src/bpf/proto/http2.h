@@ -77,7 +77,13 @@ struct h2_dir {
 	u32 cont_sid;
 	/* The payload being passed is a header block's: it goes to user space. */
 	u8 hb;
-	u8 _pad[3];
+	/*
+	 * Bytes of this direction went by while it was not in step: it is not
+	 * followed from its first byte, even on a connection that is (kept
+	 * across getting in step: h2_sync).
+	 */
+	u8 missed;
+	u8 _pad[2];
 	/* Parts of header blocks seen in this direction so far. */
 	u32 hseq;
 	/* The frame being passed ends this stream, once all of it has gone by; 0 = none. */
@@ -129,13 +135,15 @@ struct h2_run {
 	u32 steps;
 	u8 is_tx;
 	u8 lost;
-	/* The connection was followed from its first byte. */
+	/* The direction was followed from its first byte (H2H_FROM_START). */
 	u8 fresh;
 	/* The call opened a stream. */
 	u8 opened;
 	/* Part of a header block was sent to the agent. */
 	u8 exported;
-	u8 _pad[3];
+	/* The call got the direction in step by what its bytes look like (H2H_PICKED_UP). */
+	u8 picked;
+	u8 _pad[2];
 	/* The connection (conn.ref.id), for the header events. */
 	u64 conn;
 	u64 cgroup_id;
@@ -186,7 +194,8 @@ static __always_inline void h2_export(struct h2_run *x, u64 n)
 	e->tx = x->is_tx;
 	e->frame_type = h->hdr[3];
 	e->frame_flags = h->hdr[4];
-	e->bits = (h->skip == frame_len ? H2H_FRAME_START : 0) | (x->fresh ? H2H_FROM_START : 0);
+	e->bits = (h->skip == frame_len ? H2H_FRAME_START : 0) | (x->fresh ? H2H_FROM_START : 0) |
+		  (x->picked ? H2H_PICKED_UP : 0);
 	e->len = len;
 	e->left = h->skip - len > 0xffff ? 0xffff : h->skip - len;
 	/* Woken like for requests: only when the buffer is filling up. */

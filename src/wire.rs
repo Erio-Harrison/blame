@@ -520,9 +520,14 @@ pub const TASK_SAMPLE_LEN: usize = 512;
 
 /// [`H2Headers::bits`]: the first bytes of the frame's payload.
 pub const H2H_FRAME_START: u8 = 1;
-/// [`H2Headers::bits`]: the connection was followed from its first byte, so
+/// [`H2Headers::bits`]: the direction was followed from its first byte, so
 /// its header blocks can be decoded.
 pub const H2H_FROM_START: u8 = 2;
+/// [`H2Headers::bits`]: of the call that got the direction in step by what
+/// its bytes look like (frames from first to last, or ending a run of
+/// them), not from its first byte. Such bytes may be a payload's (a body
+/// that is frames itself): no header block of them is to be believed.
+pub const H2H_PICKED_UP: u8 = 4;
 
 /// What precedes the bytes in an HTTP/2 header event: part of the payload of
 /// a HEADERS or CONTINUATION frame on a client-facing connection, in the

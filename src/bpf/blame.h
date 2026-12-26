@@ -468,8 +468,15 @@ struct request_event {
 /* h2_headers_event.bits */
 /* The first bytes of the frame's payload. */
 #define H2H_FRAME_START 1
-/* The connection was followed from its first byte, so its header blocks can be decoded. */
+/* The direction was followed from its first byte, so its header blocks can be decoded. */
 #define H2H_FROM_START 2
+/*
+ * Of the call that got a direction in step by what its bytes look like
+ * (frames from first to last, or ending a run of them), not from its first
+ * byte: they may be a payload's, and no header block of them is to be
+ * believed.
+ */
+#define H2H_PICKED_UP 4
 
 /*
  * Part of the payload of a HEADERS or CONTINUATION frame on a client-facing

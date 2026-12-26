@@ -82,6 +82,7 @@ __noinline bool h2_chain_iov(u64 iov, u64 iovcnt, u64 total, u64 kern)
 static __always_inline bool h2_sync(struct h2_dir *dir, bool rx, bool fresh, struct call_data *d)
 {
 	u64 base = d->base[0], len = d->len[0];
+	u8 missed = dir->missed;
 
 	if (!d->total)
 		return false;
@@ -106,6 +107,7 @@ static __always_inline bool h2_sync(struct h2_dir *dir, bool rx, bool fresh, str
 		dir->joined = 1;
 	}
 	dir->synced = 1;
+	dir->missed = missed;
 	return true;
 }
 
@@ -274,15 +276,26 @@ static __always_inline bool h2_call(struct conn *c, u64 sk, struct carrier *cr, 
 		.now = now,
 		.tid = (u32)cur_pid_tgid(),
 	};
-	bool owner = false;
+	bool owner = false, picked = false;
 	u32 zero = 0;
 	struct h2_run *x;
 
 	if (!dir->synced) {
-		if (!h2_sync(dir, rx, c->fresh, d))
+		if (!h2_sync(dir, rx, c->fresh, d)) {
+			if (d->total)
+				dir->missed = 1;
 			return c->proto == PROTO_HTTP2;
+		}
 		c->proto = PROTO_HTTP2;
 		owner = rx;
+		/*
+		 * In step by what the bytes look like, where they are not the
+		 * direction's first: they may be a body that is frames, and a
+		 * header block read from them would name a stream wrongly and
+		 * fill the table with what the real one never had. The agent
+		 * passes over those of this call (src/proto/h2meta.rs).
+		 */
+		picked = dir->joined && !(c->fresh && !dir->missed);
 	}
 	x = bpf_map_lookup_elem(&REQ_SCRATCH_H2, &zero);
 	if (!x)
@@ -308,7 +321,9 @@ static __always_inline bool h2_call(struct conn *c, u64 sk, struct carrier *cr, 
 	x->steps = 0;
 	x->is_tx = !rx;
 	x->lost = 0;
-	x->fresh = c->fresh;
+	/* Its header blocks can be decoded: followed from its first byte. */
+	x->fresh = c->fresh && !dir->missed;
+	x->picked = picked;
 	x->opened = 0;
 	x->exported = 0;
 	x->conn = c->ref.id;
