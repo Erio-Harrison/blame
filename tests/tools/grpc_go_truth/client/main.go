@@ -16,6 +16,9 @@
 // parameters as the name of a protobuf HelloRequest: what the tonic server
 // speaks.
 //
+// With GRPC_GAP_MS set, a CS or BI call lasts until the end: it sends a
+// message every that many ms, the first one that long after it began.
+//
 // With GRPC_TLS set, the calls go over TLS (the certificate not checked).
 package main
 
@@ -72,6 +75,8 @@ func main() {
 		<-term
 		stop.Store(true)
 	}()
+	gapMs, _ := strconv.Atoi(os.Getenv("GRPC_GAP_MS"))
+	gap := time.Duration(gapMs) * time.Millisecond
 	co := grpc.ForceCodec(raw{})
 	for c := 0; c < conns; c++ {
 		creds := insecure.NewCredentials()
@@ -139,6 +144,14 @@ func main() {
 							sends := 1
 							if kind != "SS" {
 								sends = 3
+							}
+							for gap > 0 && kind != "SS" && time.Now().Before(end) && !stop.Load() {
+								time.Sleep(gap)
+								st.SendMsg(msg())
+								if kind == "BI" {
+									st.RecvMsg(&rep)
+								}
+								sends = 0
 							}
 							for i := 0; i < sends; i++ {
 								st.SendMsg(msg())

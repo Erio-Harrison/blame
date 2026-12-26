@@ -77,7 +77,8 @@ static __always_inline void req_abort(u64 id)
  * if it did not run again. While it is off its thread at the end, the time
  * since is no park of it (that would be counted when it is back, after the
  * request is gone), so the two never overlap with request_event.parked_ns.
- * REQ_F_HANDLER_TIMED if known.
+ * REQ_F_HANDLER_TIMED if known: not for a handler told after it had begun
+ * (handler_late), whose first run was not seen.
  *
  * Unless it was not done but waiting: it parked for a reason (a channel, a
  * lock; not merely taken off its thread), and the units it spawned were given
@@ -98,7 +99,7 @@ static __always_inline u8 handler_times(u64 id, const struct req_state *req, u64
 	*before = 0;
 	*after = 0;
 	*runnable = (u64)-1;
-	if (!on || !unit_moves(&req->first_unit))
+	if (!on || !unit_moves(&req->first_unit) || req->handler_late)
 		return 0;
 	b = bpf_map_lookup_elem(&UNIT_BINDING, &req->first_unit);
 	if (b && b->req_id == id && b->source == SRC_RUNTIME && b->ran)

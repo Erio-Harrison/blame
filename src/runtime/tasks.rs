@@ -26,16 +26,22 @@
 //!   not hold where another may. Ruling a position out for one such task is
 //!   what once left only the newest-stream position standing.
 //!
-//! Positions that pass both are trusted once each has shown enough different
-//! ids and no other one could still join them. A kind of task in which no
+//! Positions that pass both are trusted once each has shown enough streams
+//! (a stream is an id on a connection: the same ids come up on every
+//! connection), more than one id among them, and no other one could still
+//! join them. A kind of task in which no
 //! position holds, many times in a row, is given up on.
 
 use std::collections::{HashMap, HashSet};
 
 use crate::wire::{TASK_SAMPLE_LEN, TaskSampleEvent};
 
-/// Different ids a position must have shown before it is trusted.
-const IDS_NEEDED: usize = 8;
+/// Different streams a position must have shown before it is trusted.
+const STREAMS_NEEDED: usize = 8;
+/// Different ids there must be among them: a place that holds one value in
+/// every task is not a stream's id, on however many connections that value
+/// is the id of a stream.
+const IDS_NEEDED: usize = 2;
 /// Spawns looked at before a kind of task is given up on.
 const SAMPLES_MAX: u32 = 256;
 /// Spawns in a row in which no position holds a stream id, before a kind of
@@ -60,8 +66,10 @@ const FAILS_ONE_IN: u32 = 4;
 
 #[derive(Default)]
 struct Position {
-    /// Different ids it has shown while holding.
-    seen: HashSet<u32>,
+    /// Different streams (connection's task, id) it has shown while holding.
+    seen: HashSet<(u64, u32)>,
+    /// Different ids among them.
+    ids: HashSet<u32>,
     /// Tasks in which it did not hold and another position did.
     fails: u32,
     /// Tasks in which it showed what it showed at the connection's previous spawn.
@@ -122,7 +130,9 @@ impl Calibrator {
             kind.held += 1;
             for &(at, value) in &holding {
                 kind.last.insert((event.parent, at), value);
-                kind.positions.entry(at).or_default().seen.insert(value);
+                let position = kind.positions.entry(at).or_default();
+                position.seen.insert((event.parent, value));
+                position.ids.insert(value);
             }
             for (at, position) in &mut kind.positions {
                 if !holding.iter().any(|(held, _)| held == at) {
@@ -134,10 +144,13 @@ impl Calibrator {
         let passes = |position: &Position| {
             position.repeats < REPEATS_MAX && position.fails * FAILS_ONE_IN <= held
         };
+        let enough = |position: &Position| {
+            position.seen.len() >= STREAMS_NEEDED && position.ids.len() >= IDS_NEEDED
+        };
         let mut trusted: Vec<u16> = kind
             .positions
             .iter()
-            .filter(|(_, position)| passes(position) && position.seen.len() >= IDS_NEEDED)
+            .filter(|(_, position)| passes(position) && enough(position))
             .map(|(&at, _)| at)
             .collect();
         trusted.sort_unstable();
@@ -145,7 +158,7 @@ impl Calibrator {
         let undecided = kind
             .positions
             .values()
-            .any(|position| passes(position) && position.seen.len() < IDS_NEEDED);
+            .any(|position| passes(position) && !enough(position));
         let verdict = if kind.misses >= MISSES_MAX {
             Some(Found::Nowhere)
         } else if !trusted.is_empty() && !undecided {
@@ -223,8 +236,8 @@ mod tests {
             }
         }
         assert_eq!(verdict, Some(Found::At(316, 380)));
-        // Eight different ids were needed, no more.
-        assert_eq!(spawns, 10);
+        // Eight different streams were needed, no more.
+        assert_eq!(spawns, 8);
         // Decided: later samples of this kind say nothing.
         assert_eq!(calibrator.sample(&task(1, 99, 0), opened), None);
     }
@@ -278,5 +291,39 @@ mod tests {
             verdict = calibrator.sample(&task(1, sid, n as u32 * 7919), opened);
         }
         assert_eq!(verdict, Some(Found::At(316, 380)));
+    }
+
+    #[test]
+    fn the_same_few_ids_on_many_connections_are_enough() {
+        let mut calibrator = Calibrator::default();
+        let opened = |_conn: u64, sid: u32| sid < 1000;
+        let mut verdict = None;
+        let mut spawns = 0;
+        // Six connections with four streams each, a connection at a time.
+        'spawns: for parent in 1..=6u64 {
+            for sid in [1, 3, 5, 7] {
+                spawns += 1;
+                verdict = calibrator.sample(&task(parent, sid, spawns * 7919), opened);
+                if verdict.is_some() {
+                    break 'spawns;
+                }
+            }
+        }
+        assert_eq!(verdict, Some(Found::At(316, 380)));
+        assert_eq!(spawns, 8);
+    }
+
+    #[test]
+    fn one_id_on_every_connection_places_nothing() {
+        let mut calibrator = Calibrator::default();
+        let opened = |_conn: u64, sid: u32| sid < 1000;
+        // Every connection has one stream, 1: the place that holds it and
+        // the one that holds 1 in every task are not told apart.
+        for parent in 1..=100u64 {
+            assert_eq!(
+                calibrator.sample(&task(parent, 1, parent as u32 * 7919), opened),
+                None
+            );
+        }
     }
 }

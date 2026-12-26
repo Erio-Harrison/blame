@@ -13,7 +13,10 @@
  *   it the stream id, at a place the compiler chose. User space finds that
  *   place from samples of new tasks (task_sample_event) and records it per
  *   kind of task in TASK_STREAM_OFF; from then on the id is read here and
- *   (connection, stream id) -> request binds the task.
+ *   (connection, stream id) -> request binds the task. A task spawned
+ *   before the place was found is kept (TASK_UNPLACED) and bound the next
+ *   time it is polled once it is: its time is its request's from then on,
+ *   and when it first ran for it is not said (req_state.handler_late).
  *
  * - Any other task bound to a request that spawns one makes the new task a
  *   helper of that request (bind_spawned), where spawned units are followed
@@ -86,6 +89,22 @@ struct {
 	__type(value, struct task_stream_off);
 } TASK_STREAM_OFF SEC(".maps");
 
+/* A task spawned by the task that reads a connection, while its kind had no verdict. */
+struct task_unplaced {
+	struct conn_ref ref;
+	struct task_kind kind;
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, 4096);
+	__type(key, struct unit_key);
+	__type(value, struct task_unplaced);
+} TASK_UNPLACED SEC(".maps");
+
+/* Entries put there and not taken back: nothing is looked up while there are none. */
+s64 task_unplaced_n;
+
 static __always_inline u64 tokio_header_id(u64 header, u64 *vtable)
 {
 	u64 vt = header ? user_u64(header + 16) : 0;
@@ -116,6 +135,8 @@ static __always_inline struct unit_key tokio_task(u32 tgid, u64 id)
 static __always_inline void task_gone(const struct unit_key *unit)
 {
 	unit_gone(unit);
+	if (task_unplaced_n > 0 && !bpf_map_delete_elem(&TASK_UNPLACED, unit))
+		__sync_fetch_and_add(&task_unplaced_n, -1);
 	bpf_map_delete_elem(&TASK_TIMERS, unit);
 	bpf_map_delete_elem(&TOKIO_BLOCKING, unit);
 }
@@ -151,6 +172,49 @@ int up_tokio_release(struct pt_regs *ctx)
 	return 0;
 }
 
+/*
+ * `unit`, about to be polled, was spawned before it was known where its
+ * kind of task keeps its stream's id: if that is known now, the task is
+ * bound to its stream's request, as it would have been when it was spawned.
+ */
+static __noinline int task_place(u64 header, struct unit_key *unit)
+{
+	struct task_unplaced *t;
+	struct task_stream_off *off;
+	struct stream_key skey = {};
+	struct req_state *req;
+	u64 *req_id;
+	u32 a = 0, b = 0;
+
+	if (!unit)
+		return 0;
+	t = bpf_map_lookup_elem(&TASK_UNPLACED, unit);
+	if (!t)
+		return 0;
+	off = bpf_map_lookup_elem(&TASK_STREAM_OFF, &t->kind);
+	if (!off)
+		return 0;
+	if (off->a != TASK_OFF_NONE && conn_of(&t->ref)) {
+		bpf_probe_read_user(&a, sizeof(a), (void *)(header + off->a));
+		bpf_probe_read_user(&b, sizeof(b), (void *)(header + off->b));
+		skey.sk = t->ref.sk;
+		skey.sid = a;
+		req_id = a == b && (a & 1) ? bpf_map_lookup_elem(&REQ_STREAMS, &skey) : NULL;
+		if (req_id) {
+			req = bpf_map_lookup_elem(&REQ_TABLE, req_id);
+			if (req) {
+				req->handler_late = 1;
+				bind_handler(unit, *req_id, skey.sk);
+			}
+		} else if (a != b || !h2_stream_plausible(skey.sk, a)) {
+			bump(GRPC_HANDOFF_UNMATCHED);
+		}
+	}
+	if (!bpf_map_delete_elem(&TASK_UNPLACED, unit))
+		__sync_fetch_and_add(&task_unplaced_n, -1);
+	return 0;
+}
+
 /* A thread starts polling the task whose header is `header` (`blocking`: of the blocking pool). */
 static __always_inline int tokio_poll_enter(u64 header, bool blocking)
 {
@@ -183,6 +247,8 @@ static __always_inline int tokio_poll_enter(u64 header, bool blocking)
 	if (!blocking && (cr->rt.flags & PROC_F_TOKIO_BLOCKING) &&
 	    bpf_map_lookup_elem(&TOKIO_BLOCKING, &unit))
 		cr->in_blocking = 1;
+	if (task_unplaced_n > 0)
+		task_place(header, &unit);
 	now = bpf_ktime_get_boot_ns();
 	/* Its wait to be run since it was woken is on its path (request/path.h). */
 	if (cr->rt.flags & PROC_F_PARK) {
@@ -295,6 +361,22 @@ int up_tokio_poll_blocking_ret(struct pt_regs *ctx)
 	return tokio_poll_leave();
 }
 
+/* A new task of a kind without a verdict yet: kept until there is one (task_place). */
+static __noinline int task_keep(struct task_kind *kind, struct conn_ref *ref, u64 child)
+{
+	struct task_unplaced t = {};
+	struct unit_key unit;
+
+	if (!kind || !ref)
+		return 0;
+	t.ref = *ref;
+	t.kind = *kind;
+	unit = tokio_task(kind->tgid, child);
+	if (!bpf_map_update_elem(&TASK_UNPLACED, &unit, &t, BPF_NOEXIST))
+		__sync_fetch_and_add(&task_unplaced_n, 1);
+	return 0;
+}
+
 SEC("uprobe")
 int up_tokio_spawn(struct pt_regs *ctx)
 {
@@ -376,6 +458,7 @@ int up_tokio_spawn(struct pt_regs *ctx)
 		 */
 		if (bpf_ringbuf_output(&EVENTS, e, sizeof(*e), BPF_RB_FORCE_WAKEUP))
 			bump(RINGBUF_FULL);
+		task_keep(&kind, ref, child);
 		return 0;
 	}
 	if (off->a == TASK_OFF_NONE)

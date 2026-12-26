@@ -1863,8 +1863,11 @@ grpc_case() {
     # Before the handler first ran and after it last left: it first ran no
     # later than the server's handler started, and last left no earlier than
     # it returned. A call whose handler switch the agent missed has its CPU
-    # wrong as well (checked below); those apart, for every call.
-    if (( $(gval handler_timed) == $(gval followed) )); then
+    # wrong as well (checked below); those apart, for every call. Where the
+    # first calls are what the handlers' tasks are placed from (tonic), the
+    # ones under way then, no more than the load has at a time (32), are
+    # bound after they began: when their handler first ran is not said.
+    if (( $(gval followed) - $(gval handler_timed) <= (slack ? 32 : 0) )); then
         handler_parts "$name"
     else
         bad "$name: before/after handler known for $(gval handler_timed) of $(gval followed) followed calls"
@@ -2114,6 +2117,31 @@ if [[ -n "${GO_CMD:=${GO:-$(command -v go || true)}}" ]] \
         # Streaming calls too (service x.S, as the Go server has it): a call's
         # answers are a stream its handler's task is polled for.
         grpc_case tonic-stream 5 "U,SS,CS,BI,T" "$GRPC_PARAMS" -- "$GT_TARGET/release/tonic_truth"
+        # Calls that last as long as the load, two on each of eight
+        # connections, and the first the server has: the same two stream
+        # ids on every connection are what the place of the id is found
+        # from, and the tasks spawned before it was found are those of the
+        # calls, bound when they are next polled.
+        spawn "$GT_TARGET/release/tonic_truth" "$PORT" "$WORK/g_tonic-long.srv" 2
+        SERVER_PID="${_TRACKED[-1]}"
+        sleep 0.5
+        if start_agent "$WORK/g_tonic-long.log" --pid "$SERVER_PID"; then
+            GRPC_GAP_MS=50 "$WORK/grpc_client" "$PORT" 8 2 3 "BI,CS" "1500,0,0,0" >"$WORK/g_tonic-long.cli"
+            stop_agent
+            stop_servers
+            run_checker GRPC "$WORKLOADS/grpc_check.py" "$WORK/g_tonic-long.srv" "$WORK/g_tonic-long.log" "$WORK/g_tonic-long.cli"
+            note "$GRPC"
+            (( $(gval served) == 16 && $(gval by_trace) == 16 && $(gval status_ok) == 16 )) \
+                && ok "tonic-long: every long call is reported once, with its status ($(gval served))" \
+                || bad "tonic-long: served=$(gval served) by_trace=$(gval by_trace) status_ok=$(gval status_ok)"
+            (( $(gval followed) == 16 && $(gval unit_ok) == 16 && $(gval inside) == 16 )) \
+                && ok "tonic-long: time is attributed to each, to the task that ran it" \
+                || bad "tonic-long: followed=$(gval followed) unit_ok=$(gval unit_ok) inside=$(gval inside) of $(gval served)"
+            ge "$(gval cpu_ok_pct)" 95 && le "$(abs "$(gval cpu_err_pct)")" 5 \
+                && ok "tonic-long: CPU time matches the server's ($(gval cpu_ok_pct)% of calls, total $(gval cpu_err_pct)%)" \
+                || bad "tonic-long: CPU time: ok $(gval cpu_ok_pct)%, total $(gval cpu_err_pct)%"
+            expect_no_loss tonic-long "$WORK/g_tonic-long.log" grpc_handoff_unmatched req_h2_lost ringbuf_full req_aborted
+        fi
         # A front in tokio whose requests call out (src/front.rs). Over the
         # HTTP/2 connection all its requests share, the task that owns the
         # connection is woken for every call to send as well as for every

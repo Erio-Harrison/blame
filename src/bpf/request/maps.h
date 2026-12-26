@@ -277,7 +277,11 @@ struct req_state {
 	u8 flags;
 	/* Over with its handler still waiting for its helpers (core.h: req_handler_settle). */
 	u8 handler_waiting;
-	u8 _pad[1];
+	/*
+	 * Its handler was told after it had begun (tokio_tasks.h: task_place):
+	 * when it first ran for it is not known.
+	 */
+	u8 handler_late;
 	/* HTTP/2: the stream. */
 	u32 stream_id;
 	u32 _pad2;
