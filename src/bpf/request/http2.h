@@ -112,6 +112,42 @@ static __always_inline bool h2_sync(struct h2_dir *dir, bool rx, bool fresh, str
 	return true;
 }
 
+/*
+ * What the frame parser starts a call with: where the direction is (`dir`),
+ * the call's bytes, the highest stream opened. What the stream events act
+ * on (the connection, the thread) is the caller's to add.
+ */
+static __always_inline void h2_run_begin(struct h2_run *x, const struct h2_dir *dir,
+					 const struct call_data *d, u32 max_sid, bool rx,
+					 bool fresh, bool picked)
+{
+	x->h = *dir;
+	x->iov = d->iov;
+	x->iovcnt = d->iovcnt;
+	x->iov_kern = d->iov_kern;
+	x->seg_base = d->iov ? 0 : d->base[0];
+	x->seg_len = d->iov ? 0 : d->len[0];
+	x->so = 0;
+	x->left = d->total;
+	/* Given buffers: the first is in seg_base already. */
+	x->si = d->iov ? 0 : 1;
+	x->nseg = d->iov ? 0 : d->nseg;
+#pragma unroll
+	for (int i = 0; i < HTTP_SEGS; i++) {
+		x->sb[i] = d->base[i];
+		x->sl[i] = d->len[i];
+	}
+	x->max_sid = max_sid;
+	x->nev = 0;
+	x->steps = 0;
+	x->is_tx = !rx;
+	x->lost = 0;
+	x->fresh = fresh;
+	x->picked = picked;
+	x->opened = 0;
+	x->exported = 0;
+}
+
 /* What a call's rounds work on. */
 struct h2_pass {
 	struct conn *c;
@@ -301,32 +337,8 @@ static __always_inline bool h2_call(struct conn *c, u64 sk, struct carrier *cr, 
 	x = bpf_map_lookup_elem(&REQ_SCRATCH_H2, &zero);
 	if (!x)
 		return true;
-	x->h = *dir;
-	x->iov = d->iov;
-	x->iovcnt = d->iovcnt;
-	x->iov_kern = d->iov_kern;
-	x->seg_base = d->iov ? 0 : d->base[0];
-	x->seg_len = d->iov ? 0 : d->len[0];
-	x->so = 0;
-	x->left = d->total;
-	/* Given buffers: the first is in seg_base already. */
-	x->si = d->iov ? 0 : 1;
-	x->nseg = d->iov ? 0 : d->nseg;
-#pragma unroll
-	for (int i = 0; i < HTTP_SEGS; i++) {
-		x->sb[i] = d->base[i];
-		x->sl[i] = d->len[i];
-	}
-	x->max_sid = c->h2_max_sid;
-	x->nev = 0;
-	x->steps = 0;
-	x->is_tx = !rx;
-	x->lost = 0;
 	/* Its header blocks can be decoded: followed from its first byte. */
-	x->fresh = c->fresh && !dir->missed;
-	x->picked = picked;
-	x->opened = 0;
-	x->exported = 0;
+	h2_run_begin(x, dir, d, c->h2_max_sid, rx, c->fresh && !dir->missed, picked);
 	x->conn = c->ref.id;
 	x->cgroup_id = bpf_get_current_cgroup_id();
 	x->tgid = c->tgid;
