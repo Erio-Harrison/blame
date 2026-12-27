@@ -523,6 +523,10 @@ pub const H2H_FROM_START: u8 = 2;
 /// them), not from its first byte. Such bytes may be a payload's (a body
 /// that is frames itself): no header block of them is to be believed.
 pub const H2H_PICKED_UP: u8 = 4;
+/// [`H2Headers::bits`]: the first part since the direction got in step
+/// (anew, after it was lost): the header compression state before it is not
+/// this part's. `seq` goes on from the stretch before.
+pub const H2H_IN_STEP: u8 = 8;
 
 /// What precedes the bytes in an HTTP/2 header event: part of the payload of
 /// a HEADERS or CONTINUATION frame on a client-facing connection, in the

@@ -32,12 +32,13 @@ use std::{
 
 use crate::wire::{
     H2F_PATH_LEN, H2F_REQUEST, H2F_RESPONSE, H2Fields, H2H_FRAME_START, H2H_FROM_START,
-    H2H_PICKED_UP, H2Headers,
+    H2H_IN_STEP, H2H_PICKED_UP, H2Headers,
 };
 
 use super::hpack::{Decoder, Seen};
 
 const FRAME_HEADERS: u8 = 1;
+const FRAME_PUSH_PROMISE: u8 = 5;
 const FLAG_END_STREAM: u8 = 0x1;
 const FLAG_END_HEADERS: u8 = 0x4;
 const FLAG_PADDED: u8 = 0x8;
@@ -155,6 +156,9 @@ struct Dir {
     /// Fragments of the block being received, and what its first frame said.
     block: Vec<u8>,
     block_sid: u32,
+    /// The block being read is a PUSH_PROMISE's: a request the server
+    /// makes up, whose fields are no stream's here; read for its table.
+    block_push: bool,
     block_ends_stream: bool,
     /// A block has begun (its HEADERS frame) and not ended.
     block_open: bool,
@@ -174,6 +178,7 @@ impl Dir {
             frame: Vec::new(),
             block: Vec::new(),
             block_sid: 0,
+            block_push: false,
             block_ends_stream: false,
             block_open: false,
         }
@@ -248,7 +253,7 @@ fn shared_path(paths: &mut HashMap<Box<[u8]>, Rc<str>>, path: &[u8]) -> Rc<str> 
 
 /// The header block fragment in a frame's payload.
 fn fragment(frame_type: u8, flags: u8, payload: &[u8]) -> Option<&[u8]> {
-    if frame_type != FRAME_HEADERS {
+    if frame_type != FRAME_HEADERS && frame_type != FRAME_PUSH_PROMISE {
         return Some(payload);
     }
     let mut rest = payload;
@@ -256,7 +261,10 @@ fn fragment(frame_type: u8, flags: u8, payload: &[u8]) -> Option<&[u8]> {
         let pad = usize::from(*rest.first()?);
         rest = rest.get(1..rest.len().checked_sub(pad)?)?;
     }
-    if flags & FLAG_PRIORITY != 0 {
+    if frame_type == FRAME_PUSH_PROMISE {
+        // The promised stream's id.
+        rest = rest.get(4..)?;
+    } else if flags & FLAG_PRIORITY != 0 {
         rest = rest.get(5..)?;
     }
     Some(rest)
@@ -277,18 +285,21 @@ impl H2Meta {
         });
         conn.used = self.clock;
         let tx = head.tx != 0;
-        if head.seq == 0 {
+        if head.bits & H2H_IN_STEP != 0 {
             // The direction got in step: a new connection, or one picked up
             // again after it was lost. The other gets in step on its own
-            // and starts again then (its own part 0): its table is not this
-            // one's, and the server's may well be in step already, its
+            // and starts again then (its own first part): its table is not
+            // this one's, and the server's may well be in step already, its
             // table known (it was dropped here, and every status after
-            // that the table gave was lost with it).
+            // that the table gave was lost with it). The parts are counted
+            // on from the stretch before: one whose first parts went
+            // missing is a gap, below, not the one before going on.
             if !tx {
                 conn.streams.clear();
             }
             let dir = if tx { &mut conn.tx } else { &mut conn.rx };
             *dir = Dir::new(head.bits & H2H_FROM_START != 0);
+            dir.next_seq = head.seq;
         }
         let dir = if tx { &mut conn.tx } else { &mut conn.rx };
         if head.seq != dir.next_seq {
@@ -309,9 +320,11 @@ impl H2Meta {
             dir.next_seq = seq;
             return;
         }
+        let begins_block =
+            head.frame_type == FRAME_HEADERS || head.frame_type == FRAME_PUSH_PROMISE;
         if dir.midway {
-            // A block starts with a HEADERS frame.
-            if !(starts_frame && head.frame_type == FRAME_HEADERS) {
+            // A block starts with a HEADERS or a PUSH_PROMISE frame.
+            if !(starts_frame && begins_block) {
                 return;
             }
             dir.midway = false;
@@ -329,10 +342,11 @@ impl H2Meta {
             dir.next_seq = seq;
             return;
         };
-        if head.frame_type == FRAME_HEADERS {
+        if begins_block {
             dir.block.clear();
             dir.block_sid = head.sid;
-            dir.block_ends_stream = head.frame_flags & FLAG_END_STREAM != 0;
+            dir.block_push = head.frame_type == FRAME_PUSH_PROMISE;
+            dir.block_ends_stream = !dir.block_push && head.frame_flags & FLAG_END_STREAM != 0;
             dir.block_open = true;
         } else if !dir.block_open {
             // The rest of a block whose start was not seen: what it did to
@@ -347,6 +361,20 @@ impl H2Meta {
             return;
         }
         dir.block_open = false;
+        if dir.block_push {
+            // What it adds to the table is the server's, which later
+            // blocks refer to; its fields name nothing here.
+            if dir
+                .decoder
+                .decode_seen(&dir.block, |_, _| {}, |_| {})
+                .is_err()
+            {
+                let seq = dir.next_seq;
+                *dir = Dir::new(false);
+                dir.next_seq = seq;
+            }
+            return;
+        }
         let sid = dir.block_sid;
         let ends = tx && dir.block_ends_stream;
         let meta = conn.streams.entry(sid).or_default();
@@ -551,9 +579,12 @@ mod tests {
 
     use super::super::hpack::TestEncoder;
 
+    /// A part as the kernel side sends it; the first of a direction (seq 0)
+    /// is where it got in step.
     fn head(conn: u64, seq: u32, sid: u32, tx: bool, flags: u8, bits: u8, left: u16) -> H2Headers {
         // SAFETY: plain integers; all zeroes is a valid value.
         let hdr: EventHeader = unsafe { std::mem::zeroed() };
+        let bits = bits | if seq == 0 { H2H_IN_STEP } else { 0 };
         H2Headers {
             hdr,
             conn,
@@ -1130,6 +1161,37 @@ mod tests {
         let mut h = head(7, seq, sid, false, flags, WHOLE, 0);
         h.frame_type = frame_type;
         h
+    }
+
+    #[test]
+    fn what_a_push_promise_adds_to_the_server_s_table_is_kept() {
+        let mut meta = H2Meta::default();
+        let both = FLAG_END_HEADERS | FLAG_END_STREAM;
+        let tx = |seq, sid, frame_type, flags| {
+            let mut h = head(7, seq, sid, true, flags, WHOLE, 0);
+            h.frame_type = frame_type;
+            h
+        };
+        for (seq, sid) in [(0, 1), (1, 3), (2, 5)] {
+            meta.on_headers(&part(seq, sid, FRAME_HEADERS, both), &[0x82, 0x84]);
+        }
+        // :status 404, then 500, each added to the table: [500, 404].
+        meta.on_headers(&tx(0, 1, FRAME_HEADERS, both), b"\x48\x03404");
+        meta.on_headers(&tx(1, 3, FRAME_HEADERS, both), b"\x48\x03500");
+        // The server promises stream 2 on stream 5: [/a.css, 500, 404].
+        meta.on_headers(
+            &tx(2, 5, FRAME_PUSH_PROMISE, FLAG_END_HEADERS),
+            b"\0\0\0\x02\x44\x06/a.css",
+        );
+        // Its index 63: 500.
+        meta.on_headers(&tx(3, 5, FRAME_HEADERS, both), &[0xbf]);
+        for (sid, status) in [(1, 404), (3, 500), (5, 500)] {
+            assert_eq!(
+                meta.take(7, sid).and_then(|m| m.http_status),
+                Some(status),
+                "{sid}"
+            );
+        }
     }
 
     #[test]

@@ -474,13 +474,20 @@ struct request_event {
  * believed.
  */
 #define H2H_PICKED_UP 4
+/*
+ * The first part since the direction got in step (anew, after it was lost):
+ * the header compression state before it is not this part's.
+ */
+#define H2H_IN_STEP 8
 
 /*
  * Part of the payload of a HEADERS or CONTINUATION frame on a client-facing
  * HTTP/2 connection, in the order the bytes went by. `seq` counts the parts
  * of one direction of one connection, also those that could not be sent: a
- * gap means the header compression state of that direction is lost. A
- * direction starts again at 0 when it gets in step with a new connection.
+ * gap means the header compression state of that direction is lost. It
+ * never starts again on a connection, not when the direction gets in step
+ * anew (H2H_IN_STEP says where): a stretch whose first parts are not sent
+ * is a gap, and not taken for the one before going on.
  */
 struct h2_headers_event {
 	struct event_header hdr;

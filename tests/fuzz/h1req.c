@@ -288,13 +288,24 @@ static void blame_run(const u8 *data, size_t len, const size_t *cuts, int ncuts,
 	for (int c = 0; c <= ncuts; c++) {
 		size_t end = c < ncuts ? cuts[c] : len;
 		struct call_data d;
-		u8 was;
+		u8 was, missed;
 
 		if (end < pos)
 			continue;
 		put_call(&d, data, pos, end, segcuts, nseg_cuts);
 		was = conn.proto;
+		missed = conn.h2rx.missed;
 		call(true, &d);
+		/*
+		 * Nothing missed before this call: HTTP/2 takes it only by the
+		 * preface it begins with, or one behind a PROXY version 2 header.
+		 */
+		if (was != PROTO_HTTP2 && conn.proto == PROTO_HTTP2 && !missed &&
+		    !(end - pos >= 4 && !memcmp(data + pos, "PRI ", 4)) &&
+		    !(end - pos >= 12 && !memcmp(data + pos, "\r\n\r\n\0\r\nQUIT\n", 12))) {
+			fprintf(stderr, "MISMATCH h2-without-a-preface at %zu\n", pos);
+			abort();
+		}
 		/* A connection HTTP/1 has is never HTTP/2's after (on_client_data). */
 		if (was == PROTO_HTTP1 && conn.proto != PROTO_HTTP1) {
 			fprintf(stderr, "MISMATCH http1-taken-by-h2 at %zu\n", pos);

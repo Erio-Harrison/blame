@@ -37,6 +37,7 @@ const HEADERS: u8 = 1;
 const PRIORITY: u8 = 2;
 const RST: u8 = 3;
 const SETTINGS: u8 = 4;
+const PUSH_PROMISE: u8 = 5;
 const PING: u8 = 6;
 const WINDOW_UPDATE: u8 = 8;
 const CONTINUATION: u8 = 9;
@@ -93,9 +94,17 @@ fn frame(out: &mut Vec<u8>, ty: u8, flags: u8, sid: u32, payload: &[u8]) {
     out.extend_from_slice(payload);
 }
 
-/// A header block in frames: HEADERS (padded, with priority, or not), then
+/// A header block in frames: HEADERS (padded, with priority, or not), or
+/// PUSH_PROMISE of the stream `promised` (padded or not), then
 /// CONTINUATIONs, cut anywhere, empty ones too.
-fn block_frames(out: &mut Vec<u8>, sid: u32, block: &[u8], end_stream: bool, ch: &mut Choose) {
+fn block_frames(
+    out: &mut Vec<u8>,
+    sid: u32,
+    block: &[u8],
+    end_stream: bool,
+    promised: Option<u32>,
+    ch: &mut Choose,
+) {
     let mut cuts: Vec<usize> = (0..ch.below(4))
         .map(|_| ch.below(block.len() + 1))
         .collect();
@@ -123,13 +132,20 @@ fn block_frames(out: &mut Vec<u8>, sid: u32, block: &[u8], end_stream: bool, ch:
             flags |= PADDED;
             payload.push(pad as u8);
         }
-        if ch.chance(40) {
+        if let Some(promised) = promised {
+            payload.extend_from_slice(&promised.to_be_bytes());
+        } else if ch.chance(40) {
             flags |= PRIO;
             payload.extend_from_slice(&[0, 0, 0, ch.below(4) as u8, ch.byte()]);
         }
         payload.extend_from_slice(part);
         payload.extend(std::iter::repeat_n(0, pad.unwrap_or(0)));
-        frame(out, HEADERS, flags, sid, &payload);
+        let ty = if promised.is_some() {
+            PUSH_PROMISE
+        } else {
+            HEADERS
+        };
+        frame(out, ty, flags, sid, &payload);
     }
 }
 
@@ -308,6 +324,8 @@ struct Write {
 /// order they go (a table's entries are in that order), not when made.
 enum Piece {
     Block(Fields, bool),
+    /// A PUSH_PROMISE's block, of the stream promised.
+    Push(Fields, u32),
     Bytes(Vec<u8>),
 }
 
@@ -433,6 +451,17 @@ fn connection(ch: &mut Choose) -> (Vec<Write>, HashMap<u32, Truth>) {
             let interim = vec![(b":status".to_vec(), b"100".to_vec())];
             st.tx.push(Piece::Block(interim, false));
         }
+        if ch.chance(20) {
+            // A request the server makes up: what it adds to its table is
+            // what later blocks refer to.
+            let push: Fields = vec![
+                (b":method".to_vec(), b"GET".to_vec()),
+                (b":path".to_vec(), format!("/p{i}.css").into_bytes()),
+                (b":scheme".to_vec(), b"https".to_vec()),
+                (b":authority".to_vec(), b"svc:50051".to_vec()),
+            ];
+            st.tx.push(Piece::Push(push, 2 * i as u32 + 2));
+        }
         let status = *ch.pick(&[200u16, 200, 204, 404, 500, 503]);
         let mut head: Fields = vec![(b":status".to_vec(), status.to_string().into_bytes())];
         if t.grpc {
@@ -512,7 +541,19 @@ fn connection(ch: &mut Choose) -> (Vec<Write>, HashMap<u32, Truth>) {
                 eprintln!("  block sid={sid} end_stream={end} {f:?}");
             }
             let mut w = Vec::new();
-            block_frames(&mut w, sid, &side.block(fields, ch), *end, ch);
+            block_frames(&mut w, sid, &side.block(fields, ch), *end, None, ch);
+            w
+        }
+        Piece::Push(fields, promised) => {
+            let mut w = Vec::new();
+            block_frames(
+                &mut w,
+                sid,
+                &side.block(fields, ch),
+                false,
+                Some(*promised),
+                ch,
+            );
             w
         }
     };
@@ -813,6 +854,12 @@ fuzz_target!(|data: &[u8]| {
     let mut opened: HashSet<u32> = HashSet::new();
     let mut ever_opened: HashSet<u32> = HashSet::new();
     let mut ended: HashSet<u32> = HashSet::new();
+    // Each side in step after the call before; the streams opened by a call
+    // the client's side got in step at by the look of its bytes (a body may
+    // be frames: they may not be the streams of those ids, whose answers
+    // are not theirs to have).
+    let mut in_step = [false; 2];
+    let mut picked_opens: HashSet<u32> = HashSet::new();
     for call in &calls[first..] {
         let mut base = Vec::new();
         let mut len = Vec::new();
@@ -858,6 +905,8 @@ fuzz_target!(|data: &[u8]| {
         if ctx.dropped {
             whole[d] = false;
         }
+        let picked_up = call.rx && !in_step[0] && r == 1 && !from_start[0];
+        in_step[d] = r == 1;
         for said in ctx.said.drain(..) {
             match said {
                 Said::Part(head, bytes) => {
@@ -887,6 +936,10 @@ fuzz_target!(|data: &[u8]| {
                             from_start[d]
                         );
                     }
+                    // Counted on over every stretch in step: never again.
+                    if head.seq < next_seq[d] {
+                        panic!("side {d}: part {} after part {}", head.seq, next_seq[d] - 1);
+                    }
                     if head.seq != next_seq[d] {
                         whole[d] = false;
                     }
@@ -896,6 +949,11 @@ fuzz_target!(|data: &[u8]| {
                 Said::Stream(kind, _, sid) if kind == EV_OPEN => {
                     opened.insert(sid);
                     ever_opened.insert(sid);
+                    if picked_up {
+                        picked_opens.insert(sid);
+                    } else {
+                        picked_opens.remove(&sid);
+                    }
                 }
                 Said::Stream(kind, tx, sid) => {
                     if debug {
@@ -909,7 +967,8 @@ fuzz_target!(|data: &[u8]| {
                         continue;
                     };
                     let got = meta.take(1, sid).unwrap_or_default();
-                    check(sid, &got, t, whole[0], whole[1] && kind == EV_END && tx);
+                    let answered = whole[1] && kind == EV_END && tx && !picked_opens.contains(&sid);
+                    check(sid, &got, t, whole[0], answered);
                 }
             }
         }
@@ -922,6 +981,7 @@ fuzz_target!(|data: &[u8]| {
             // Lost: every stream given up, and the tables with them.
             whole = [false; 2];
             from_start = [false; 2];
+            in_step = [false; 2];
             opened.clear();
         }
     }

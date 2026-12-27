@@ -14,13 +14,16 @@
  *           call cuts, bits 4-5 segment cuts per call, bit 6 vectored (iov)
  *           or given buffers, bit 7 the last given buffer of each call is
  *           not seen (no address: the rest of a long vector, or of a TLS
- *           library's pieces);
+ *           library's pieces), or, vectored, has room past what the call
+ *           returned (a short read);
  *   byte 1: low 4 bits, where the connection is joined: 0 = followed from
  *           its first byte; k = the direction is not in step, and calls
  *           before the k-th are not seen at all; bit 7, followed from its
  *           first byte, the client's: a PROXY protocol version 2 header
- *           (bits 4-6: 12 address bytes and 7 bytes of TLVs a step) comes
- *           with the preface, in its first read;
+ *           (bits 4-6: 12 address bytes and 7 bytes of TLVs a step, 300
+ *           at 6) comes
+ *           with the preface, in its first read; bits 4-7 all set, a
+ *           version 1 line in a read of its own comes before it;
  *   then the cut bytes, then the stream.
  *
  * A stretch is the calls from where blame gets in step to where it gives
@@ -34,9 +37,10 @@
  *     blame gave up, those of the calls before and a prefix of that call's;
  *   - blame gives up in the call where the walker finds the frames wrong or
  *     bytes not seen outside a payload, and in no other;
- *   - the header block bytes sent to user space are the payloads of HEADERS
- *     and CONTINUATION frames, less what was not seen, and the parts not
- *     seen are counted.
+ *   - the header block bytes sent to user space are the payloads of HEADERS,
+ *     PUSH_PROMISE and CONTINUATION frames, less what was not seen, and the
+ *     parts not seen are counted; their numbers never go back on the
+ *     connection, and the first of a stretch's is marked H2H_IN_STEP.
  * And: a call that is frames from first to last, 16 at most, gets a
  * direction that is out of step in step.
  */
@@ -69,6 +73,13 @@ static struct out *cur_out;
 /* The direction got in step at the call: what the frame parser started from (h2_run_begin). */
 static struct h2_dir sync_dir;
 static bool sync_seen;
+/* The part the stretch's parts are counted from, the first of them H2H_IN_STEP's. */
+static u32 stretch_seq;
+/* The call began with the direction in step. */
+static bool call_in_step;
+/* One past the last part of the connection's: the numbers go on over stretches, never back. */
+static u32 seq_high;
+static void fail(const char *what, int call);
 
 /* The stream events of each round, before h2_apply() acts on them; none of a round given up in. */
 static void seen(void *fn, void *ctx, int when)
@@ -81,6 +92,8 @@ static void seen(void *fn, void *ctx, int when)
 	if (when == SHIM_STEP_BEFORE && !sync_seen) {
 		sync_dir = x->h;
 		sync_seen = true;
+		if (!call_in_step)
+			stretch_seq = x->h.hseq;
 	}
 	if (when != SHIM_LOOP_DONE || x->lost)
 		return;
@@ -96,8 +109,13 @@ static long h2_shim_output(struct h2_headers_event *e, u64 size)
 {
 	if (size != __builtin_offsetof(struct h2_headers_event, data) + e->len)
 		abort();
-	if (e->seq < cur_out->next_seq)
+	if (e->seq < cur_out->next_seq || e->seq < stretch_seq)
 		cur_out->seq_back = 1;
+	if (e->seq < seq_high)
+		fail("part-numbered-before-an-earlier-one", -1);
+	seq_high = e->seq + 1;
+	if (!!(e->bits & H2H_IN_STEP) != (e->seq == stretch_seq))
+		fail("in-step-not-the-first-part", -1);
 	cur_out->next_seq = e->seq + 1;
 	cur_out->parts++;
 	if (cur_out->hb_len + e->len <= MAXHB) {
@@ -172,6 +190,11 @@ static bool plausible(const u8 *h, u32 *len)
  * other are the rest of a header block begun before it, and pass.
  */
 static int stretch_joined;
+/*
+ * Where the frame begins that the stretch got in step inside, over calls
+ * (h2_held): its header came before; -1 if none.
+ */
+static long stretch_held = -1;
 
 /*
  * Walk frames from `from` to the end of the stream or the first thing
@@ -180,9 +203,13 @@ static int stretch_joined;
 static void walk(const u8 *d, size_t len, size_t from, int tx, u32 max_sid, const struct calls *cs,
 		 struct out *o, int joined)
 {
-	size_t at = from;
+	size_t at = from, held_at = (size_t)-1;
 	u32 cont_sid = 0;
 	int cont_end = 0;
+
+	/* What the frame got in step inside says, from its end on: no stream opened, no block read. */
+	if (joined && stretch_held >= 0)
+		at = held_at = stretch_held;
 
 	memset(o, 0, offsetof(struct out, ev_kind));
 	o->nev = 0;
@@ -192,6 +219,7 @@ static void walk(const u8 *d, size_t len, size_t from, int tx, u32 max_sid, cons
 		u8 type, flags;
 		int ends = 0, c;
 		size_t pay, stop;
+		bool held = at == held_at;
 
 		/* A header some of which is not seen. */
 		for (c = call_of(cs, at); c < cs->n && cs->start[c] < at + 9 && cs->start[c] < len;
@@ -224,7 +252,7 @@ static void walk(const u8 *d, size_t len, size_t from, int tx, u32 max_sid, cons
 				cont_sid = 0;
 			}
 		} else if (type == 1) {
-			if (!tx && (sid & 1) && sid > max_sid) {
+			if (!held && !tx && (sid & 1) && sid > max_sid) {
 				max_sid = sid;
 				if (o->nev < MAXEV) {
 					o->ev_kind[o->nev] = H2_EV_OPEN;
@@ -238,10 +266,16 @@ static void walk(const u8 *d, size_t len, size_t from, int tx, u32 max_sid, cons
 			} else {
 				ends = flags & 1;
 			}
+		} else if (type == 5) {
+			if (!(flags & 4)) {
+				cont_sid = sid;
+				cont_end = 0;
+			}
 		} else if (type == 0) {
 			ends = flags & 1;
 		} else if (type == 3) {
-			if (o->nev < MAXEV) {
+			/* A reset told with its header, which came before. */
+			if (!held && o->nev < MAXEV) {
 				o->ev_kind[o->nev] = H2_EV_RST;
 				o->ev_sid[o->nev] = sid;
 				o->ev_off[o->nev++] = pay;
@@ -270,10 +304,10 @@ static void walk(const u8 *d, size_t len, size_t from, int tx, u32 max_sid, cons
 				stop = h;
 				break;
 			}
-			if (type == 1 || type == 9)
+			if (!held && (type == 1 || type == 5 || type == 9))
 				o->hb_gaps++;
 		}
-		if (type == 1 || type == 9) {
+		if (!held && (type == 1 || type == 5 || type == 9)) {
 			for (size_t i = pay; i < stop; i++) {
 				int cc = call_of(cs, i);
 
@@ -350,7 +384,7 @@ static void check(const u8 *d, size_t len, size_t from, int tx, u32 max_sid, con
 {
 	int before = 0;
 
-	A.hb_gaps = hseq - A.parts;
+	A.hb_gaps = hseq - stretch_seq - A.parts;
 	st_gaveup += A.lost_call >= 0;
 
 	walk(d, len, from, tx, max_sid, cs, &R, stretch_joined);
@@ -405,7 +439,7 @@ int LLVMFuzzerTestOneInput(const u8 *in, size_t n)
 	u64 now = 0;
 	size_t cuts[8];
 	int segcuts[3];
-	int tx, ncuts, nsegc, vec, unseen, join, hdr;
+	int tx, ncuts, nsegc, vec, unseen, short_read, join, hdr;
 	const u8 *data;
 	size_t len, pos = 0, from = 0, true_from = 0;
 	u32 start_max = 0;
@@ -426,6 +460,7 @@ int LLVMFuzzerTestOneInput(const u8 *in, size_t n)
 	nsegc = (in[0] >> 4) & 3;
 	vec = (in[0] >> 6) & 1;
 	unseen = (in[0] >> 7) & 1 && !vec;
+	short_read = (in[0] >> 7) & 1 && vec;
 	join = in[1] & 15;
 	hdr = 2 + ncuts + nsegc;
 	if (n < (size_t)hdr)
@@ -529,6 +564,8 @@ int LLVMFuzzerTestOneInput(const u8 *in, size_t n)
 
 	/* The connection: followed from its first byte, or the calls before join - 1 not seen. */
 	memset(&conn, 0, sizeof(conn));
+	stretch_seq = 0;
+	seq_high = 0;
 	conn_begin(&conn, CONN_CLIENT, !join);
 	conn.ref.sk = 0x1000;
 	conn.ref.id = 1;
@@ -541,26 +578,43 @@ int LLVMFuzzerTestOneInput(const u8 *in, size_t n)
 		static const u8 settings[9] = { 0, 0, 0, 4 };
 		struct call_data d = {};
 
-		static u8 proxied[16 + 12 + 7 * 7 + 24] = "\r\n\r\n\0\r\nQUIT\n\x21\x11";
-		size_t plen = 12 + 7 * ((in[1] >> 4) & 7);
+		static u8 proxied[16 + 12 + 300 + 24] = "\r\n\r\n\0\r\nQUIT\n\x21\x11";
+		/* 7 bytes of TLVs a step; 6, past 255 bytes in all. */
+		size_t plen = 12 + (((in[1] >> 4) & 7) == 6 ? 300 : 7 * ((in[1] >> 4) & 7));
 
 		d.nseg = 1;
 		d.base[0] = tx ? (u64)(uintptr_t)settings : (u64)(uintptr_t)preface;
 		d.len[0] = d.total = tx ? sizeof(settings) : 24;
-		if (!tx && in[1] & 0x80) {
-			proxied[14] = 0;
+		if (!tx && (in[1] & 0xf0) == 0xf0) {
+			/* A PROXY version 1 line, read on its own, then the preface. */
+			static const char v1[] = "PROXY TCP4 10.0.0.1 10.0.0.2 4000 80\r\n";
+
+			d.base[0] = (u64)(uintptr_t)v1;
+			d.len[0] = d.total = sizeof(v1) - 1;
+			shim_scratch_dirty();
+			on_client_data(&conn, conn.ref.sk, &carrier, true, &d, ++now);
+			d.base[0] = (u64)(uintptr_t)preface;
+			d.len[0] = d.total = 24;
+		} else if (!tx && in[1] & 0x80) {
+			proxied[14] = (u8)(plen >> 8);
 			proxied[15] = (u8)plen;
 			memcpy(proxied + 16 + plen, preface, 24);
 			d.base[0] = (u64)(uintptr_t)proxied;
 			d.len[0] = d.total = 16 + plen + 24;
 		}
 		cur_out = &C;
+		call_in_step = false;
+		sync_seen = false;
 		shim_scratch_dirty();
 		on_client_data(&conn, conn.ref.sk, &carrier, !tx, &d, ++now);
 		if (!dir->synced)
 			abort();
+		/* Nothing of HTTP/2's went by before it: its header blocks can be read from the start. */
+		if (dir->missed)
+			fail("not-followed-from-the-start-behind-a-proxy-header", 0);
 	}
 	stretch_joined = 0;
+	stretch_held = -1;
 	stretches = !join;
 	st_first += !join;
 	if (unseen)
@@ -596,6 +650,23 @@ int LLVMFuzzerTestOneInput(const u8 *in, size_t n)
 		d.nseg = cs.nseg[c];
 		d.total = clen;
 		if (vec) {
+			/*
+			 * A read into more room than it filled: the last buffer goes
+			 * on past what the call returned, with bytes that are not
+			 * the stream's (frames, as like as not).
+			 */
+			static u8 tail[1 << 16];
+
+			if (short_read && cs.nseg[c] &&
+			    iov[cs.nseg[c] - 1].iov_len <= sizeof(tail) - 64) {
+				struct iovec *l = &iov[cs.nseg[c] - 1];
+
+				memcpy(tail, l->iov_base, l->iov_len);
+				for (int i = 0; i < 64; i++)
+					tail[l->iov_len + i] = "\0\0\x09\x01\x04\0\0\0\x01"[i % 9];
+				l->iov_base = tail;
+				l->iov_len += 64;
+			}
 			memset(&d, 0, sizeof(d));
 			call_iovecs(&d, (u64)(uintptr_t)iov, cs.nseg[c], clen);
 			d.total = clen;
@@ -620,6 +691,7 @@ int LLVMFuzzerTestOneInput(const u8 *in, size_t n)
 			cur_out = &A;
 		}
 		sync_seen = false;
+		call_in_step = was_synced;
 		shim_scratch_dirty();
 		on_client_data(&conn, conn.ref.sk, &carrier, !tx, &d, ++now);
 		if (getenv("H2_DEBUG"))
@@ -658,6 +730,14 @@ int LLVMFuzzerTestOneInput(const u8 *in, size_t n)
 			memcpy(&A, &C, sizeof(A));
 			start_max = max_before;
 			stretch_joined = kind != 1;
+			/* Over calls, inside a frame: where that frame begins. */
+			stretch_held = -1;
+			if (kind == 3 && sync_dir.skip)
+				for (long b = (long)from - 1; b >= 0; b--)
+					if (bound[b]) {
+						stretch_held = b;
+						break;
+					}
 			if (stretches++)
 				st_again++;
 			else if (kind == 1)

@@ -97,6 +97,35 @@ static __always_inline u64 h2_behind_proxy(u64 base, u64 len)
 }
 
 /*
+ * The frame a direction got in step inside, over calls (h2_across): its
+ * header came in a call before this one, the rest of it in this one. What
+ * it says from its end on is kept, as for any frame: a server's END_STREAM
+ * ends the stream then; a header block it begins goes on in CONTINUATION
+ * frames of its stream; one that is not CONTINUATION, or that ends a
+ * block, ends what a direction joined in the middle lets pass (joined). A
+ * client's HEADERS does not open its stream: when it came is past, as is when a reset came. Its
+ * block is not read (hb is 0): its start went by.
+ */
+static __always_inline void h2_held(struct h2_dir *dir, bool rx)
+{
+	u8 type = dir->hdr[3], flags = dir->hdr[4];
+	u32 sid = ((u32)dir->hdr[5] << 24 | (u32)dir->hdr[6] << 16 | (u32)dir->hdr[7] << 8 |
+		   dir->hdr[8]) &
+		  0x7fffffff;
+
+	if (!dir->skip)
+		return;
+	if (type != H2_CONTINUATION || (flags & H2_END_HEADERS))
+		dir->joined = 0;
+	if ((type == H2_HEADERS || type == H2_PUSH_PROMISE) && !(flags & H2_END_HEADERS)) {
+		dir->cont_sid = sid;
+		dir->cont_end = type == H2_HEADERS && (flags & H2_END_STREAM);
+	} else if (!rx && (type == H2_HEADERS || type == H2_DATA) && (flags & H2_END_STREAM)) {
+		dir->end_sid = sid;
+	}
+}
+
+/*
  * Get one direction in step with the frames, if this call shows how: the
  * client's connection preface (behind a PROXY header too, if it is the
  * direction's first call), or bytes that are frames from first to last,
@@ -108,6 +137,8 @@ static __always_inline bool h2_sync(struct h2_dir *dir, bool rx, bool fresh, str
 {
 	u64 base = d->base[0], len = d->len[0], proxy;
 	u8 missed = dir->missed;
+	/* Parts are counted on over every stretch in step (H2H_IN_STEP). */
+	u32 hseq = dir->hseq;
 
 	if (!d->total)
 		return false;
@@ -123,6 +154,12 @@ static __always_inline bool h2_sync(struct h2_dir *dir, bool rx, bool fresh, str
 		__builtin_memset(dir, 0, sizeof(*dir));
 		/* The PROXY header and the preface, then frames. */
 		dir->skip = proxy + 24;
+	} else if (rx && fresh && !missed) {
+		/*
+		 * Followed from its first byte, a client's side that is HTTP/2
+		 * begins with the preface: bytes that do not are no frames.
+		 */
+		return false;
 	} else if (len == d->total ?
 			   h2_chain(base, len) :
 			   d->iov && h2_chain_iov(d->iov, d->iovcnt, d->total, d->iov_kern)) {
@@ -135,9 +172,12 @@ static __always_inline bool h2_sync(struct h2_dir *dir, bool rx, bool fresh, str
 		return false;
 	} else {
 		dir->joined = 1;
+		h2_held(dir, rx);
 	}
 	dir->synced = 1;
 	dir->missed = missed;
+	dir->hseq = hseq;
+	dir->begun = 1;
 	return true;
 }
 
@@ -397,6 +437,8 @@ static __always_inline bool h2_call(struct conn *c, u64 sk, struct carrier *cr, 
 	/* Out of steps with data left, or frames that make no sense. */
 	if (x->left || x->lost) {
 		bump(REQ_H2_LOST);
+		/* The parts it counted are counted: the next stretch goes on from them. */
+		dir->hseq = x->h.hseq;
 		h2_abort_streams(sk, c);
 		c->h2rx.synced = 0;
 		c->h2tx.synced = 0;
@@ -432,15 +474,26 @@ static __always_inline bool h2_call(struct conn *c, u64 sk, struct carrier *cr, 
 static __always_inline void on_client_data(struct conn *c, u64 sk, struct carrier *cr, bool rx,
 					   struct call_data *d, u64 now)
 {
+	u8 missed = c->h2rx.missed;
+
 	if (c->proto != PROTO_HTTP1 && h2_call(c, sk, cr, rx, d, now)) {
 		/* HTTP/2. */
 	} else {
 		/* Segments with no address to read them at; those of an iovec array are fetched (http_parse). */
 		if (d->truncated && !d->iov)
 			bump(REQ_IOV_TRUNCATED);
-		if (rx)
+		if (rx) {
 			on_client_read(c, sk, cr, d, now);
-		else
+			/*
+			 * Bytes HTTP/1 read whole and began no request with: a
+			 * PROXY header (or some of it), blank lines. HTTP/2's
+			 * stream begins after them: none of it went by.
+			 */
+			if (!missed && c->proto == PROTO_UNKNOWN &&
+			    (c->rx.st == HS_START ||
+			     (c->rx.st >= HS_PROXY_LINE && c->rx.st <= HS_PROXY_SKIP)))
+				c->h2rx.missed = 0;
+		} else
 			on_client_write(c, cr, d, now);
 	}
 }

@@ -51,6 +51,7 @@ enum {
 	H2_DATA = 0,
 	H2_HEADERS = 1,
 	H2_RST_STREAM = 3,
+	H2_PUSH_PROMISE = 5,
 	H2_SETTINGS = 4,
 	H2_PING = 6,
 	H2_GOAWAY = 7,
@@ -112,7 +113,8 @@ struct h2_dir {
 	 * before (h2_frame).
 	 */
 	u8 joined;
-	u8 _pad2;
+	/* In step anew, and no part counted since: the next is sent with H2H_IN_STEP. */
+	u8 begun;
 };
 
 /* One call's worth of parsing; lives in a per-CPU scratch slot. */
@@ -179,6 +181,8 @@ static __always_inline void h2_export(struct h2_run *x, u64 n)
 	u64 unread;
 
 	e->seq = h->hseq++;
+	e->bits = h->begun ? H2H_IN_STEP : 0;
+	h->begun = 0;
 	x->exported = 1;
 	if (len > H2_HDR_CHUNK)
 		len = H2_HDR_CHUNK;
@@ -202,8 +206,8 @@ static __always_inline void h2_export(struct h2_run *x, u64 n)
 	e->tx = x->is_tx;
 	e->frame_type = h->hdr[3];
 	e->frame_flags = h->hdr[4];
-	e->bits = (h->skip == frame_len ? H2H_FRAME_START : 0) | (x->fresh ? H2H_FROM_START : 0) |
-		  (x->picked ? H2H_PICKED_UP : 0);
+	e->bits |= (h->skip == frame_len ? H2H_FRAME_START : 0) | (x->fresh ? H2H_FROM_START : 0) |
+		   (x->picked ? H2H_PICKED_UP : 0);
 	e->len = len;
 	e->left = h->skip - len > 0xffff ? 0xffff : h->skip - len;
 	/* Woken like for requests: only when the buffer is filling up. */
@@ -286,6 +290,17 @@ static __always_inline void h2_frame(struct h2_run *x, u8 type, u8 flags, u32 si
 	case H2_RST_STREAM:
 		h2_emit(x, H2_EV_RST, sid);
 		break;
+	/*
+	 * A request the server makes up, on the stream it answers: its block
+	 * is read for what it adds to the server's table (src/proto/h2meta.rs),
+	 * and goes on in CONTINUATION frames; it opens nothing here.
+	 */
+	case H2_PUSH_PROMISE:
+		if (!(flags & H2_END_HEADERS)) {
+			h->cont_sid = sid;
+			h->cont_end = 0;
+		}
+		break;
 	case H2_CONTINUATION:
 		/*
 		 * With no header block open: the rest of one that began before
@@ -342,8 +357,10 @@ static long h2_step(u32 i, void *ctx)
 			/* Bytes that cannot be seen: fine inside a payload. */
 			if (h->skip >= x->left && !h->hlen) {
 				/* A header block that cannot be seen is a part lost. */
-				if (h->hb)
+				if (h->hb) {
 					h->hseq++;
+					h->begun = 0;
+				}
 				h->skip -= x->left;
 				x->left = 0;
 				if (!h->skip)
@@ -399,7 +416,8 @@ static long h2_step(u32 i, void *ctx)
 		return 0;
 	h->hlen = 0;
 	h->skip = (u32)h->hdr[0] << 16 | (u32)h->hdr[1] << 8 | h->hdr[2];
-	h->hb = h->hdr[3] == H2_HEADERS || h->hdr[3] == H2_CONTINUATION;
+	h->hb = h->hdr[3] == H2_HEADERS || h->hdr[3] == H2_CONTINUATION ||
+		h->hdr[3] == H2_PUSH_PROMISE;
 	h2_frame(x, h->hdr[3], h->hdr[4],
 		 ((u32)h->hdr[5] << 24 | (u32)h->hdr[6] << 16 | (u32)h->hdr[7] << 8 | h->hdr[8]) &
 			 0x7fffffff);
@@ -511,8 +529,14 @@ __noinline bool h2_across(struct h2_dir *dir, u64 base, u64 len)
 
 		if (off == len) {
 			if (n + 1 >= H2_ACROSS) {
+				u8 held[9];
+
+				__builtin_memcpy(held, dir->hdr, sizeof(held));
 				__builtin_memset(dir, 0, sizeof(*dir));
 				dir->skip = first;
+				/* The header of the frame the trial was in, for h2_held(). */
+				if (first)
+					__builtin_memcpy(dir->hdr, held, sizeof(held));
 				return true;
 			}
 			dir->try_n = n + 1 > 200 ? 200 : n + 1;
@@ -525,6 +549,8 @@ __noinline bool h2_across(struct h2_dir *dir, u64 base, u64 len)
 			return false;
 		off += 9 + payload;
 		if (off > len) {
+			/* The trial goes on in this frame: its header is kept. */
+			__builtin_memcpy(dir->hdr, hdr, sizeof(hdr));
 			dir->try_left = off - len;
 			dir->try_n = n > 200 ? 200 : n;
 			return false;
