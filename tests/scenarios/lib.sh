@@ -12,6 +12,14 @@ ok()   { echo "  PASS  $1"; PASS=$((PASS + 1)); }
 bad()  { echo "  FAIL  $1"; FAIL=$((FAIL + 1)); }
 note() { echo "        $1"; }
 
+# --- numbers ------------------------------------------------------------------
+
+# Comparisons fail on a value that is not a number: an empty one (a checker
+# that did not say it), or nan (one with no samples to say it of).
+isnum() { [[ $1 =~ ^[-+]?[0-9]+(\.[0-9]+)?$ ]]; }
+le() { isnum "$1" && isnum "$2" && awk -v a="$1" -v b="$2" 'BEGIN { exit !(a + 0 <= b + 0) }'; }
+ge() { isnum "$1" && isnum "$2" && awk -v a="$1" -v b="$2" 'BEGIN { exit !(a + 0 >= b + 0) }'; }
+
 # --- binary under test --------------------------------------------------------
 
 resolve_bin() {

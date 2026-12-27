@@ -101,10 +101,6 @@ trap cleanup EXIT
 cc -O2 -pthread -o "$WORK/http_truth" "$SCN_DIR/../tools/http_truth.c" || exit 1
 cc -O2 -Wall -pthread -o "$WORK/http_load" "$SCN_DIR/../tools/http_load.c" || exit 1
 
-# Comparisons fail on a value that is not a number (an empty one).
-isnum() { [[ $1 =~ ^[-+]?[0-9]+(\.[0-9]+)?$ ]]; }
-le() { isnum "$1" && isnum "$2" && awk -v a="$1" -v b="$2" 'BEGIN { exit !(a + 0 <= b + 0) }'; }
-ge() { isnum "$1" && isnum "$2" && awk -v a="$1" -v b="$2" 'BEGIN { exit !(a + 0 >= b + 0) }'; }
 ms() { echo $(( ${1:-0} / 1000000 )); }
 pct() { (( ${2:-0} > 0 )) && echo $(( $1 * 100 / $2 )) || echo 0; }
 want() { [[ -z "${ONLY:-}" || " $ONLY " == *" $1 "* ]]; }
