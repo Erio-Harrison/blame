@@ -31,7 +31,8 @@ tokio = { version = "1.40.0", default-features = false, features = [
 ] }
 # Names the functions and lines of the stacks `--where` takes.
 blazesym = { version = "0.2.8" }
-# Write the names of the symbol table as Rust and C++ have them.
+# Turn the encoded function names of a symbol table back into the names the
+# source has (`--where`).
 rustc-demangle = { version = "0.1.28" }
 cpp_demangle = { version = "0.6.0" }
 # Reads the unwind rules `--where` walks stacks without frame pointers by.
