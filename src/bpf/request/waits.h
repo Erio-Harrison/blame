@@ -20,7 +20,7 @@
  *   else as far as the program keeps frame pointers, which Rust does by
  *   default on arm64.
  *
- * The stack is kept once in WAIT_STACKS, whatever the number of waits there,
+ * The stack is kept once in WAIT_FRAMES, whatever the number of waits there,
  * and its id is noted for the unit (UNIT_WAIT). When the unit is back on
  * a thread, the wait's time goes to that place in its request
  * (req_state.at), up to when it was woken; what it then waited to be run
@@ -44,16 +44,10 @@
 /* Frames kept of a stack, innermost first: the rest is cut off at the outer end. */
 #define WAIT_STACK_DEPTH 64
 
-struct {
-	__uint(type, BPF_MAP_TYPE_STACK_TRACE);
-	__uint(max_entries, 16384);
-	__uint(key_size, sizeof(u32));
-	__uint(value_size, WAIT_STACK_DEPTH * sizeof(u64));
-} WAIT_STACKS SEC(".maps");
-
 /*
- * Where a unit was when it last left its thread to wait: the stack's id plus
- * one, and the caller the stack lacks. Apart from its binding, which other
+ * Where a unit was when it last left its thread to wait: the stack's id, and
+ * the caller a stack walked by frame pointers lacks (0 for one walked by the
+ * binary's rules: its caller is on it). Apart from its binding, which other
  * programs keep on their stacks: those have no room to spare.
  */
 struct wait_from {
@@ -133,7 +127,7 @@ struct wait_frames {
 	u64 pc[WAIT_STACK_DEPTH];
 };
 
-/* The stacks walked that way, by a hash of their addresses with the top bit set (a WAIT_STACKS id plus one never has it). */
+/* The stacks, walked either way, by a hash of their addresses with the top bit set (an id is never 0). */
 struct {
 	__uint(type, BPF_MAP_TYPE_LRU_HASH);
 	__uint(max_entries, 16384);
@@ -268,6 +262,59 @@ static __noinline u32 wait_unwind(struct pt_regs *ctx, const struct unwind_proc 
 }
 
 /*
+ * The user stack at `ctx` as the kernel walks it, by frame pointers, kept
+ * in WAIT_FRAMES: its key there, or 0 if the kernel got none.
+ */
+static __noinline u32 wait_walk(struct pt_regs *ctx)
+{
+	u64 tramp = 0, h = 0xcbf29ce484222325ULL;
+	struct return_instance *ri = NULL;
+	struct task_struct *task;
+	struct wait_frames *f;
+	u32 zero = 0, id, len;
+	long got;
+
+	if (!ctx)
+		return 0;
+	f = bpf_map_lookup_elem(&WAIT_FRAMES_NOW, &zero);
+	if (!f)
+		return 0;
+	got = bpf_get_stack(ctx, f->pc, sizeof(f->pc), BPF_F_USER_STACK);
+	if (got < (long)sizeof(u64))
+		return 0;
+	len = got / sizeof(u64);
+	/*
+	 * Where a function with a return probe returns to, the stack has the
+	 * address of the kernel's trampoline, and the kernel's walk may give
+	 * that: the address that was there is what the kernel keeps, innermost
+	 * first.
+	 */
+	task = bpf_get_current_task_btf();
+	if (bpf_core_field_exists(task->utask)) {
+		ri = BPF_CORE_READ(task, utask, return_instances);
+		if (ri)
+			tramp = BPF_CORE_READ(task, mm, uprobes_state.xol_area, vaddr);
+	}
+	for (u32 i = 0; i < WAIT_STACK_DEPTH && i < len; i++) {
+		u64 pc = f->pc[i];
+
+		/* Twice: a probed function entered where the trampoline already was has it kept as its own. */
+		for (int k = 0; k < 2 && ri && pc == tramp; k++) {
+			pc = BPF_CORE_READ(ri, orig_ret_vaddr);
+			ri = BPF_CORE_READ(ri, next);
+			f->pc[i] = pc;
+		}
+		h = (h ^ pc) * 0x100000001b3ULL;
+	}
+	if (len < WAIT_STACK_DEPTH)
+		f->pc[len & (WAIT_STACK_DEPTH - 1)] = 0;
+	id = (u32)(h ^ (h >> 32)) | 0x80000000;
+	/* Kept already, most times. Two stacks with one hash: the first one's stays. */
+	bpf_map_update_elem(&WAIT_FRAMES, &id, f, BPF_NOEXIST);
+	return id;
+}
+
+/*
  * `from` is where `unit` waits from here on. With what was noted for it
  * before in the same poll (`from->poll`; 0: nothing is kept), less the
  * stack that is noted now.
@@ -305,7 +352,6 @@ static __always_inline void wait_note(struct pt_regs *ctx, const struct unit_key
 				      u64 poll)
 {
 	struct wait_from from = {};
-	long id;
 
 	if (!req_where)
 		return;
@@ -321,8 +367,8 @@ static __always_inline void wait_note(struct pt_regs *ctx, const struct unit_key
 			return;
 		}
 	}
-	id = bpf_get_stackid(ctx, &WAIT_STACKS, BPF_F_USER_STACK | BPF_F_FAST_STACK_CMP);
-	if (id < 0) {
+	from.stack = wait_walk(ctx);
+	if (!from.stack) {
 		/* Not where it was the last time, either. */
 		bump(WAIT_STACK_FAILED);
 		bpf_map_delete_elem(&UNIT_WAIT, unit);
@@ -331,7 +377,6 @@ static __always_inline void wait_note(struct pt_regs *ctx, const struct unit_key
 	from.caller = reg_link(ctx);
 	if (!from.caller)
 		from.caller = user_u64(reg_sp(ctx));
-	from.stack = (u32)id + 1;
 	wait_keep(unit, &from);
 }
 
@@ -399,23 +444,19 @@ static __noinline int wait_add(struct req_state *req, const struct unit_key *uni
  * instructions the verifier follows.
  *
  * Its context is tagged so (__arg_ctx): verifiers before 6.8 take a global
- * function's `struct pt_regs *` for memory, and bpf_get_stackid refuses it;
+ * function's `struct pt_regs *` for memory, and bpf_get_stack refuses it;
  * libbpf rewrites the tagged argument to the type such a kernel expects.
  */
 __noinline int wait_stack(struct pt_regs *ctx __arg_ctx, u32 tgid)
 {
 	struct unwind_proc *up;
-	long fp;
 	u32 id;
 
 	if (!ctx)
 		return 0;
 	up = bpf_map_lookup_elem(&UNWIND_PROCS, &tgid);
 	id = up ? wait_unwind(ctx, up) : 0;
-	if (id)
-		return id;
-	fp = bpf_get_stackid(ctx, &WAIT_STACKS, BPF_F_USER_STACK | BPF_F_FAST_STACK_CMP);
-	return fp < 0 ? 0 : (int)fp + 1;
+	return id ? id : wait_walk(ctx);
 }
 
 /*

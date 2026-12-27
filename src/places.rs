@@ -441,35 +441,19 @@ fn sym_at<'a, 'b>(all: &'b Option<Vec<Symbolized<'a>>>, i: usize) -> Option<&'b 
 /// The addresses of a place's stack, with the caller the stack lacks put in
 /// after the function it was taken at (unless the kernel had it already).
 fn addresses(skel: &Skel, stack: u32, caller: u64) -> Vec<u64> {
-    let words = |bytes: Vec<u8>| -> Vec<u64> {
-        bytes
-            .as_chunks::<8>()
-            .0
-            .iter()
-            .map(|word| u64::from_ne_bytes(*word))
-            .take_while(|addr| *addr != 0)
-            .collect()
-    };
-    // Walked by the binary's unwind rules (`bpf/request/waits.h`): whole.
-    if stack & 1 << 31 != 0 {
-        return skel
-            .maps
-            .WAIT_FRAMES
-            .lookup(&stack.to_ne_bytes(), MapFlags::ANY)
-            .ok()
-            .flatten()
-            .map(words)
-            .unwrap_or_default();
-    }
-    let id = stack - 1;
     let mut addrs: Vec<u64> = skel
         .maps
-        .WAIT_STACKS
-        .lookup(&id.to_ne_bytes(), MapFlags::ANY)
+        .WAIT_FRAMES
+        .lookup(&stack.to_ne_bytes(), MapFlags::ANY)
         .ok()
         .flatten()
-        .map(words)
-        .unwrap_or_default();
+        .unwrap_or_default()
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|word| u64::from_ne_bytes(*word))
+        .take_while(|addr| *addr != 0)
+        .collect();
     if caller != 0 && !addrs.is_empty() && addrs.get(1) != Some(&caller) {
         addrs.insert(1, caller);
     }

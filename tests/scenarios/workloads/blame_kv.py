@@ -86,6 +86,8 @@ def req(r):
         ("to_run_ns", t.get("waited_to_run_ns", -1)),
         ("elsewhere_ns", t.get("waited_elsewhere_ns", -1)),
         ("at_places_ns", sum(w["ns"] for w in t.get("waited_at") or [])),
+        ("stack_frames", sum(len(w.get("stack") or []) for w in t.get("waited_at") or [])),
+        ("stack_gaps", sum(gaps(w.get("stack") or []) for w in t.get("waited_at") or [])),
     ]
     # As the request line was printed: control bytes as ?, a cut one marked.
     line = "".join("?" if ord(c) < 32 or ord(c) == 127 else c for c in r.get("request") or "")
@@ -94,6 +96,12 @@ def req(r):
     head = " ".join(f"{key}={value}" for key, value in fields)
     return (f'req {head} line="{line or "-"}" '
             f'path={text(r.get("method"))} trace={r.get("trace_id") or "-"}')
+
+
+def gaps(stack):
+    """Frames of a stack that have no name (an address) with a named one further out."""
+    named = [not frame.startswith("0x") for frame in stack]
+    return sum(1 for i, is_named in enumerate(named) if not is_named and any(named[i + 1:]))
 
 
 def method(r):

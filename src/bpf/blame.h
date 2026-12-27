@@ -255,7 +255,7 @@ enum attr_source {
 #define WAIT_ALSO 3
 
 struct wait_at {
-	/* Its stack's id in WAIT_STACKS, plus one; 0: no place here. */
+	/* Its stack's id in WAIT_FRAMES; 0: no place here. */
 	u32 stack;
 	/* What else the task had its waker copied for in that poll, the same way; 0: none. */
 	u32 also[WAIT_ALSO];

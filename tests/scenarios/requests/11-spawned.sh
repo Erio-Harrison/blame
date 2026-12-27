@@ -172,6 +172,28 @@ if [[ -x "$SP_TT/release/tokio_truth" ]]; then
             && ok "tokio-yield-where: a task that yielded waits to be run from when it left ($run% of ${off}ms over $n requests)" \
             || bad "tokio-yield-where: $n requests: $run% of their ${off}ms off their thread waiting to be run"
     fi
+    # The stack of a place (--where) is whole through the task's poll, which
+    # has a return probe: where it returns to is named, not the address the
+    # kernel put there for the probe.
+    spawn "$SP_TT/release/tokio_truth" "$PORT" "$WORK/st_tokio.bin" -p 2
+    SERVER_PID="${_TRACKED[-1]}"
+    sleep 0.5
+    if start_agent "$WORK/st_tokio.log" --pid "$SERVER_PID" --where; then
+        load 4 "$DUR" 2000 "/w?sleep=2000&size=200"
+        stop_agent
+        stop_servers
+        read -r n frames gaps <<<"$(python3 - "$WORKLOADS" "$WORK/st_tokio.log" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+import http_check
+reqs = [r for r in http_check.load_kernel(sys.argv[2]) if r["stack_frames"] > 0]
+print(len(reqs), sum(r["stack_frames"] for r in reqs), sum(r["stack_gaps"] for r in reqs))
+PY
+)"
+        (( n > 100 && frames > n && gaps == 0 )) \
+            && ok "tokio-stack: every frame up to the outermost named one has a name ($frames frames of $n requests)" \
+            || bad "tokio-stack: $gaps of $frames frames of $n requests are an address between named ones"
+    fi
     # Where it waited (--where): a task woken while it ran (one that wakes
     # itself and returns Pending, as yield_now does outside tokio) waited
     # nowhere, but for its turn from when it left: no wake follows that

@@ -286,6 +286,20 @@ struct uprobe_task {
 	struct return_instance *return_instances;
 };
 
+/* The page a process's probed instructions are stepped in; the trampoline of its return probes is at its start. */
+struct xol_area {
+	unsigned long vaddr;
+};
+
+struct uprobes_state {
+	/* NULL until a thread of the process hits a probe. */
+	struct xol_area *xol_area;
+};
+
+struct mm_struct {
+	struct uprobes_state uprobes_state;
+};
+
 struct task_struct {
 	struct thread_info thread_info;
 	struct thread_struct thread;
@@ -299,6 +313,7 @@ struct task_struct {
 	unsigned int policy;
 	pid_t pid;
 	pid_t tgid;
+	struct mm_struct *mm;
 	struct task_struct *group_leader;
 	struct pid *thread_pid;
 	struct files_struct *files;
