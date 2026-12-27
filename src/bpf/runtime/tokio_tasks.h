@@ -12,7 +12,10 @@
  *   task's header) right after h2 has handed it the stream, in the same
  *   poll: the stream handed out last in the poll the thread is in
  *   (runtime/rust_h2.h: up_rs_stream_out, cr->h2_out_sid) is the new
- *   task's, and (connection, stream id) -> request binds the task.
+ *   task's, and (connection, stream id) -> request binds the task. hyper
+ *   calls the service before it spawns that task, and a service may spawn
+ *   tasks of its own as it is called: of the tasks spawned for one stream,
+ *   the last is the stream's.
  *
  * - Any other task bound to a request that spawns one makes the new task a
  *   helper of that request (bind_spawned), where spawned units are followed
@@ -156,6 +159,7 @@ static __always_inline int tokio_poll_enter(u64 header, bool blocking)
 	cr->poll_over = 0;
 	cr->deferred = 0;
 	cr->h2_out_sid = 0;
+	cr->h2_out_child = 0;
 	unit = tokio_task(cr->unit.tgid, id);
 	if (!blocking && (cr->rt.flags & PROC_F_TOKIO_BLOCKING) &&
 	    bpf_map_lookup_elem(&TOKIO_BLOCKING, &unit))
@@ -218,6 +222,7 @@ static __always_inline int tokio_poll_leave(void)
 		return 0;
 	cr->in_blocking = 0;
 	cr->h2_out_sid = 0;
+	cr->h2_out_child = 0;
 	now = bpf_ktime_get_boot_ns();
 	/*
 	 * Its last poll, if the scheduler let go of it inside it
@@ -321,8 +326,7 @@ int up_tokio_spawn(struct pt_regs *ctx)
 	if (!conn_of(ref))
 		return 0;
 	sid = cr->h2_out_sid;
-	cr->h2_out_sid = 0;
-	/* Not a stream's task: h2 handed none out since the poll began or the last spawn. */
+	/* Not a stream's task: h2 handed none out since the poll began. */
 	if (!sid)
 		return 0;
 	child = tokio_header_id(header, NULL);
@@ -332,10 +336,33 @@ int up_tokio_spawn(struct pt_regs *ctx)
 	skey.sid = sid;
 	req_id = bpf_map_lookup_elem(&REQ_STREAMS, &skey);
 	if (!req_id) {
-		if (!h2_stream_plausible(skey.sk, sid))
+		/* Once per stream: a later spawn for it finds the same. */
+		if (!cr->h2_out_child && !h2_stream_plausible(skey.sk, sid))
 			bump(GRPC_HANDOFF_UNMATCHED);
+		cr->h2_out_child = child;
 		return 0;
 	}
+	/*
+	 * A task spawned before for this stream was the service's own, spawned
+	 * as hyper called it: the stream is this one's, which comes after.
+	 */
+	if (cr->h2_out_child && cr->h2_out_child != child) {
+		struct unit_key prev = tokio_task(cr->unit.tgid, cr->h2_out_child);
+		struct binding *b = bpf_map_lookup_elem(&UNIT_BINDING, &prev);
+
+		if (b && b->source == SRC_RUNTIME && b->req_id == *req_id) {
+			struct req_state *req = bpf_map_lookup_elem(&REQ_TABLE, req_id);
+
+			/* Another worker ran it meanwhile: when the handler first ran is the next one's to say. */
+			if (req && b->ran) {
+				req->handler_on_ns = 0;
+				req->handler_queued_ns = 0;
+				req->handler_queued_known = 0;
+			}
+			bpf_map_delete_elem(&UNIT_BINDING, &prev);
+		}
+	}
+	cr->h2_out_child = child;
 	unit = tokio_task(cr->unit.tgid, child);
 	bind_handler(&unit, *req_id, skey.sk);
 	return 0;

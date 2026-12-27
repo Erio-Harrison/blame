@@ -257,6 +257,7 @@ int up_rs_stream_out(struct pt_regs *ctx)
 	if (!sid)
 		bump(GRPC_HANDOFF_UNMATCHED);
 	cr->h2_out_sid = sid;
+	cr->h2_out_child = 0;
 	return 0;
 }
 

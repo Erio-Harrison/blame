@@ -685,9 +685,12 @@ struct carrier {
 	/*
 	 * tokio: the stream h2 last handed to the server in the poll the thread
 	 * is in (runtime/rust_h2.h: up_rs_stream_out); 0: none. The task that
-	 * poll spawns next serves it.
+	 * poll spawns last before the next stream serves it: hyper calls the
+	 * service first, which may spawn tasks of its own, then spawns the
+	 * stream's (h2_out_child: the task id of the one bound so far; 0: none).
 	 */
 	u32 h2_out_sid;
+	u64 h2_out_child;
 	u64 rs_tx_want;
 	u64 rs_tx_res;
 	struct rs_parked rs_tx_p;
