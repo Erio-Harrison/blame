@@ -336,15 +336,33 @@ static __noinline void retro_clip(u64 req_id, struct seg_acc *pend, u64 now)
  * the last write before that: which one was the last is known only at the
  * close (req_tcp_close), when it is over. What its unit did for it up to
  * this write is added now, as if this were its end; the unit stays bound.
+ * What it is given after (req_add) is kept apart, in req_state.tail: a write
+ * that follows makes that its own, and the close leaves it out (the request
+ * ended at the write before).
  * A function of its own: the paths that write have no stack to spare.
  */
 static __noinline int eof_body_written(struct conn *c, struct carrier *cr)
 {
+	struct req_state *req;
+	u64 id;
+
 	if (!c || !cr)
 		return 0;
-	if (c->tx.st == HS_BODY_EOF && cr->req_id && c->popped != c->pushed &&
-	    cr->req_id == c->queue[c->popped & (REQ_QUEUE - 1)])
-		req_add(cr->req_id, &cr->acc, cr->source);
+	id = cr->req_id;
+	if (c->tx.st != HS_BODY_EOF || !id || c->popped == c->pushed ||
+	    id != c->queue[c->popped & (REQ_QUEUE - 1)])
+		return 0;
+	req = bpf_map_lookup_elem(&REQ_TABLE, &id);
+	if (!req)
+		return 0;
+	if (req->eof_tail) {
+		req->eof_tail = 0;
+		__sync_fetch_and_add(&req->observed_ns, acc_total(&req->tail));
+		acc_add_to(&req->acc, &req->tail);
+		acc_clear(&req->tail);
+	}
+	req_add(id, &cr->acc, cr->source);
+	req->eof_tail = 1;
 	return 0;
 }
 

@@ -161,6 +161,15 @@ static u64 acc_total(const struct seg_acc *acc)
 	(void)acc;
 	return 0;
 }
+static void acc_add_to(struct seg_acc *to, const struct seg_acc *acc)
+{
+	(void)to;
+	(void)acc;
+}
+static void acc_clear(struct seg_acc *acc)
+{
+	(void)acc;
+}
 /* Downstream connections' (request/http1.h: on_down_*), which are not run. */
 static u64 works_for(struct carrier *cr);
 static void call_mark(struct carrier *cr, u64 sk, u64 start);

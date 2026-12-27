@@ -114,6 +114,12 @@ static __always_inline bool req_add(u64 req_id, struct seg_acc *acc, u8 source)
 		acc_clear(acc);
 		return true;
 	}
+	/* After the last write of a response that ends with the connection: its own only if it writes again. */
+	if (req->eof_tail) {
+		acc_add_to(&req->tail, acc);
+		acc_clear(acc);
+		return true;
+	}
 	acc_add_to(&req->acc, acc);
 	if (source == SRC_RETRO)
 		__sync_fetch_and_add(&req->retro_ns, total);

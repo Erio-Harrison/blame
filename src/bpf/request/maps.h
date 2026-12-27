@@ -279,11 +279,18 @@ struct req_state {
 	u8 flags;
 	/* Over with its handler still waiting for its helpers (core.h: req_handler_settle). */
 	u8 handler_waiting;
-	u8 _pad[1];
+	/*
+	 * A response that ends with the connection has been written to (http1.h:
+	 * eof_body_written): what its units give it from here on is in `tail`,
+	 * which is its own if it writes again, and no one's if it closes.
+	 */
+	u8 eof_tail;
 	/* HTTP/2: the stream. */
 	u32 stream_id;
 	u32 _pad2;
 	struct seg_acc acc;
+	/* Given since its last write while eof_tail is set. */
+	struct seg_acc tail;
 	/* Time its unit spent off every thread, by why (enum park). */
 	u64 park[PARK_MAX];
 	/* And by where it was when it left (waits.h); what has no place there. */
