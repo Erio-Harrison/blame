@@ -132,7 +132,9 @@ struct http_dir {
 	 * accepted: a PROXY protocol header can only come here.
 	 */
 	u8 first;
-	u8 _pad[6];
+	/* The start line so far is "CONN", "CONNE", ...: a CONNECT if it goes on "ECT ". */
+	u8 connect_m;
+	u8 _pad[5];
 };
 
 /* One call's worth of parsing; lives in a per-CPU scratch slot. */
@@ -165,16 +167,20 @@ struct http_run {
 	u32 nstart;
 	/* Request lines completed (request side). */
 	u32 nlines;
-	/* Bit i: the i-th of them is a HEAD. */
+	/* Bit i: the i-th of them is a HEAD; a CONNECT. */
 	u64 head_new;
+	u64 connect_new;
 	/* Responses finished (response side). */
 	u32 ndone;
-	/* Bit i: the i-th response still to finish answers a HEAD. */
+	/* Bit i: the i-th response still to finish answers a HEAD; a CONNECT. */
 	u32 head_mask;
+	u32 connect_mask;
 	u8 is_resp;
-	/* A response switched protocols (101). */
+	/* A response switched protocols (101), or made a tunnel (a 2xx to a CONNECT). */
 	u8 upgraded;
-	u8 _pad[2];
+	/* The request begun in an earlier call is a CONNECT, its method read to its end here. */
+	u8 connect_prev;
+	u8 _pad;
 	u16 status[REQ_QUEUE];
 	u8 line_len[REQ_QUEUE];
 	u8 line_trunc[REQ_QUEUE];
@@ -307,6 +313,17 @@ static __always_inline void http_headers_done(struct http_run *x)
 			return;
 		}
 		/*
+		 * A CONNECT answered with a 2xx: the connection is a tunnel from
+		 * the end of the head on (RFC 9110, 9.3.6), as after a 101.
+		 */
+		if (h->status < 300 && x->ndone < REQ_QUEUE &&
+		    ((x->connect_mask >> (x->ndone & (REQ_QUEUE - 1))) & 1)) {
+			http_message_done(x);
+			h->st = HS_OPAQUE;
+			x->upgraded = 1;
+			return;
+		}
+		/*
 		 * Only the first REQ_QUEUE responses of a call can answer queued
 		 * requests, HEADs among them; those after answer requests left
 		 * out, which are never HEADs (http_queue_starts).
@@ -405,7 +422,20 @@ static __always_inline void http_line_byte(struct http_run *x, u8 ch)
 		if (!x->is_resp) {
 			if (h->m4 == FOURCC('H', 'E', 'A', 'D') && x->nstart < HTTP_BATCH)
 				x->head_new |= 1ull << (x->nstart & (HTTP_BATCH - 1));
+			/* Only the whole method says CONNECT: "CONNE /" is no tunnel's. */
+			h->connect_m = h->m4 == FOURCC('C', 'O', 'N', 'N');
 			x->nstart++;
+		}
+	} else if (h->connect_m && h->lpos >= 4 && h->lpos <= 7) {
+		if (h->lpos == 7) {
+			h->connect_m = 0;
+			/* The request whose line this is: the last begun, in this call or before it. */
+			if (ch == ' ' && !x->nstart)
+				x->connect_prev = 1;
+			else if (ch == ' ' && x->nstart <= HTTP_BATCH)
+				x->connect_new |= 1ull << ((x->nstart - 1) & (HTTP_BATCH - 1));
+		} else if (ch != (h->lpos == 4 ? 'E' : h->lpos == 5 ? 'C' : 'T')) {
+			h->connect_m = 0;
 		}
 	}
 	if (x->is_resp) {

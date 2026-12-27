@@ -12,6 +12,8 @@
  * then that many cut bytes, then the client's byte stream.
  *
  * Checked when blame did not give up (lost the connection):
+ *   - every request begun is ended, or aborted behind a CONNECT answered
+ *     with a 2xx (what follows it is the tunnel's: request/http1.h)
  *   - requests begun == llhttp messages begun (before any llhttp error)
  *   - each request's line == method + " " + path up to '?' (64 bytes)
  *   - each request's trace id == the reference rule's
@@ -69,7 +71,8 @@ static int vec;
 /* The run: its stream, what it found, and the requests begun so far (kept or left out). */
 static const u8 *stream;
 static struct result *cur;
-static u32 nstarted, nended;
+/* Aborted: only those behind a CONNECT answered 2xx, whose bytes are the tunnel's. */
+static u32 nstarted, nended, naborted;
 static u64 seq_of[MAXREQ + 1];
 
 static u32 begun(void)
@@ -158,6 +161,7 @@ static void shim_ended(u64 id, const struct req_state *req, u16 status, u8 flags
 static void shim_aborted(u64 id)
 {
 	(void)id;
+	naborted++;
 }
 
 static struct conn conn;
@@ -272,6 +276,7 @@ static void blame_run(const u8 *data, size_t len, const size_t *cuts, int ncuts,
 	cur = r;
 	nstarted = 0;
 	nended = 0;
+	naborted = 0;
 	memset(&conn, 0, sizeof(conn));
 	/* A connection followed from its accept (conn_new). */
 	conn_begin(&conn, CONN_CLIENT, true);
@@ -328,9 +333,13 @@ static void blame_run(const u8 *data, size_t len, const size_t *cuts, int ncuts,
 	if (!r->gave_up) {
 		answer(begun() - answered);
 		/* Every request answered: each one blame started is over. */
-		if (nended != nstarted) {
-			fprintf(stderr, "MISMATCH not-ended (%u of %u)\n", nstarted - nended,
-				nstarted);
+		if (naborted && !shim_bumps[REQ_UPGRADED]) {
+			fprintf(stderr, "MISMATCH aborted-without-a-tunnel (%u)\n", naborted);
+			abort();
+		}
+		if (nended + naborted != nstarted) {
+			fprintf(stderr, "MISMATCH not-ended (%u of %u)\n",
+				nstarted - nended - naborted, nstarted);
 			abort();
 		}
 	}
@@ -339,6 +348,13 @@ static void blame_run(const u8 *data, size_t len, const size_t *cuts, int ncuts,
 		abort();
 	shim_loop_seen = NULL;
 	r->nreq = begun() < MAXREQ ? begun() : MAXREQ;
+	/*
+	 * Behind a CONNECT answered with a 2xx, the bytes are the tunnel's: the
+	 * requests are those ended, up to it. How many were begun behind it
+	 * depends on the reads the answer came between.
+	 */
+	if (!r->gave_up && shim_bumps[REQ_UPGRADED])
+		r->nreq = nended;
 }
 
 static const char *ref_reason;

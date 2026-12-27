@@ -202,7 +202,9 @@ struct conn {
 	u32 head_mask;
 	/* Downstream socket: the call in progress was counted for owner_req (down_charge). */
 	u8 charged;
-	u8 _pad2[3];
+	u8 _pad2;
+	/* Bit (n & 15): the n-th request is a CONNECT. */
+	u16 connect_mask;
 	/* Ids of the requests awaiting a response, oldest at popped. */
 	u64 queue[REQ_QUEUE];
 	/* Client socket: readable since, with nothing read yet; 0 = not known. */

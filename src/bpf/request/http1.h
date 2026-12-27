@@ -45,6 +45,8 @@ static __always_inline struct http_run *http_parse(struct conn *c, struct call_d
 	x->is_resp = resp;
 	x->nstart = 0;
 	x->head_new = 0;
+	x->connect_new = 0;
+	x->connect_prev = 0;
 	x->nlines = 0;
 	x->trace_mask = 0;
 	x->trace_prev_ok = 0;
@@ -80,11 +82,15 @@ static __always_inline struct http_run *http_parse(struct conn *c, struct call_d
 	/* Which of the responses still to finish answer a HEAD. */
 	x->head_mask = (c->head_mask >> (c->popped & (REQ_QUEUE - 1))) |
 		       (c->head_mask << (REQ_QUEUE - (c->popped & (REQ_QUEUE - 1))));
-	/* Only the queued ones are known; skipped requests are never a HEAD. */
+	x->connect_mask = ((u32)c->connect_mask >> (c->popped & (REQ_QUEUE - 1))) |
+			  ((u32)c->connect_mask << (REQ_QUEUE - (c->popped & (REQ_QUEUE - 1))));
+	/* Only the queued ones are known; skipped requests are never a HEAD or a CONNECT. */
 	{
 		u32 queued = c->pushed - c->popped;
+		u32 known = queued >= REQ_QUEUE ? (1u << REQ_QUEUE) - 1 : (1u << queued) - 1;
 
-		x->head_mask &= queued >= REQ_QUEUE ? (1u << REQ_QUEUE) - 1 : (1u << queued) - 1;
+		x->head_mask &= known;
+		x->connect_mask &= known;
 	}
 	if (!resp && x->h.st == HS_LINE)
 		__builtin_memcpy(x->cur_line, c->rx_line, REQ_LINE_LEN);
@@ -148,6 +154,15 @@ __noinline int http_queue_starts(struct conn *c, const struct carrier *cr, const
 
 	if (!c || !cr || !x)
 		return 0;
+	/* A CONNECT whose method ended in this call, begun in an earlier one: the last kept, or skipped. */
+	if (x->connect_prev) {
+		if (c->skip) {
+			bump(REQ_PARSE_DESYNC);
+			return 1;
+		}
+		if (c->pushed != c->popped)
+			c->connect_mask |= 1u << ((c->pushed - 1) & (REQ_QUEUE - 1));
+	}
 	for (int i = 0; i < HTTP_BATCH; i++) {
 		u64 id;
 
@@ -161,8 +176,8 @@ __noinline int http_queue_starts(struct conn *c, const struct carrier *cr, const
 			id = req_start(c, cr, now, ready, pid_tgid);
 		}
 		if (!id) {
-			/* A skipped HEAD: where its response ends is not known. */
-			if ((x->head_new >> (i & (HTTP_BATCH - 1))) & 1) {
+			/* A skipped HEAD or CONNECT: where its response ends is not known. */
+			if (((x->head_new | x->connect_new) >> (i & (HTTP_BATCH - 1))) & 1) {
 				bump(REQ_PARSE_DESYNC);
 				return 1;
 			}
@@ -175,6 +190,10 @@ __noinline int http_queue_starts(struct conn *c, const struct carrier *cr, const
 			c->head_mask |= 1u << (c->pushed & (REQ_QUEUE - 1));
 		else
 			c->head_mask &= ~(1u << (c->pushed & (REQ_QUEUE - 1)));
+		if ((x->connect_new >> (i & (HTTP_BATCH - 1))) & 1)
+			c->connect_mask |= 1u << (c->pushed & (REQ_QUEUE - 1));
+		else
+			c->connect_mask &= ~(1u << (c->pushed & (REQ_QUEUE - 1)));
 		c->pushed++;
 	}
 	return 0;

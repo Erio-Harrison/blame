@@ -573,7 +573,7 @@ enum counter {
 	REQ_CARRIER_FAILED = 16,
 	/* The per-cgroup latency table is full; the request is not counted there. */
 	REQ_GROUP_INSERT_FAILED = 17,
-	/* A connection switched protocols (101); it is no longer parsed. */
+	/* A connection switched protocols (101) or became a tunnel (a 2xx to a CONNECT); it is no longer parsed. */
 	REQ_UPGRADED = 18,
 	/*
 	 * A request wrote on a downstream connection while another request's
