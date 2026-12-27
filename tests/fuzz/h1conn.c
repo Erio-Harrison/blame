@@ -9,8 +9,10 @@
  *   exchanges of a request (method, path, a query, a trace id, a body by
  *   length or in chunks, Expect: 100-continue) and its response (interim
  *   ones first, a status, a body by length, in chunks, none, or to the
- *   close for the last; a HEAD's has none; a 101 for the last, after which
- *   both sides carry other bytes), a PROXY header first, blank lines between;
+ *   close for the last; a HEAD's has none; a 101 for the last, to WebSocket
+ *   or to HTTP/2 (h2c), or a 2xx to a CONNECT (a tunnel), after which both
+ *   sides carry other bytes; a CONNECT answered otherwise), a PROXY
+ *   header (v1 or v2) first, blank lines between;
  *
  * cut into calls, the server reading the requests and writing the answers in
  * order (it answers only what it has read; the client sends a body only after
@@ -69,7 +71,7 @@ struct ex {
 	size_t rs, rh, re;
 	/* Its response: from ts, its 100 Continue ending at tc, its last byte before te. */
 	size_t ts, tc, te;
-	bool eof, upgrade;
+	bool eof, upgrade, h2c;
 	/* How often blame ended it. */
 	int ended;
 };
@@ -164,8 +166,16 @@ static bool make_one(int j)
 	u32 a = take(), b = take(), c = take(), d = take(), f = take();
 	const char *m = METHODS[a % 7];
 	bool head = !strcmp(m, "HEAD");
+	/*
+	 * A CONNECT: with a 2xx, a tunnel from the end of its answer's head on
+	 * (as after a 101, the last exchange); with another status, an answer
+	 * as any.
+	 */
+	bool connect = (f & 4) && !head;
 	/* The last exchange: one that switches protocols, or whose answer runs to the close. */
 	bool upgrade = (a & 0x80) && (f & 0x80) && !head;
+	/* To HTTP/2 (h2c), which blame does not follow: the frames after it are not its. */
+	bool h2c = upgrade && !connect && (d & 0x80);
 	size_t req_body = (c >> 4) & 3 ? 1 + take() * ((c >> 6) + 1) : 0;
 	bool req_chunked = req_body && (c & 0x40);
 	bool expect = req_body && (d & 1);
@@ -174,8 +184,13 @@ static bool make_one(int j)
 	u32 nfill = b & 0x3f;
 
 	memset(e, 0, sizeof(*e));
+	if (connect) {
+		m = "CONNECT";
+		req_body = 0;
+		req_chunked = expect = false;
+	}
 	/* Unique in the line's first bytes, so a line says whose it is. */
-	plen = snprintf(path, sizeof(path), "/e%02d", j);
+	plen = snprintf(path, sizeof(path), connect ? "e%02d.x:443" : "/e%02d", j);
 	if (b & 0x40)
 		nfill += 48;
 	for (u32 i = 0; i < nfill && plen < sizeof(path) - 1; i++)
@@ -195,7 +210,7 @@ static bool make_one(int j)
 		return false;
 	e->rs = rxn;
 	if (!putf(RX, &rxn, "%s %s%s HTTP/1.1\r\nHost: x\r\n", m, path,
-		  b & 0x80 ? "?q=1&GET%20/=x" : ""))
+		  b & 0x80 && !connect ? "?q=1&GET%20/=x" : ""))
 		return false;
 	for (u32 i = 0; i < (c & 3); i++)
 		if (!putf(RX, &rxn, "X-Fill-%u: %.*s\r\n", i, (int)(take() % 100),
@@ -221,7 +236,11 @@ static bool make_one(int j)
 		if (!putf(RX, &rxn, "%s: %s\r\n", c & 8 ? "TraceParent" : "traceparent", v))
 			return false;
 	}
-	if (upgrade && !put(RX, &rxn, "Upgrade: websocket\r\nConnection: Upgrade\r\n", 41))
+	if (upgrade && !connect &&
+	    !(h2c ? putf(RX, &rxn,
+			 "Upgrade: h2c\r\nHTTP2-Settings: AAMAAABkAAQAAP__\r\n"
+			 "Connection: Upgrade, HTTP2-Settings\r\n") :
+		    put(RX, &rxn, "Upgrade: websocket\r\nConnection: Upgrade\r\n", 41)))
 		return false;
 	if (req_body && !(req_chunked ? putf(RX, &rxn, "Transfer-Encoding: chunked\r\n") :
 					putf(RX, &rxn, "Content-Length: %zu\r\n", req_body)))
@@ -241,16 +260,49 @@ static bool make_one(int j)
 	e->tc = txn;
 	if ((d & 2) && !putf(TX, &txn, "HTTP/1.1 103 Early Hints\r\nLink: </s>\r\n\r\n"))
 		return false;
+	if (upgrade && connect) {
+		e->upgrade = true;
+		e->status = 200;
+		if (!putf(TX, &txn, "HTTP/1.1 200 Connection established\r\n\r\n"))
+			return false;
+		e->te = txn;
+		/* The tunnel's: TLS records, or what looks like HTTP. */
+		if (lookalike) {
+			put(TX, &txn, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n", 38);
+			put(RX, &rxn, "GET /e99 HTTP/1.1\r\n\r\n", 21);
+		} else {
+			put(RX, &rxn, "\x16\x03\x01\x00\x05hello", 10);
+			put(TX, &txn, "\x16\x03\x03\x00\x05hello", 10);
+		}
+		return true;
+	}
 	if (upgrade) {
 		e->upgrade = true;
+		e->h2c = h2c;
 		e->status = 101;
 		if (!putf(TX, &txn,
-			  "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n"
-			  "Connection: Upgrade\r\n\r\n"))
+			  "HTTP/1.1 101 Switching Protocols\r\nUpgrade: %s\r\n"
+			  "Connection: Upgrade\r\n\r\n",
+			  h2c ? "h2c" : "websocket"))
 			return false;
 		e->te = txn;
 		/* Not HTTP any more: what looks like it is not. */
-		if (lookalike) {
+		if (h2c) {
+			/* The server's SETTINGS and its answer to stream 1; the client's preface, SETTINGS and a stream 3. */
+			static const u8 stx[] = {
+				0, 0, 0, 4,    0, 0, 0, 0, 0, 0, 0, 1, 1, 4,   0,
+				0, 0, 1, 0x88, 0, 0, 2, 0, 1, 0, 0, 0, 1, 'o', 'k'
+			};
+			static const u8 srx[] = { 'P',	'R',  'I',  ' ',  '*',	' ',  'H',  'T',
+						  'T',	'P',  '/',  '2',  '.',	'0',  '\r', '\n',
+						  '\r', '\n', 'S',  'M',  '\r', '\n', '\r', '\n',
+						  0,	0,    0,    4,	  0,	0,    0,    0,
+						  0,	0,    0,    5,	  1,	5,    0,    0,
+						  0,	3,    0x82, 0x86, 0x84, 0x41, 0x80 };
+
+			put(TX, &txn, (const char *)stx, sizeof(stx));
+			put(RX, &rxn, (const char *)srx, sizeof(srx));
+		} else if (lookalike) {
 			put(TX, &txn, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n", 38);
 			put(RX, &rxn, "GET /e99 HTTP/1.1\r\n\r\n", 21);
 		} else {
@@ -263,6 +315,9 @@ static bool make_one(int j)
 		return true;
 	}
 	e->status = STATUS[(d >> 2) & 7];
+	/* A CONNECT not answered with a 2xx: no tunnel. */
+	if (connect && e->status < 300)
+		e->status = 407;
 	{
 		/* 0: by length, 1: in chunks, 2: none, 3: to the close (then the last). */
 		u32 kind = (d >> 5) & 3;
@@ -408,17 +463,31 @@ static void fail(const char *what, int j)
 	abort();
 }
 
+/*
+ * HTTP/2 after an h2c 101, on a connection joined in the middle, which
+ * did not see the 101: the frames are HTTP/2's, and taken for them.
+ */
+static bool h2_after_h2c(void)
+{
+	const struct call *k = &CALLS[cur_call];
+
+	return !followed && nex && EX[nex - 1].h2c &&
+	       k->to > (k->rx ? EX[nex - 1].re : EX[nex - 1].te);
+}
+
 static void h2_shim_opened(u32 sid)
 {
 	(void)sid;
-	fail("an HTTP/2 stream", -1);
+	if (!h2_after_h2c())
+		fail("an HTTP/2 stream", -1);
 }
 
 static long h2_shim_output(struct h2_headers_event *e, u64 size)
 {
 	(void)e;
 	(void)size;
-	fail("an HTTP/2 header block", -1);
+	if (!h2_after_h2c())
+		fail("an HTTP/2 header block", -1);
 	return 0;
 }
 
@@ -517,7 +586,9 @@ static int queue_model(const struct call *k)
 
 		if (model_skip || model_queued >= REQ_QUEUE) {
 			left_out[e - EX] = true;
-			head_left_out |= !memcmp(e->line, "HEAD ", 5);
+			/* Where the answer to a HEAD or a CONNECT ends is not known without it. */
+			head_left_out |=
+				!memcmp(e->line, "HEAD ", 5) || !memcmp(e->line, "CONNECT ", 8);
 			model_skip++;
 			left++;
 		} else {
@@ -585,8 +656,41 @@ int LLVMFuzzerTestOneInput(const u8 *in, size_t n)
 	nex = 0;
 	rxn = txn = 0;
 	memset(tx_body, 0, sizeof(tx_body));
-	if ((mode & 1) && !put(RX, &rxn, "PROXY TCP4 10.0.0.1 10.0.0.2 4000 80\r\n", 38))
-		return 0;
+	if ((mode & 9) == 1) {
+		/* PROXY v1: over TCP4, TCP6, UNKNOWN; the longest a line can be (107 bytes with its CRLF). */
+		static const char *const v1[] = {
+			"PROXY TCP4 10.0.0.1 10.0.0.2 4000 80\r\n",
+			"PROXY TCP6 ffff:f...f:ffff ffff:f...f:ffff 65535 65535\r\n",
+			"PROXY UNKNOWN\r\n",
+			"PROXY UNKNOWN ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff "
+			"ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff 65535 65535\r\n",
+		};
+		const char *l = v1[(mode >> 4) & 3];
+
+		if (!put(RX, &rxn, l, strlen(l)))
+			return 0;
+	}
+	if ((mode & 9) == 9) {
+		/* PROXY v2: its signature, PROXY over TCP4, the addresses and TLVs to its length. */
+		u8 v2[16 + 12 + 7 * 7 + 280] = { '\r', '\n', '\r', '\n', 0,    '\r', '\n',
+						 'Q',  'U',  'I',  'T',	 '\n', 0x21, 0x11 };
+		/* 7 bytes of TLVs a step; the last step, past 255 bytes in all. */
+		u32 tlv = ((mode >> 4) & 7) == 7 ? 7 * 7 + 280 : 7 * ((mode >> 4) & 7),
+		    len = 12 + tlv;
+
+		v2[14] = len >> 8;
+		v2[15] = len & 0xff;
+		memset(v2 + 16, 10, 12);
+		for (u32 i = 0; i < tlv; i += 7) {
+			/* PP2_TYPE_NOOP of 4 bytes, which may be NUL or CR LF. */
+			v2[28 + i] = 4;
+			v2[29 + i] = 0;
+			v2[30 + i] = 4;
+			memcpy(v2 + 31 + i, i & 1 ? "\r\n\r\n" : "\0\0\0\0", 4);
+		}
+		if (!put(RX, &rxn, (const char *)v2, 16 + len))
+			return 0;
+	}
 	for (;;) {
 		size_t r0 = rxn, t0 = txn;
 
@@ -658,7 +762,7 @@ int LLVMFuzzerTestOneInput(const u8 *in, size_t n)
 		}
 	}
 	cur_call = ncall - 1;
-	if (shim_bumps[REQ_H2_LOST])
+	if (shim_bumps[REQ_H2_LOST] && !h2_after_h2c())
 		fail("taken for HTTP/2", -1);
 	/* A HEAD left out loses the connection (http_queue_starts): nothing after it is checked. */
 	if (!followed || ncall == MAXCALL || head_left_out)
