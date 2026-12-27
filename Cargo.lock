@@ -101,6 +101,7 @@ dependencies = [
  "anyhow",
  "blazesym",
  "clap",
+ "cpp_demangle",
  "env_logger",
  "fluke-hpack",
  "gimli",
@@ -111,6 +112,7 @@ dependencies = [
  "libc",
  "log",
  "ratatui",
+ "rustc-demangle",
  "serde_json",
  "tokio",
 ]

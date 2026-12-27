@@ -181,6 +181,32 @@ impl<'a> Elf<'a> {
         found
     }
 
+    /// The functions of the symbol table, in ascending order of address,
+    /// and at the same address of length: where each starts, how long it is
+    /// and where its name starts in the names returned with them.
+    pub fn function_spans(&self) -> (Vec<(u64, u64, u32)>, &'a [u8]) {
+        let Some(symtab) = self.sections.iter().find(|s| s.kind == SHT_SYMTAB) else {
+            return (Vec::new(), &[]);
+        };
+        let names = self
+            .sections
+            .get(symtab.link as usize)
+            .map_or(&[][..], |section| section.data);
+        let mut spans: Vec<(u64, u64, u32)> = symtab
+            .data
+            .as_chunks::<24>()
+            .0
+            .iter()
+            // Defined ones: one that is only referred to is in no section.
+            .filter(|symbol| symbol[4] & 0xf == STT_FUNC && symbol[6..8] != [0, 0])
+            .filter_map(|symbol| {
+                Some((u64_at(symbol, 8)?, u64_at(symbol, 16)?, u32_at(symbol, 0)?))
+            })
+            .collect();
+        spans.sort_unstable();
+        (spans, names)
+    }
+
     /// Addresses of the functions whose symbol names `is` accepts, in
     /// ascending order, each once. Not the thunks a linker puts in a large
     /// binary to reach a function that is too far for a direct branch (mold

@@ -4,9 +4,9 @@
 //! A stack is a list of addresses in the process, innermost first: the
 //! function it was taken at the entry of (Go's `runtime.gopark`, tokio's
 //! `clone_waker`), then where each caller returns to. They are named from
-//! the files the process has mapped, by `blazesym`: a function from the
-//! symbol table, and where the file has debug information also the line and
-//! the functions inlined there. The process has to be there still: a place
+//! the files the process has mapped: a function from the file's symbol
+//! table, and where the file has debug information also the line and the
+//! functions inlined there (by `blazesym`). The process has to be there still: a place
 //! is named when its request is seen, and kept for the requests after it.
 //!
 //! Of a stack, two frames say most, and are picked out:
@@ -22,7 +22,12 @@
 //!   inlined (`<tokio::time::sleep::Sleep as Future>::poll`); what is further
 //!   in is how that future registers its waker.
 
-use std::{collections::HashMap, path::Path, rc::Rc};
+use std::{
+    collections::HashMap,
+    os::unix::fs::MetadataExt as _,
+    path::{Path, PathBuf},
+    rc::Rc,
+};
 
 use blazesym::{
     Pid,
@@ -37,6 +42,7 @@ use serde_json::{Value, json};
 use crate::{
     bpf::Skel,
     output::text::fmt_ns,
+    runtime::elf::Elf,
     wire::{RequestEvent, Woken},
 };
 
@@ -182,9 +188,58 @@ pub struct WokenBy {
     pub place: Option<Rc<Place>>,
 }
 
+/// The functions a file's symbol table has.
+struct Functions {
+    /// Where each starts, how long it is and where its name starts in
+    /// `names`: ascending.
+    spans: Vec<(u64, u64, u32)>,
+    names: Vec<u8>,
+}
+
+impl Functions {
+    fn read(file: &Path) -> Option<Self> {
+        let image = std::fs::read(file).ok()?;
+        let (spans, names) = Elf::parse(&image)?.function_spans();
+        Some(Self {
+            spans,
+            names: names.to_vec(),
+        })
+    }
+
+    /// The name of the function the file's address `addr` is in. Of those
+    /// that start at or before it, the last: where two start together, the
+    /// longer. One of no length is its first address only.
+    fn at(&self, addr: u64) -> Option<String> {
+        let after = self.spans.partition_point(|&(start, _, _)| start <= addr);
+        let &(start, len, name) = self.spans.get(after.checked_sub(1)?)?;
+        if addr - start >= len.max(1) {
+            return None;
+        }
+        let name = self.names.get(name as usize..)?;
+        let name = &name[..name.iter().position(|b| *b == 0)?];
+        Some(demangled(std::str::from_utf8(name).ok()?))
+    }
+}
+
+/// A symbol's name as it is written in its language: Rust's and C++'s are
+/// taken apart, any other is as it is.
+fn demangled(name: &str) -> String {
+    if let Ok(rust) = rustc_demangle::try_demangle(name) {
+        return format!("{rust:#}");
+    }
+    cpp_demangle::Symbol::new(name)
+        .ok()
+        .and_then(|symbol| symbol.demangle().ok())
+        .unwrap_or_else(|| name.to_owned())
+}
+
 /// The places seen so far, by process, stack and caller.
 pub struct Places {
     symbolizer: Symbolizer,
+    /// The functions of the files that addresses were in, by the file's
+    /// device, inode, size and time of change. `None`: not a file with a
+    /// symbol table that could be read.
+    functions: HashMap<(u64, u64, u64, i64), Option<Functions>>,
     known: HashMap<(u32, u32, u64), Rc<Place>>,
 }
 
@@ -192,6 +247,7 @@ impl Places {
     pub fn new() -> Self {
         Self {
             symbolizer: Symbolizer::new(),
+            functions: HashMap::new(),
             known: HashMap::new(),
         }
     }
@@ -286,7 +342,7 @@ impl Places {
 
     /// The frames at `addrs` (innermost first; all but the first are where a
     /// call returns to), with those inlined at each before it.
-    fn frames(&self, pid: u32, addrs: &[u64]) -> Vec<Frame> {
+    fn frames(&mut self, pid: u32, addrs: &[u64]) -> Vec<Frame> {
         // The instruction a return address follows is the call: that is the
         // line, and the functions inlined there, to name.
         let calls: Vec<u64> = addrs
@@ -300,21 +356,16 @@ impl Places {
                 }
             })
             .collect();
-        let look = |debug: bool| {
-            let mut process = Process::new(Pid::from(pid));
-            process.debug_syms = debug;
-            self.symbolizer
-                .symbolize(&Source::Process(process), Input::AbsAddr(&calls))
-                .ok()
-        };
-        // Twice: debug information has the lines and what is inlined, but
-        // names a Rust function by its last part only (`{async_fn#0}`); the
-        // symbol table has the whole path.
-        let (full, plain) = (look(true), look(false));
+        let found = self
+            .symbolizer
+            .symbolize(
+                &Source::Process(Process::new(Pid::from(pid))),
+                Input::AbsAddr(&calls),
+            )
+            .ok();
         let mut frames = Vec::new();
         for (i, addr) in addrs.iter().enumerate() {
-            let (full, plain) = (sym_at(&full, i), sym_at(&plain, i));
-            let Some(outer) = full.or(plain) else {
+            let Some(outer) = sym_at(&found, i) else {
                 frames.push(Frame {
                     function: format!("{addr:#x}"),
                     file: None,
@@ -344,8 +395,14 @@ impl Places {
                 });
             }
             let (file, line) = where_(outer.code_info.as_deref());
+            // The function by the file's symbol table: debug information
+            // names a Rust function by its last part only (`{async_fn#0}`),
+            // the symbol table has the whole path. Only a symbol that is a
+            // function and has the address in its length names it.
+            let function = function_of(&mut self.functions, pid, outer)
+                .unwrap_or_else(|| outer.name.to_string());
             frames.push(Frame {
-                function: plain.map_or_else(|| outer.name.to_string(), |sym| sym.name.to_string()),
+                function,
                 file,
                 line,
                 inlined: false,
@@ -353,6 +410,24 @@ impl Places {
         }
         frames
     }
+}
+
+/// The function `sym`'s address is in, by the symbol table of the file of
+/// process `pid` it is in.
+fn function_of(
+    functions: &mut HashMap<(u64, u64, u64, i64), Option<Functions>>,
+    pid: u32,
+    sym: &Sym<'_>,
+) -> Option<String> {
+    let module = Path::new(sym.module.as_deref()?);
+    // As the process sees the file: it may have another root.
+    let file = PathBuf::from(format!("/proc/{pid}/root")).join(module.strip_prefix("/").ok()?);
+    let meta = std::fs::metadata(&file).ok()?;
+    functions
+        .entry((meta.dev(), meta.ino(), meta.size(), meta.mtime()))
+        .or_insert_with(|| Functions::read(&file))
+        .as_ref()?
+        .at(sym.addr + sym.offset as u64)
 }
 
 /// What was found for the `i`th of the addresses looked up, if anything.
@@ -642,6 +717,93 @@ pub fn render(waited: &[Waited], elsewhere_ns: u64, to_run_ns: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A file with a symbol table of `symbols`: name, type, section, where
+    /// it starts and how long it is.
+    fn file_with(symbols: &[(&str, u8, u16, u64, u64)]) -> Vec<u8> {
+        let mut names = vec![0u8];
+        let mut table = Vec::new();
+        for (name, kind, section, start, len) in symbols {
+            table.extend((names.len() as u32).to_le_bytes());
+            table.extend([*kind, 0]);
+            table.extend(section.to_le_bytes());
+            table.extend(start.to_le_bytes());
+            table.extend(len.to_le_bytes());
+            names.extend(name.bytes());
+            names.push(0);
+        }
+        let mut file = vec![0u8; 64 + 3 * 64];
+        file[..6].copy_from_slice(b"\x7fELF\x02\x01");
+        file[0x28..0x30].copy_from_slice(&64u64.to_le_bytes());
+        file[0x3a..0x3c].copy_from_slice(&64u16.to_le_bytes());
+        file[0x3c..0x3e].copy_from_slice(&3u16.to_le_bytes());
+        for (i, (kind, link, data)) in [(2u32, 2u32, &table), (3, 0, &names)]
+            .into_iter()
+            .enumerate()
+        {
+            let at = 64 + (i + 1) * 64;
+            let offset = file.len() as u64;
+            file[at + 4..at + 8].copy_from_slice(&kind.to_le_bytes());
+            file[at + 0x18..at + 0x20].copy_from_slice(&offset.to_le_bytes());
+            file[at + 0x20..at + 0x28].copy_from_slice(&(data.len() as u64).to_le_bytes());
+            file[at + 0x28..at + 0x2c].copy_from_slice(&link.to_le_bytes());
+            file.extend(data);
+        }
+        file
+    }
+
+    fn functions_of(symbols: &[(&str, u8, u16, u64, u64)]) -> Functions {
+        let file = file_with(symbols);
+        let (spans, names) = Elf::parse(&file).expect("ELF").function_spans();
+        Functions {
+            spans,
+            names: names.to_vec(),
+        }
+    }
+
+    #[test]
+    fn an_address_is_named_by_the_function_it_is_in_not_by_a_nearer_symbol() {
+        const NONE: u8 = 0;
+        const FUNCTION: u8 = 2;
+        let functions = functions_of(&[
+            ("poll_frame", FUNCTION, 13, 0x1000, 0x200),
+            // Marks of what the bytes from an address on are (arm64): at the
+            // function's start, and one of a section that is not loaded,
+            // whose offset there is an address inside the function.
+            ("$x", NONE, 13, 0x1000, 0),
+            ("$d", NONE, 33, 0x1080, 0),
+            ("next", FUNCTION, 13, 0x1200, 0x40),
+            // Only referred to: in no section.
+            ("elsewhere", FUNCTION, 0, 0x1100, 0x10),
+        ]);
+        assert_eq!(functions.at(0x1000).as_deref(), Some("poll_frame"));
+        assert_eq!(functions.at(0x1090).as_deref(), Some("poll_frame"));
+        assert_eq!(functions.at(0x11ff).as_deref(), Some("poll_frame"));
+        assert_eq!(functions.at(0x1200).as_deref(), Some("next"));
+        // In no function: before the first, and past the last one's end.
+        assert_eq!(functions.at(0xfff), None);
+        assert_eq!(functions.at(0x1240), None);
+    }
+
+    #[test]
+    fn a_function_is_named_as_its_language_writes_it() {
+        let functions = functions_of(&[
+            ("_RNvCs1234_7mycrate3foo", 2, 13, 0x1000, 0x10),
+            ("_ZN3foo3barEv", 2, 13, 0x2000, 0x10),
+            ("main.recordUsage", 2, 13, 0x3000, 0x10),
+            // Two that start together: the longer one has the address.
+            ("short", 2, 13, 0x4000, 0x10),
+            ("long", 2, 13, 0x4000, 0x40),
+            // Of no length: its first address only.
+            ("entry", 2, 13, 0x5000, 0),
+        ]);
+        assert_eq!(functions.at(0x1004).as_deref(), Some("mycrate::foo"));
+        assert_eq!(functions.at(0x2004).as_deref(), Some("foo::bar()"));
+        assert_eq!(functions.at(0x3004).as_deref(), Some("main.recordUsage"));
+        assert_eq!(functions.at(0x4020).as_deref(), Some("long"));
+        assert_eq!(functions.at(0x5000).as_deref(), Some("entry"));
+        assert_eq!(functions.at(0x5001), None);
+    }
 
     fn frame(function: &str, file: Option<&str>, inlined: bool) -> Frame {
         Frame {
