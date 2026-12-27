@@ -40,7 +40,9 @@
  *   - the header block bytes sent to user space are the payloads of HEADERS,
  *     PUSH_PROMISE and CONTINUATION frames, less what was not seen, and the
  *     parts not seen are counted; their numbers never go back on the
- *     connection, and the first of a stretch's is marked H2H_IN_STEP.
+ *     connection, and the first of a stretch's is marked H2H_IN_STEP;
+ *   - where it gives up, no request is left open, and the streams of the
+ *     next stretch are opened as the walker opens them from none known.
  * And: a call that is frames from first to last, 16 at most, gets a
  * direction that is out of step in step.
  */
@@ -79,6 +81,8 @@ static u32 stretch_seq;
 static bool call_in_step;
 /* One past the last part of the connection's: the numbers go on over stretches, never back. */
 static u32 seq_high;
+/* A loss went by on the connection. */
+static bool after_loss;
 static void fail(const char *what, int call);
 
 /* The stream events of each round, before h2_apply() acts on them; none of a round given up in. */
@@ -131,9 +135,13 @@ static void h2_shim_opened(u32 sid)
 	(void)sid;
 }
 
+/* Requests open: started, neither ended nor aborted. */
+static int nopen;
+
 static void shim_started(u64 id)
 {
 	(void)id;
+	nopen++;
 }
 
 static void shim_ended(u64 id, const struct req_state *req, u16 status, u8 flags)
@@ -142,11 +150,13 @@ static void shim_ended(u64 id, const struct req_state *req, u16 status, u8 flags
 	(void)req;
 	(void)status;
 	(void)flags;
+	nopen--;
 }
 
 static void shim_aborted(u64 id)
 {
 	(void)id;
+	nopen--;
 }
 
 /* The calls of an input. */
@@ -566,6 +576,8 @@ int LLVMFuzzerTestOneInput(const u8 *in, size_t n)
 	memset(&conn, 0, sizeof(conn));
 	stretch_seq = 0;
 	seq_high = 0;
+	nopen = 0;
+	after_loss = false;
 	conn_begin(&conn, CONN_CLIENT, !join);
 	conn.ref.sk = 0x1000;
 	conn.ref.id = 1;
@@ -728,7 +740,11 @@ int LLVMFuzzerTestOneInput(const u8 *in, size_t n)
 				return 0;
 			}
 			memcpy(&A, &C, sizeof(A));
-			start_max = max_before;
+			/*
+			 * After a loss, which streams were opened is not known: the
+			 * frames open any from where they are in step again.
+			 */
+			start_max = after_loss ? 0 : max_before;
 			stretch_joined = kind != 1;
 			/* Over calls, inside a frame: where that frame begins. */
 			stretch_held = -1;
@@ -746,6 +762,10 @@ int LLVMFuzzerTestOneInput(const u8 *in, size_t n)
 				st_chain++;
 		}
 		if (lost) {
+			/* Not one stream from before stays open: whether it ends went by unseen. */
+			if (nopen)
+				fail("open-over-a-loss", c);
+			after_loss = true;
 			/* The stretch ends here; the next call may start another. */
 			A.lost_call = c;
 			check(data, len, from, tx, start_max, &cs, shim_h2_run.h.hseq);

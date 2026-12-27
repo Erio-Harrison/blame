@@ -302,7 +302,8 @@ static void blame_run(const u8 *data, size_t len, const size_t *cuts, int ncuts,
 		 */
 		if (was != PROTO_HTTP2 && conn.proto == PROTO_HTTP2 && !missed &&
 		    !(end - pos >= 4 && !memcmp(data + pos, "PRI ", 4)) &&
-		    !(end - pos >= 12 && !memcmp(data + pos, "\r\n\r\n\0\r\nQUIT\n", 12))) {
+		    !(end - pos >= 13 && !memcmp(data + pos, "\r\n\r\n\0\r\nQUIT\n", 12) &&
+		      data[pos + 12] >> 4 == 2)) {
 			fprintf(stderr, "MISMATCH h2-without-a-preface at %zu\n", pos);
 			abort();
 		}
