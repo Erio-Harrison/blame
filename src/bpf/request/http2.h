@@ -253,7 +253,7 @@ __noinline int h2_open(struct conn *c, struct carrier *cr, struct h2_run *x, u32
 		return 0;
 	key.sk = x->sk;
 	key.sid = x->ev[i].sid;
-	id = req_start(c, cr, x->now, x->ready, cur_pid_tgid());
+	id = req_start(c, cr, x->now, x->ready, x->pid_tgid);
 	req = id ? bpf_map_lookup_elem(&REQ_TABLE, &id) : NULL;
 	if (!req)
 		return 0;
@@ -380,12 +380,13 @@ static __always_inline bool h2_call(struct conn *c, u64 sk, struct carrier *cr, 
 				    struct call_data *d, u64 now)
 {
 	struct h2_dir *dir = rx ? &c->h2rx : &c->h2tx;
+	u64 pid_tgid = cur_pid_tgid();
 	struct h2_pass pass = {
 		.c = c,
 		.cr = cr,
 		.sk = sk,
 		.now = now,
-		.tid = (u32)cur_pid_tgid(),
+		.tid = (u32)pid_tgid,
 	};
 	bool owner = false, picked = false;
 	u32 zero = 0;
@@ -426,6 +427,7 @@ static __always_inline bool h2_call(struct conn *c, u64 sk, struct carrier *cr, 
 	x->cgroup_id = bpf_get_current_cgroup_id();
 	x->tgid = c->tgid;
 	x->tid = pass.tid;
+	x->pid_tgid = pid_tgid;
 	pass.x = x;
 	pass.ready = h2_ready(c, rx);
 	x->sk = sk;

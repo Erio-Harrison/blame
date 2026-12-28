@@ -159,6 +159,12 @@ struct h2_run {
 	u64 cgroup_id;
 	u32 tgid;
 	u32 tid;
+	/*
+	 * The thread, as cur_pid_tgid() has it: taken here, as the call begins,
+	 * so that h2_open() does not call pidns_nested() under the deepest
+	 * frames of a TLS read (bpf_stack.rs).
+	 */
+	u64 pid_tgid;
 	/* The socket, when the call ended, and since when its bytes were there (h2_ready). */
 	u64 sk;
 	u64 now;
