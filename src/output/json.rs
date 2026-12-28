@@ -82,6 +82,12 @@ impl Output for Json {
                 event.waited_elsewhere_ns.into(),
             );
             time.insert("waited_to_run_ns".into(), event.waited_to_run_ns.into());
+            if let Some(open) = time.get_mut("open").and_then(|open| open.as_object_mut()) {
+                let at = request
+                    .open
+                    .map(|at| places::json(std::slice::from_ref(at))[0].take());
+                open.insert("at".into(), json!(at));
+            }
         }
         self.record(&call);
     }
@@ -198,16 +204,18 @@ pub fn call(
 ) -> Value {
     let http2 = event.flags & REQ_F_HTTP2 != 0;
     let latency = event.latency_ns();
-    let outcome = if event.flags & REQ_F_RESET_CLIENT != 0 {
-        "reset_by_client"
+    let outcome = if event.in_flight() {
+        None
+    } else if event.flags & REQ_F_RESET_CLIENT != 0 {
+        Some("reset_by_client")
     } else if event.flags & REQ_F_RESET_SERVER != 0 {
-        "reset_by_server"
+        Some("reset_by_server")
     } else if event.flags & REQ_F_ENDED_BY_CLOSE != 0 {
-        "ended_by_close"
+        Some("ended_by_close")
     } else {
-        "answered"
+        Some("answered")
     };
-    let answered = outcome == "answered" || outcome == "ended_by_close";
+    let answered = matches!(outcome, Some("answered" | "ended_by_close"));
     let handler = match event.first_unit.kind {
         UNIT_THREAD => Some("thread"),
         UNIT_GOROUTINE => Some("goroutine"),
@@ -226,7 +234,7 @@ pub fn call(
         + event.blocked_fsvc_ns
         + event.blocked_other_ns;
     let mut out = json!({
-        "type": "call",
+        "type": if event.in_flight() { "call_in_flight" } else { "call" },
         "start": rfc3339(i128::from(event.hdr.ts_boot_ns) + wall_offset),
         "duration_ns": latency,
         "protocol": if http2 { "http2" } else { "http1" },
@@ -289,6 +297,12 @@ pub fn call(
             time.insert("off_thread_by_why".into(), why);
         }
         time.insert("not_seen_ns".into(), json!(parts.not_seen_ns));
+        if event.in_flight() {
+            let open = event
+                .open()
+                .map(|(open, ns)| json!({"state": open.name(), "why": event.open_why(), "ns": ns}));
+            time.insert("open".into(), json!(open));
+        }
     }
     if event.helpers > 0 {
         fields.insert(
@@ -501,6 +515,21 @@ pub fn health(
 
 /// What every field of every record means: what `--json-fields` prints.
 pub fn fields() -> Value {
+    let mut fields = fields_of_records();
+    // A call in flight has the fields of one that ended, as far as it has come.
+    let mut in_flight = fields["records"]["call"].clone();
+    in_flight["about"] = json!(
+        "One request that had not ended when it was looked at: at every summary and at the end of the run, each one that began `threshold_ns` or longer ago, the oldest first. The fields of `call`, as far as it has come: `duration_ns` is its age, `outcome` is null, and `time.open` says what it is in the middle of. One that goes on is given again at the next look, and as a `call` when it ends. In no summary."
+    );
+    in_flight["outcome"] = json!("null: it has not ended.");
+    in_flight["time.open"] = json!(
+        "Of a goroutine or task: what the handler is in the middle of, {state, why, ns, at}. null: not known (a call served by threads, or a handler that changed at every look). `state`: `running` or `runq` (on a thread, on a CPU or waiting for one; `ns` is in `on_cpu_ns`, `interrupts_ns` or `runq_ns` as well), or a wait, which is in none of the other parts and not in `not_seen_ns`, but within `off_thread_ns`: `asleep` (on its thread, in the kernel), `off_thread` (parked), `handler_not_started` (handed to a handler that has not run yet; since the call began). `why`: for `off_thread`, as the names of `off_thread_by_why` without `_ns`; null where it is not known until the wait ends. `ns`: for how long so far. `at` (with `--where`, for `off_thread`): the place, as one of `waited_at`; null if not known."
+    );
+    fields["records"]["call_in_flight"] = in_flight;
+    fields
+}
+
+fn fields_of_records() -> Value {
     json!({
         "format": FORMAT,
         "about": "One JSON object per line. `type` says which record it is. A value that is not \
@@ -635,7 +664,7 @@ pub fn fields() -> Value {
 mod tests {
     use super::*;
     use crate::methods::Methods;
-    use crate::wire::{REQ_B_HANDLER_RUNNABLE, REQ_F_TRACE};
+    use crate::wire::{PARKED, REQ_B_HANDLER_RUNNABLE, REQ_B_IN_FLIGHT, REQ_F_TRACE};
 
     fn event(flags: u8) -> RequestEvent {
         // SAFETY: plain integers and bytes; all zeroes is a valid value.
@@ -685,6 +714,36 @@ mod tests {
             Some("2024-03-01T00:00:00.000000Z")
         );
         assert_eq!(rfc3339(-1), None);
+    }
+
+    #[test]
+    fn a_call_in_flight_has_its_open_wait_apart_from_what_nothing_saw() {
+        let mut e = event(0);
+        e.bits = REQ_B_IN_FLIGHT;
+        e.cpu_ns = 3_000_000;
+        e.observed_ns = 3_000_000;
+        e.open = 4;
+        e.open_why = 2;
+        e.open_at.ns = 16_000_000;
+        let call = call(&e, None, None, 0);
+        assert_eq!(call["type"], "call_in_flight");
+        assert!(call["outcome"].is_null());
+        assert_eq!(call["time"]["off_thread_ns"], 17_000_000);
+        assert_eq!(call["time"]["not_seen_ns"], 1_000_000);
+        assert_eq!(
+            call["time"]["open"],
+            json!({"state": "off_thread", "why": PARKED[2], "ns": 16_000_000})
+        );
+        // A tokio task that has not been woken says nothing of why.
+        e.open_why = 0xff;
+        assert!(call_of(&e)["time"]["open"]["why"].is_null());
+        // One that ended has no such field.
+        e.bits = 0;
+        assert!(call_of(&e)["time"].get("open").is_none());
+    }
+
+    fn call_of(e: &RequestEvent) -> Value {
+        call(e, None, None, 0)
     }
 
     #[test]

@@ -346,8 +346,16 @@ static __always_inline void bind_observed(struct carrier *cr, u64 req_id, u64 sk
 		b.req_id = req_id;
 		b.req_sk = sk;
 		b.source = SRC_OBSERVED;
-		/* It is on this thread: it read the request here. */
+		/*
+		 * It is on this thread: it read the request here, and has been
+		 * running since the thread's time was last settled.
+		 */
 		b.on_tid = (u32)cur_pid_tgid();
+		if (cr->on_ns) {
+			b.since = cr->on_ns;
+			b.doing = BIND_RUNNING;
+			b.memstall = cr->memstall;
+		}
 		bpf_map_update_elem(&UNIT_BINDING, &cr->unit, &b, BPF_ANY);
 	}
 }

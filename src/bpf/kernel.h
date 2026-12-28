@@ -384,6 +384,22 @@ struct bpf_iter__task {
 	};
 };
 
+/* What a map iterator's program is given: one entry, or none at the end. */
+struct bpf_iter__bpf_map_elem {
+	union {
+		struct bpf_iter_meta *meta;
+	};
+	union {
+		struct bpf_map *map;
+	};
+	union {
+		void *key;
+	};
+	union {
+		void *value;
+	};
+};
+
 #pragma clang attribute pop
 
 #endif

@@ -36,6 +36,9 @@
 # [15] TLS           requests over TLS read from OpenSSL's calls (--tls), from
 #                    the first ones after attaching to a busy server (needs
 #                    openssl)
+# [16] in flight     requests that have not ended are told as they are so far,
+#                    with what each is in the middle of, against Go and tokio
+#                    servers whose requests each do one thing for long
 #
 # What all of a process's threads waited for a CPU is tested apart, in
 # tests/scenarios/cpu_wait.sh.
@@ -350,6 +353,9 @@ want 14 && source "$SCN_DIR/requests/14-openmp.sh"
 
 # --- [15] TLS ---------------------------------------------------------------------
 want 15 && source "$SCN_DIR/requests/15-tls.sh"
+
+# --- [16] in flight ---------------------------------------------------------------
+want 16 && source "$SCN_DIR/requests/16-in-flight.sh"
 
 echo
 echo "result: $PASS passed, $FAIL failed"

@@ -10,7 +10,7 @@
 ///
 /// The agent rejects records carrying a version it does not know rather than
 /// reinterpreting their bytes. Bump this on any layout change.
-pub const EVENT_VERSION: u16 = 9;
+pub const EVENT_VERSION: u16 = 10;
 
 /// Bytes reserved for a cgroup path. Longer paths are truncated and counted in
 /// [`Counter::CgroupPathTruncated`].
@@ -334,7 +334,13 @@ pub struct RequestEvent {
     pub last_tid: u32,
     /// HTTP/2 ([`REQ_F_HTTP2`]): the stream the request was.
     pub stream_id: u32,
-    pub _pad2: u32,
+    /// With [`REQ_B_IN_FLIGHT`]: what the request's own goroutine or task
+    /// is in the middle of ([`Open`]), and for [`Open::Off`] why: an index
+    /// of [`PARKED`], or past it for a tokio task that has not been woken
+    /// (what it waits for is known from what wakes it).
+    pub open: u8,
+    pub open_why: u8,
+    pub _pad2: [u8; 2],
     pub lport: u16,
     pub rport: u16,
     pub status: u16,
@@ -437,10 +443,43 @@ pub struct RequestEvent {
     /// request was not the handler's yet (the runtime's own units had not
     /// read it or handed it over).
     pub before_handler_runnable_ns: u64,
+    /// With [`REQ_B_IN_FLIGHT`]: how long [`Self::open`] has lasted (`ns`),
+    /// and with `--where`, for [`Open::Off`], the place it waits at.
+    pub open_at: WaitAt,
 }
 
 /// [`RequestEvent::bits`]: [`RequestEvent::before_handler_runnable_ns`] is known.
 pub const REQ_B_HANDLER_RUNNABLE: u32 = 1;
+/// [`RequestEvent::bits`]: the request has not ended. The record is what it
+/// has come to up to [`RequestEvent::end_boot_ns`], when it was looked at.
+pub const REQ_B_IN_FLIGHT: u32 = 2;
+
+/// What the own unit of a request in flight is in the middle of
+/// ([`RequestEvent::open`]). Running or waiting for a CPU, that time is in
+/// the record's parts as well (on a CPU and in interrupts; the run queue). A
+/// wait is in none of them, since what it is for is settled when it ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Open {
+    Running,
+    Runq,
+    Asleep,
+    /// On no thread.
+    Off,
+    /// Handed to a handler that has not run yet: since the request began.
+    NotStarted,
+}
+
+impl Open {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Runq => "runq",
+            Self::Asleep => "asleep",
+            Self::Off => "off_thread",
+            Self::NotStarted => "handler_not_started",
+        }
+    }
+}
 
 /// The places a request's unit waited at that are kept.
 pub const WAIT_PLACES: usize = 8;
@@ -970,7 +1009,8 @@ const _: () = {
     assert!(offset_of!(ProcCfg, tokio_task_id) == 12);
     assert!(size_of::<UnitKey>() == 16);
     assert!(offset_of!(UnitKey, id) == 8);
-    assert!(size_of::<RequestEvent>() == 984);
+    assert!(size_of::<RequestEvent>() == 1032);
+    assert!(offset_of!(RequestEvent, open_at) == 984);
     assert!(offset_of!(RequestEvent, before_handler_runnable_ns) == 976);
     assert!(offset_of!(RequestEvent, waited_at) == 576);
     assert!(offset_of!(RequestEvent, waited_elsewhere_ns) == 960);
@@ -1063,6 +1103,41 @@ impl RequestEvent {
         &self.line[..(self.line_len as usize).min(REQ_LINE_LEN)]
     }
 
+    /// Whether the request had not ended when the record was made.
+    pub fn in_flight(&self) -> bool {
+        self.bits & REQ_B_IN_FLIGHT != 0
+    }
+
+    /// In flight: what its own unit is in the middle of, and for how long.
+    pub fn open(&self) -> Option<(Open, u64)> {
+        let open = match self.open {
+            1 => Open::Running,
+            2 => Open::Runq,
+            3 => Open::Asleep,
+            4 => Open::Off,
+            5 => Open::NotStarted,
+            _ => return None,
+        };
+        self.in_flight().then_some((open, self.open_at.ns))
+    }
+
+    /// In flight, off every thread: why, if that is known yet.
+    pub fn open_why(&self) -> Option<&'static str> {
+        matches!(self.open(), Some((Open::Off, _)))
+            .then(|| PARKED.get(usize::from(self.open_why)).copied())
+            .flatten()
+    }
+
+    /// In flight: the wait its own unit is in, which is in none of the
+    /// record's parts yet.
+    pub fn open_wait_ns(&self) -> u64 {
+        match self.open() {
+            Some((Open::Asleep | Open::Off | Open::NotStarted, ns)) => ns,
+            _ => 0,
+        }
+    }
+
+    /// Up to its end, or for one in flight to when it was looked at.
     pub fn latency_ns(&self) -> u64 {
         self.end_boot_ns.saturating_sub(self.hdr.ts_boot_ns)
     }

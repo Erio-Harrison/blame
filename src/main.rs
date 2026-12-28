@@ -15,6 +15,7 @@ mod arch;
 mod attach;
 mod bpf;
 mod clock;
+mod flight;
 mod fsvc;
 mod hist;
 mod identity;
@@ -268,6 +269,10 @@ async fn run(opt: Opt) -> Result<()> {
             // method.
             events.drain()?;
             take_requests(&inbox, &mut resolver, &opt, skel, &mut places, out);
+            // At the end they were looked at before the requests stopped.
+            if !$last {
+                tell_in_flight(&inbox, &mut resolver, &opt, skel, &mut places, out);
+            }
             let current = read_groups(skel)?;
             let window = current
                 .iter()
@@ -355,6 +360,9 @@ async fn run(opt: Opt) -> Result<()> {
     }
 
     let elapsed = started.elapsed();
+    events.drain()?;
+    take_requests(&inbox, &mut resolver, &opt, skel, &mut places, out);
+    tell_in_flight(&inbox, &mut resolver, &opt, skel, &mut places, out);
     attached.stop_requests();
     if interval > 0 {
         close_window!(true);
@@ -453,11 +461,48 @@ fn take_requests(
             event: &event,
             what: what.as_ref(),
             waited: &waited,
+            open: None,
             service: &resolver.label(event.hdr.cgroup_id),
         });
     }
     out.flush();
     meta.forget_closed();
+}
+
+/// The requests that have not ended and began at least `--above` ago, as
+/// they are now, oldest first. One that goes on
+/// is told again at the next look, and once more when it ends.
+fn tell_in_flight(
+    inbox: &RefCell<Inbox>,
+    resolver: &mut Resolver,
+    opt: &Opt,
+    skel: &Skel,
+    places: &mut places::Places,
+    out: &mut dyn Output,
+) {
+    let slow_ns = slow_ns(opt);
+    let mut events = flight::read(skel);
+    events.retain(|event| event.latency_ns() >= slow_ns);
+    events.sort_by_key(|event| event.hdr.ts_boot_ns);
+    let inbox = inbox.borrow();
+    for event in &events {
+        let what = (event.flags & REQ_F_HTTP2 != 0)
+            .then(|| inbox.meta.so_far(event.conn, event.stream_id))
+            .flatten();
+        let (waited, open) = if opt.wait_places {
+            (places.of(skel, event), places.of_open(skel, event))
+        } else {
+            (Vec::new(), None)
+        };
+        out.request(&Request {
+            event,
+            what: what.as_ref(),
+            waited: &waited,
+            open: open.as_ref(),
+            service: &resolver.label(event.hdr.cgroup_id),
+        });
+    }
+    out.flush();
 }
 
 #[cfg(test)]
@@ -509,7 +554,9 @@ mod test_event {
             down_calls: 2,
             last_tid: 815,
             stream_id: 0,
-            _pad2: 0,
+            open: 0,
+            open_why: 0,
+            _pad2: [0; 2],
             conn: 0,
             helper_cpu_ns: 0,
             helper_runq_ns: 0,
@@ -551,6 +598,7 @@ mod test_event {
             waited_elsewhere_ns: 0,
             waited_to_run_ns: 0,
             before_handler_runnable_ns: 0,
+            open_at: Default::default(),
         }
     }
 }

@@ -64,13 +64,14 @@ impl Output for Text {
         let event = request.event;
         let _ = write!(
             self.out,
-            "{}{}",
+            "{}{}{}",
             render_request(
                 event,
                 request.what,
                 request.service,
                 self.config.wall_offset
             ),
+            in_flight_line(event, request.open),
             places::render(
                 request.waited,
                 event.waited_elsewhere_ns,
@@ -292,6 +293,29 @@ pub fn render_request(
     out
 }
 
+/// For a request that has not ended: that it has not, and what its own
+/// goroutine or task is in the middle of, where that is known.
+fn in_flight_line(event: &RequestEvent, at: Option<&places::Waited>) -> String {
+    if !event.in_flight() {
+        return String::new();
+    }
+    let Some((open, ns)) = event.open() else {
+        return "      in flight\n".to_string();
+    };
+    let why = event
+        .open_why()
+        .map(|why| format!(" ({why})"))
+        .unwrap_or_default();
+    let at = at
+        .map(|at| format!(" at {}", places::where_text(at)))
+        .unwrap_or_default();
+    format!(
+        "      in flight: {}{why} for {}{at}\n",
+        open.name(),
+        fmt_ns(ns)
+    )
+}
+
 /// Go, following why goroutines park: where the request's goroutine was
 /// while on no thread. What is left of off_thread is time no probe saw
 /// (before the goroutine was bound to the request, or on the way to
@@ -501,6 +525,26 @@ mod tests {
         assert_eq!(b.off_thread_ns, 100_000_000);
         assert_eq!(b.queued_ns, Some(15_000));
         assert_eq!(b.observed_pct, Some(75));
+    }
+
+    #[test]
+    fn a_request_in_flight_says_what_it_is_in_the_middle_of() {
+        let mut e = event("GET /a");
+        assert_eq!(in_flight_line(&e, None), "");
+        e.bits = crate::wire::REQ_B_IN_FLIGHT;
+        assert_eq!(in_flight_line(&e, None), "      in flight\n");
+        e.open = 4;
+        e.open_why = 2;
+        e.open_at.ns = 16_000_000;
+        assert_eq!(
+            in_flight_line(&e, None),
+            format!("      in flight: off_thread ({}) for 16.0ms\n", PARKED[2])
+        );
+        e.open = 1;
+        assert_eq!(
+            in_flight_line(&e, None),
+            "      in flight: running for 16.0ms\n"
+        );
     }
 
     #[test]

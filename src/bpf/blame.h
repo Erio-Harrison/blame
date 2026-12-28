@@ -8,7 +8,7 @@
 #ifndef BLAME_H
 #define BLAME_H
 
-#define EVENT_VERSION 9
+#define EVENT_VERSION 10
 #define CGROUP_PATH_LEN 512
 /*
  * Run-queue histogram: 0-3 us one bucket each, then 4 linear buckets per power
@@ -326,7 +326,13 @@ struct request_event {
 	u32 last_tid;
 	/* HTTP/2 (REQ_F_HTTP2): the stream the request was. */
 	u32 stream_id;
-	u32 _pad2;
+	/*
+	 * REQ_B_IN_FLIGHT: what the request's own unit is in the middle of
+	 * (OPEN_*), and for OPEN_OFF why (enum park, or OPEN_WHY_UNKNOWN).
+	 */
+	u8 open;
+	u8 open_why;
+	u8 _pad2[2];
 	u16 lport;
 	u16 rport;
 	u16 status;
@@ -457,10 +463,40 @@ struct request_event {
 	 * read it or handed it over).
 	 */
 	u64 before_handler_runnable_ns;
+	/*
+	 * REQ_B_IN_FLIGHT: how long `open` has lasted (ns), and with --where,
+	 * for OPEN_OFF, the place the unit waits at (stack, also, caller).
+	 */
+	struct wait_at open_at;
 };
 
 /* request_event.bits: before_handler_runnable_ns is known. */
 #define REQ_B_HANDLER_RUNNABLE 1
+/*
+ * The request has not ended: the record is what it has come to up to
+ * end_boot_ns, when it was looked at (request/flight.h). It has no status,
+ * no last unit and no time after its handler.
+ */
+#define REQ_B_IN_FLIGHT 2
+
+/*
+ * request_event.open. Running or waiting for a CPU, that time is in the
+ * record's parts too (cpu_ns and irq_ns; runq_ns). A wait is in none of
+ * them: what it is for is settled when it ends.
+ */
+enum {
+	OPEN_NONE = 0,
+	OPEN_RUNNING,
+	OPEN_RUNQ,
+	/* On its thread, asleep in the kernel. */
+	OPEN_ASLEEP,
+	/* On no thread. */
+	OPEN_OFF,
+	/* Handed to a handler that has not run yet: since the request began. */
+	OPEN_NOT_STARTED,
+};
+/* tokio: a task that left its thread says nothing of what it waits for, until it is woken. */
+#define OPEN_WHY_UNKNOWN 0xff
 
 /* h2_headers_event.bits */
 /* The first bytes of the frame's payload. */
@@ -749,7 +785,7 @@ ASSERT_OFFSET(struct proc_cfg, grpc_id_off, 18);
 ASSERT_OFFSET(struct proc_cfg, rs_entries_ptr, 20);
 ASSERT_OFFSET(struct proc_cfg, rs_entries_len, 22);
 ASSERT_OFFSET(struct proc_cfg, go_bin, 24);
-ASSERT_LAYOUT(struct request_event, 984);
+ASSERT_LAYOUT(struct request_event, 1032);
 ASSERT_OFFSET(struct request_event, req_id, 40);
 ASSERT_OFFSET(struct request_event, first_unit, 64);
 ASSERT_OFFSET(struct request_event, cpu_ns, 96);

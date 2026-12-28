@@ -48,6 +48,7 @@
 #include "h2c.h"
 #include "conn.h"
 #include "core.h"
+#include "flight.h"
 #include "http1.h"
 #include "http2.h"
 #include "calls.h"

@@ -550,6 +550,21 @@ impl H2Meta {
         self.conns.get_mut(&conn)?.streams.remove(&sid)
     }
 
+    /// What is known so far about a stream whose request is in flight.
+    pub fn so_far(&self, conn: u64, sid: u32) -> Option<Meta> {
+        let mut meta = self
+            .finished
+            .get(&(conn, sid))
+            .or_else(|| self.conns.get(&conn)?.streams.get(&sid))
+            .cloned();
+        if let Some(read) = self.fields.get(&(conn, sid)) {
+            let meta = meta.get_or_insert_with(Meta::default);
+            meta.path = meta.path.take().or_else(|| read.path.clone());
+            meta.trace = meta.trace.or(read.trace);
+        }
+        meta
+    }
+
     /// As `take`, with what the server process read of the stream added
     /// where the header blocks gave nothing. The status only if it was
     /// written by the request's end (`end_ns`, boot time).
@@ -691,6 +706,16 @@ mod tests {
     }
 
     const TRACE: &[u8; 32] = b"4bf92f3577b34da6a3ce929d0e0e4736";
+
+    #[test]
+    fn a_stream_in_flight_is_named_without_being_taken() {
+        let mut meta = H2Meta::default();
+        meta.on_fields(&request_fields(7, 3, 1_000, TRACE, "/x.S/U"));
+        let so_far = meta.so_far(7, 3).unwrap();
+        assert_eq!(so_far.path.as_deref(), Some("/x.S/U"));
+        assert_eq!(meta.so_far(7, 3).unwrap().path, so_far.path);
+        assert!(meta.so_far(7, 5).is_none());
+    }
 
     #[test]
     fn what_the_process_read_fills_in_what_the_blocks_could_not_give() {

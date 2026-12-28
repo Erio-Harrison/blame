@@ -176,6 +176,106 @@ __noinline int req_handler_settle(u64 id)
 }
 
 /*
+ * `event` is the record of request `id` as its state `req` stands, up to
+ * `end_ns`. Left to the caller: the handler's times (handler_times, with
+ * its flag and bit), and what is open of its own unit.
+ */
+static __always_inline void req_event_fill(struct request_event *event, u64 id,
+					   const struct req_state *req, u64 end_ns)
+{
+	event->hdr.version = EVENT_VERSION;
+	event->hdr.kind = EVENT_REQUEST;
+	event->hdr.cpu = bpf_get_smp_processor_id();
+	event->hdr._pad = 0;
+	event->hdr.ts_boot_ns = req->start_ns;
+	event->hdr.cgroup_id = req->cgroup_id;
+	event->hdr.netns_id = 0;
+	event->hdr.ifindex = 0;
+	event->hdr.pid = req->tgid;
+	event->hdr.tid = req->first_tid;
+	event->req_id = id;
+	event->end_boot_ns = end_ns;
+	event->ready_boot_ns = req->ready_ns;
+	event->first_unit = req->first_unit;
+	event->last_unit = req->end_unit;
+	event->cpu_ns = req->acc.ns[SEG_CPU];
+	event->runq_ns = req->acc.ns[SEG_RUNQ];
+	event->blocked_down_ns = req->acc.ns[SEG_BLK_DOWN];
+	event->blocked_client_ns = req->acc.ns[SEG_BLK_CLIENT];
+	event->blocked_io_ns = req->acc.ns[SEG_BLK_IO];
+	event->blocked_mem_ns = req->acc.ns[SEG_BLK_MEM];
+	event->blocked_other_ns = req->acc.ns[SEG_BLK_OTHER];
+	event->blocked_fsvc_ns = req->acc.ns[SEG_BLK_FSVC] + req->acc.ns[SEG_BLK_FSVC_LOCK];
+	event->blocked_fsvc_lock_ns = req->acc.ns[SEG_BLK_FSVC_LOCK];
+	event->observed_ns = req->observed_ns;
+	event->retro_ns = req->retro_ns;
+	event->down_wait_ns = req->down_wait_ns;
+	event->down_service_ns = req->down_service_ns;
+	event->down_transfer_ns = req->down_transfer_ns;
+	event->down_calls = (u32)req->down_calls;
+	event->last_tid = req->end_tid;
+	event->stream_id = req->stream_id;
+	event->open = OPEN_NONE;
+	event->open_why = 0;
+	event->_pad2[0] = 0;
+	event->_pad2[1] = 0;
+	event->lport = req->lport;
+	event->rport = req->rport;
+	event->status = req->end_status;
+	event->flags = req->flags | req->end_flags;
+	event->line_len = req->line_len;
+	__builtin_memcpy(event->line, req->line, REQ_LINE_LEN);
+	event->conn = req->conn;
+	event->helper_cpu_ns = req->helper.ns[SEG_CPU];
+	event->helper_runq_ns = req->helper.ns[SEG_RUNQ];
+	event->helper_down_ns = req->helper.ns[SEG_BLK_DOWN];
+	event->helper_client_ns = req->helper.ns[SEG_BLK_CLIENT];
+	event->helper_io_ns = req->helper.ns[SEG_BLK_IO];
+	event->helper_mem_ns = req->helper.ns[SEG_BLK_MEM];
+	event->helper_other_ns = req->helper.ns[SEG_BLK_OTHER];
+	event->helper_fsvc_ns = req->helper.ns[SEG_BLK_FSVC] + req->helper.ns[SEG_BLK_FSVC_LOCK];
+	event->helper_fsvc_lock_ns = req->helper.ns[SEG_BLK_FSVC_LOCK];
+	for (int i = 0; i < PARK_TASK; i++)
+		event->parked_ns[i] = req->park[i];
+	event->parked_task_ns = req->park[PARK_TASK];
+	event->parked_blocking_ns = req->park[PARK_BLOCKING];
+	event->parked_waker_ns = req->park[PARK_WAKER];
+	event->parked_busy_ns = req->park[PARK_BUSY];
+	event->parked_waker_gc_ns = req->park[PARK_WAKER_GC];
+	event->parked_waker_disk_ns = req->park[PARK_WAKER_DISK];
+	event->parked_waker_down_ns = req->park[PARK_WAKER_DOWN];
+	event->parked_waker_sleep_ns = req->park[PARK_WAKER_SLEEP];
+	event->parked_waker_client_ns = req->park[PARK_WAKER_CLIENT];
+	event->irq_ns = req->acc.ns[SEG_IRQ];
+	event->helper_irq_ns = req->helper.ns[SEG_IRQ];
+	event->reclaim_ns = req->acc.reclaim_ns;
+	event->helper_reclaim_ns = req->helper.reclaim_ns;
+	__builtin_memcpy(event->waited_at, req->at, sizeof(event->waited_at));
+	event->waited_elsewhere_ns = req->at_other_ns;
+	event->waited_to_run_ns = req->at_run_ns;
+	event->helpers = (u32)req->helpers;
+	__builtin_memcpy(event->trace, req->trace, 16);
+	event->bits = 0;
+	event->before_handler_runnable_ns = 0;
+	event->before_handler_ns = 0;
+	event->after_handler_ns = 0;
+	__builtin_memset(&event->open_at, 0, sizeof(event->open_at));
+}
+
+/* The handler's times in `event`, as handler_times() gave them. */
+static __always_inline void req_event_handler(struct request_event *event, u8 timed, u64 before,
+					      u64 after, u64 runnable)
+{
+	event->flags |= timed;
+	if (timed && runnable != (u64)-1) {
+		event->bits |= REQ_B_HANDLER_RUNNABLE;
+		event->before_handler_runnable_ns = runnable;
+	}
+	event->before_handler_ns = before;
+	event->after_handler_ns = after;
+}
+
+/*
  * The request is over: report it if slow, forget it. `answered`: its
  * response is complete, and it counts in its service's latencies. Otherwise
  * it was given up while in flight (an HTTP/2 stream that was reset): it is
@@ -225,21 +325,6 @@ __noinline int req_end_of(u64 id)
 		if (!event) {
 			bump(RINGBUF_FULL);
 		} else {
-			event->hdr.version = EVENT_VERSION;
-			event->hdr.kind = EVENT_REQUEST;
-			event->hdr.cpu = bpf_get_smp_processor_id();
-			event->hdr._pad = 0;
-			event->hdr.ts_boot_ns = req->start_ns;
-			event->hdr.cgroup_id = req->cgroup_id;
-			event->hdr.netns_id = 0;
-			event->hdr.ifindex = 0;
-			event->hdr.pid = req->tgid;
-			event->hdr.tid = req->first_tid;
-			event->req_id = id;
-			event->end_boot_ns = end_ns;
-			event->ready_boot_ns = req->ready_ns;
-			event->first_unit = req->first_unit;
-			event->last_unit = req->end_unit;
 			/*
 			 * A handler the runtime pointed out can be on its thread
 			 * still when another unit writes the last of its response:
@@ -274,66 +359,9 @@ __noinline int req_end_of(u64 id)
 						open = 0;
 				}
 			}
-			event->cpu_ns = req->acc.ns[SEG_CPU];
-			event->runq_ns = req->acc.ns[SEG_RUNQ];
-			event->blocked_down_ns = req->acc.ns[SEG_BLK_DOWN];
-			event->blocked_client_ns = req->acc.ns[SEG_BLK_CLIENT];
-			event->blocked_io_ns = req->acc.ns[SEG_BLK_IO];
-			event->blocked_mem_ns = req->acc.ns[SEG_BLK_MEM];
-			event->blocked_other_ns = req->acc.ns[SEG_BLK_OTHER];
-			event->blocked_fsvc_ns =
-				req->acc.ns[SEG_BLK_FSVC] + req->acc.ns[SEG_BLK_FSVC_LOCK];
-			event->blocked_fsvc_lock_ns = req->acc.ns[SEG_BLK_FSVC_LOCK];
-			event->observed_ns = req->observed_ns + open;
-			event->retro_ns = req->retro_ns;
-			event->down_wait_ns = req->down_wait_ns;
-			event->down_service_ns = req->down_service_ns;
-			event->down_transfer_ns = req->down_transfer_ns;
-			event->down_calls = (u32)req->down_calls;
-			event->last_tid = req->end_tid;
-			event->stream_id = req->stream_id;
-			event->_pad2 = 0;
-			event->lport = req->lport;
-			event->rport = req->rport;
-			event->status = req->end_status;
-			event->flags = req->flags | req->end_flags | timed;
-			event->line_len = req->line_len;
-			__builtin_memcpy(event->line, req->line, REQ_LINE_LEN);
-			event->conn = req->conn;
-			event->helper_cpu_ns = req->helper.ns[SEG_CPU];
-			event->helper_runq_ns = req->helper.ns[SEG_RUNQ];
-			event->helper_down_ns = req->helper.ns[SEG_BLK_DOWN];
-			event->helper_client_ns = req->helper.ns[SEG_BLK_CLIENT];
-			event->helper_io_ns = req->helper.ns[SEG_BLK_IO];
-			event->helper_mem_ns = req->helper.ns[SEG_BLK_MEM];
-			event->helper_other_ns = req->helper.ns[SEG_BLK_OTHER];
-			event->helper_fsvc_ns =
-				req->helper.ns[SEG_BLK_FSVC] + req->helper.ns[SEG_BLK_FSVC_LOCK];
-			event->helper_fsvc_lock_ns = req->helper.ns[SEG_BLK_FSVC_LOCK];
-			for (int i = 0; i < PARK_TASK; i++)
-				event->parked_ns[i] = req->park[i];
-			event->parked_task_ns = req->park[PARK_TASK];
-			event->parked_blocking_ns = req->park[PARK_BLOCKING];
-			event->parked_waker_ns = req->park[PARK_WAKER];
-			event->parked_busy_ns = req->park[PARK_BUSY];
-			event->parked_waker_gc_ns = req->park[PARK_WAKER_GC];
-			event->parked_waker_disk_ns = req->park[PARK_WAKER_DISK];
-			event->parked_waker_down_ns = req->park[PARK_WAKER_DOWN];
-			event->parked_waker_sleep_ns = req->park[PARK_WAKER_SLEEP];
-			event->parked_waker_client_ns = req->park[PARK_WAKER_CLIENT];
-			event->irq_ns = req->acc.ns[SEG_IRQ];
-			event->helper_irq_ns = req->helper.ns[SEG_IRQ];
-			event->reclaim_ns = req->acc.reclaim_ns;
-			event->helper_reclaim_ns = req->helper.reclaim_ns;
-			__builtin_memcpy(event->waited_at, req->at, sizeof(event->waited_at));
-			event->waited_elsewhere_ns = req->at_other_ns;
-			event->waited_to_run_ns = req->at_run_ns;
-			event->helpers = (u32)req->helpers;
-			event->bits = timed && runnable != (u64)-1 ? REQ_B_HANDLER_RUNNABLE : 0;
-			event->before_handler_runnable_ns = event->bits ? runnable : 0;
-			event->before_handler_ns = before;
-			event->after_handler_ns = after;
-			__builtin_memcpy(event->trace, req->trace, 16);
+			req_event_fill(event, id, req, end_ns);
+			event->observed_ns += open;
+			req_event_handler(event, timed, before, after, runnable);
 			/*
 			 * A wakeup per request costs more than everything else here, so
 			 * the agent polls. It is woken early only when the buffer is

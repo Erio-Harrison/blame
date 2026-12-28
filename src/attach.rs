@@ -224,6 +224,7 @@ fn load_programs(opt: &Opt, fsvc: bool) -> Result<Skel> {
                     || is_probe_program(name)
                     || name == "cgroup_mkdir"
                     || name == "follow_sleepers"
+                    || name == "flight_requests"
             }
         };
         program.set_autoload(wanted);

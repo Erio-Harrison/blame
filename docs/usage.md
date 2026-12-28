@@ -57,6 +57,12 @@ it spawned did; its downstream calls; with `--where`, the places it waited
 at. Every `--interval` seconds, and at the end of the run, a summary follows:
 by service, by method, each process's waits for a CPU, and what was lost.
 
+A request that has not ended is shown too, once it is `--above` old: before
+each summary and at the end of the run, the oldest first, as it is at that
+moment, with `in flight:` and what its goroutine or task is in the middle
+of, for how long, and with `--where` at which place. It is shown again at the next summary if it goes on, and once more
+when it ends. It is in no summary until it has ended.
+
 With `--json`, the same as one object a line; `blame --json-fields` says what
 each field means.
 

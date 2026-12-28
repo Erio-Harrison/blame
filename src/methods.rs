@@ -99,7 +99,9 @@ fn is_id(segment: &str) -> bool {
 /// A request's time off any thread (`off_thread_ns`), in parts that add up
 /// to it: before its handler first ran and after it last left its thread
 /// (when the runtime's switches were followed exactly), parked, by why
-/// and the rest, which nothing split (`not_seen_ns`).
+/// and the rest, which nothing split (`not_seen_ns`). For a request in
+/// flight, the wait it is in is none of them
+/// ([`RequestEvent::open_wait_ns`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct OffThread {
     pub before_handler_ns: u64,
@@ -127,8 +129,9 @@ impl OffThread {
             before_handler_runnable_ns,
             after_handler_ns,
             parked_ns,
-            not_seen_ns: off_thread_ns
-                .saturating_sub(before_handler_ns + after_handler_ns + parked_ns),
+            not_seen_ns: off_thread_ns.saturating_sub(
+                before_handler_ns + after_handler_ns + parked_ns + event.open_wait_ns(),
+            ),
         }
     }
 }

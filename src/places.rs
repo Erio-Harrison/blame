@@ -43,7 +43,7 @@ use crate::{
     bpf::Skel,
     output::text::fmt_ns,
     runtime::elf::Elf,
-    wire::{RequestEvent, Woken},
+    wire::{RequestEvent, WaitAt, Woken},
 };
 
 /// Frames of a stack that are written out.
@@ -255,13 +255,18 @@ impl Places {
     /// Where the request of `event` waited, longest first. Empty without
     /// `--where`, and for a request whose unit never parked.
     pub fn of(&mut self, skel: &Skel, event: &RequestEvent) -> Vec<Waited> {
-        let pid = event.hdr.pid;
+        self.of_waits(skel, event.hdr.pid, &event.waited_at)
+    }
+
+    /// Where the own unit of a request in flight waits now, if that was
+    /// noted (`RequestEvent::open_at`).
+    pub fn of_open(&mut self, skel: &Skel, event: &RequestEvent) -> Option<Waited> {
+        self.of_waits(skel, event.hdr.pid, &[event.open_at]).pop()
+    }
+
+    fn of_waits(&mut self, skel: &Skel, pid: u32, waits: &[WaitAt]) -> Vec<Waited> {
         let mut waited: Vec<Waited> = Vec::new();
-        for at in event
-            .waited_at
-            .iter()
-            .filter(|at| at.stack != 0 && at.ns != 0)
-        {
+        for at in waits.iter().filter(|at| at.stack != 0 && at.ns != 0) {
             let mut place = self.place(skel, pid, at.stack, at.caller);
             // The task's waker was copied for more than one thing in that
             // poll. What was copied at the same line of the program is
@@ -460,6 +465,26 @@ fn addresses(skel: &Skel, stack: u32, caller: u64) -> Vec<u64> {
     addrs
 }
 
+/// The line of the program a wait was at, and the library call it was in.
+pub fn where_text(w: &Waited) -> String {
+    let frame = |i: Option<usize>| i.and_then(|i| w.place.frames.get(i));
+    let at = match frame(w.place.at) {
+        Some(f) => Frame {
+            function: w.place.at_function.clone().unwrap_or_default(),
+            ..f.clone()
+        }
+        .text(),
+        None => "(not found: no function of the program on the stack)".to_string(),
+    };
+    let inside = frame(w.place.inside)
+        .map(|f| {
+            let also: String = w.also.iter().map(|name| format!(" or {name}")).collect();
+            format!(", in {}{also}", f.function)
+        })
+        .unwrap_or_default();
+    format!("{at}{inside}")
+}
+
 /// A source path without the directories that say nothing: the file's name.
 fn short(file: &str) -> &str {
     file.rsplit('/').next().unwrap_or(file)
@@ -651,25 +676,11 @@ pub fn render(waited: &[Waited], elsewhere_ns: u64, to_run_ns: u64) -> String {
     }
     let mut out = String::new();
     for (i, w) in waited.iter().enumerate() {
-        let frame = |i: Option<usize>| i.and_then(|i| w.place.frames.get(i));
-        let at = match frame(w.place.at) {
-            Some(f) => Frame {
-                function: w.place.at_function.clone().unwrap_or_default(),
-                ..f.clone()
-            }
-            .text(),
-            None => "(not found: no function of the program on the stack)".to_string(),
-        };
-        let inside = frame(w.place.inside)
-            .map(|f| {
-                let also: String = w.also.iter().map(|name| format!(" or {name}")).collect();
-                format!(", in {}{also}", f.function)
-            })
-            .unwrap_or_default();
         out += &format!(
-            "      {} {:>8} {at}{inside}{}\n",
+            "      {} {:>8} {}{}\n",
             if i == 0 { "waited at:" } else { "          " },
             fmt_ns(w.ns),
+            where_text(w),
             w.woken.as_ref().map(woken_text).unwrap_or_default(),
         );
     }

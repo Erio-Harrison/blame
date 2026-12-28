@@ -2481,6 +2481,10 @@ impl Output for Tui {
     }
 
     fn request(&mut self, request: &Request<'_>) {
+        // The list is of requests that ended.
+        if request.event.in_flight() {
+            return;
+        }
         lock(&self.screen).state.add(request);
     }
 
@@ -2765,6 +2769,7 @@ mod tests {
             event: &event,
             what: None,
             waited: &[],
+            open: None,
             service: "shop.service",
         };
         state.add(&request);
@@ -2872,6 +2877,7 @@ mod tests {
                 event: &event,
                 what: None,
                 waited: &[],
+                open: None,
                 service: "shop.service",
             });
         }

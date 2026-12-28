@@ -33,13 +33,16 @@ pub struct Start {
     pub table_bytes: u64,
 }
 
-/// One slow request that is listed.
+/// One slow request that is listed: one that ended, or one in flight as it
+/// was when looked at (`RequestEvent::in_flight`).
 pub struct Request<'a> {
     pub event: &'a RequestEvent,
     /// HTTP/2: what its headers said.
     pub what: Option<&'a Meta>,
     /// With `--where`: where it waited.
     pub waited: &'a [Waited],
+    /// With `--where`, in flight: where its own unit waits now.
+    pub open: Option<&'a Waited>,
     /// The service it belongs to, [`crate::identity::UNATTRIBUTED`] if none
     /// is known.
     pub service: &'a str,
