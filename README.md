@@ -51,9 +51,9 @@ is Rust. `build.rs` compiles the eBPF programs, generates the Rust skeleton
 and embeds the object in the binary, which links libbpf statically and
 libelf, zlib and zstd dynamically.
 
-1. stable rust toolchain with rustfmt, which formats the generated skeleton:
-   `rustup toolchain install stable` (rustup's default profile has rustfmt;
-   with the minimal one, `rustup component add rustfmt`)
+1. the Rust toolchain `rust-toolchain.toml` names, with rustfmt (it formats
+   the generated skeleton) and clippy: rustup installs it at the first
+   `cargo` command in the checkout
 1. clang with the BPF target, libelf and zlib headers, e.g. on Ubuntu:
    `apt install clang make libelf-dev zlib1g-dev pkg-config`
    (add `libbpf-dev` for editor navigation in the C code; the build does not use it).

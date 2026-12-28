@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Local pre-commit check: there is no CI, since the acceptance scenarios need
-# root, eBPF and a kernel to try them on.
+# Pre-commit check. CI (.github/workflows/check.yml) runs the fast one; the
+# acceptance scenarios need root, eBPF and a kernel to try them on, and are
+# run by hand.
 #
 #   tests/check.sh          fast: fmt (Rust and C), clippy, unit tests (no root needed)
 #   tests/check.sh --full   also builds the release binary, fuzzes the

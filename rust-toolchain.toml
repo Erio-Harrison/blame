@@ -1,0 +1,5 @@
+# The toolchain every machine builds and checks with, so that rustfmt and
+# clippy say the same everywhere. Raised by hand, with what the new clippy asks.
+[toolchain]
+channel = "1.101.0"
+components = ["rustfmt", "clippy"]
