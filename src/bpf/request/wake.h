@@ -534,27 +534,23 @@ int BPF_PROG(req_waking, struct task_struct *p)
 			struct tl_ask ask = {};
 			u64 now = 0;
 
-			ask.thr = thread_unit(waker->unit.tgid, waker->self_tid);
-			ask.unit = waker->unit;
-			ask.t0 = cr->off_ns;
+			ask.thr.unit = thread_unit(waker->unit.tgid, waker->self_tid);
+			ask.unit.unit = waker->unit;
 
 #pragma unroll
 			for (int k = 0; k < TL_KINDS; k++) {
 				bool thr = waker->tl_last[k] > cr->off_ns;
 				struct wait_tl *tl;
-				u64 d, from;
+				u64 d, from = 0;
 
 				if (!thr && !unit)
 					continue;
 				if (!now)
 					now = bpf_ktime_get_boot_ns();
-				ask.now = now;
 				ask.kind = k;
 				ask.has_thr = thr;
 				ask.has_unit = unit;
-				tl_window(&ask);
-				d = ask.d;
-				from = ask.from;
+				d = tl_ask_window(&ask, cr->off_ns, now, &from);
 				tl = d ? tl_of(&me, k, true) : NULL;
 				if (tl) {
 					tl_add(tl, from < now ? from : cr->off_ns, now, d);

@@ -941,18 +941,18 @@ static __always_inline u64 tl_query(struct wait_tl *tl, u64 t0, u64 now, u64 *fr
 }
 
 /*
- * What is asked of the timelines of one kind at a wake, and the answer: of
- * those of the thread `thr` and of the unit `unit` (as has_thr, has_unit
- * say), what lies in [t0, now) (`d`), and where the first wait counted began
- * (`from`; `now` if none).
+ * What is asked of the timelines of one kind at a wake: of those of the
+ * thread `thr` and of the unit `unit`, as has_thr and has_unit say. The two
+ * are kept as the keys of their timelines (WAIT_TL), kind and all:
+ * tl_ask_window looks them up where they are, on the stack of the one who
+ * asks, and tl_window is given what was found, so its own frame holds no key.
+ * The calls that lead to it have little stack left, and a key in tl_window's
+ * argument (memory, to the verifier, not the stack) is no map key to kernels
+ * before 6.2.
  */
 struct tl_ask {
-	struct unit_key thr;
-	struct unit_key unit;
-	u64 t0;
-	u64 now;
-	u64 from;
-	u64 d;
+	struct tl_key thr;
+	struct tl_key unit;
 	u32 kind;
 	u8 has_thr;
 	u8 has_unit;
@@ -960,24 +960,37 @@ struct tl_ask {
 };
 
 /*
+ * Of the timelines `thr` and `unit` (NULL: not asked of), what lies in
+ * [t0, now), and where the first wait counted began (`*from`; `now` if none).
+ * `*from` is set by the caller all the same: to kernels before 6.2, memory a
+ * global function is given is read, and must be written first.
  * Not static: the verifier checks a global function once, on its own. Inlined
  * into the wake of a thread, once for each kind, the loops over the rings were
  * more than it would walk.
  */
-__noinline int tl_window(struct tl_ask *ask)
+__noinline u64 tl_window(struct wait_tl *thr, struct wait_tl *unit, u64 t0, u64 now, u64 *from)
 {
-	u64 from, d = 0;
+	u64 d;
 
-	if (!ask)
+	if (!from)
 		return 0;
-	from = ask->now;
-	if (ask->has_thr)
-		d = tl_query(tl_of(&ask->thr, ask->kind, false), ask->t0, ask->now, &from);
-	if (ask->has_unit)
-		d += tl_query(tl_of(&ask->unit, ask->kind, false), ask->t0, ask->now, &from);
-	ask->from = from;
-	ask->d = d;
-	return 0;
+	*from = now;
+	d = tl_query(thr, t0, now, from);
+	d += tl_query(unit, t0, now, from);
+	return d;
+}
+
+/* What `ask` asks, in [t0, now) (tl_window). */
+static __always_inline u64 tl_ask_window(struct tl_ask *ask, u64 t0, u64 now, u64 *from)
+{
+	/*
+	 * One not asked of is looked up as a kind there is none of: no branch
+	 * here for the verifier to follow both ways of, at every kind asked.
+	 */
+	ask->thr.kind = ask->kind + ((u64)(1 - (ask->has_thr & 1)) << 32);
+	ask->unit.kind = ask->kind + ((u64)(1 - (ask->has_unit & 1)) << 32);
+	return tl_window(bpf_map_lookup_elem(&WAIT_TL, &ask->thr),
+			 bpf_map_lookup_elem(&WAIT_TL, &ask->unit), t0, now, from);
 }
 
 /*
@@ -1076,11 +1089,9 @@ static __noinline int path_takeover(struct unit_path *p, const struct unit_key *
 	if (!t0 || now <= t0)
 		return 0;
 	if (self && self->self_tid)
-		ask.thr = thread_unit(self->unit.tgid, self->self_tid);
+		ask.thr.unit = thread_unit(self->unit.tgid, self->self_tid);
 	if (waker && waker->kind)
-		ask.unit = *waker;
-	ask.t0 = t0;
-	ask.now = now;
+		ask.unit.unit = *waker;
 	left = now - t0;
 	p->dfrom = t0;
 	p->dto = now;
@@ -1141,9 +1152,7 @@ static __noinline int path_takeover(struct unit_path *p, const struct unit_key *
 			ask.kind = k;
 			ask.has_thr = thr;
 			ask.has_unit = unit;
-			tl_window(&ask);
-			d = ask.d;
-			from = ask.from;
+			d = tl_ask_window(&ask, t0, now, &from);
 		}
 		if (k == TL_DOWN && answer > d) {
 			d = answer;
@@ -1237,7 +1246,7 @@ static __noinline int path_cpu(struct unit_path *p, const struct unit_key *wakee
 			       const struct unit_key *waker, struct unit_path *w, u64 now)
 {
 	struct tl_ask ask = {};
-	u64 t0, own;
+	u64 t0, own, from = 0;
 
 	if (!p || !wakee)
 		return 0;
@@ -1253,13 +1262,11 @@ static __noinline int path_cpu(struct unit_path *p, const struct unit_key *wakee
 		if (w->last_park > t0)
 			w->cpu_asked = 1;
 		if (w->cpu_asked) {
-			ask.unit = *waker;
-			ask.t0 = t0;
-			ask.now = now;
+			ask.unit.unit = *waker;
 			ask.kind = TL_CPU;
 			ask.has_unit = 1;
-			tl_window(&ask);
-			p->cpu_ns = ask.d > now - t0 ? now - t0 : ask.d;
+			own = tl_ask_window(&ask, t0, now, &from);
+			p->cpu_ns = own > now - t0 ? now - t0 : own;
 		}
 	}
 	if (p->cpu_asked) {
