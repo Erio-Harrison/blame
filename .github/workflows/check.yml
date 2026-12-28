@@ -9,7 +9,12 @@ permissions:
   contents: read
 jobs:
   check:
-    runs-on: ubuntu-24.04
+    # Both architectures: each has code only it compiles.
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
@@ -26,5 +31,5 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: check-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+          key: check-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
       - run: tests/check.sh
