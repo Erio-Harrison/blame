@@ -56,7 +56,7 @@ use crate::{
 };
 
 use attach::attach;
-use inbox::{Inbox, Slowest, receive};
+use inbox::{Inbox, receive};
 use output::{Output, Request, RunEnd, Start, Summary};
 use process::{
     ProcessNote, follow_openmp_functions, inspect_new_processes, raise_open_files_limit,
@@ -104,13 +104,6 @@ pub struct Opt {
     /// Print what every field of the `--json` records means, and exit.
     #[clap(long)]
     json_fields: bool,
-
-    /// List only the N slowest of the slow requests, at the end of the run,
-    /// instead of each one as it ends; the others are only counted (they
-    /// are still in the summaries). 0: every one, as it ends. Default: 0,
-    /// or 50 with `--json`, whose reader may not have room for more.
-    #[clap(long, value_name = "N")]
-    list: Option<u64>,
 
     /// Connections that can be followed at once. Shrink it to exercise the
     /// loss accounting.
@@ -230,7 +223,6 @@ async fn run(opt: Opt) -> Result<()> {
     out.start(&Start {
         slow_ns: slow_ns(&opt),
         window_s: interval,
-        list_max: list_max(&opt),
         traced: attached.traced_at_start,
         traced_by_pid: !opt.pids.is_empty(),
         table_bytes: attached.table_bytes,
@@ -297,7 +289,7 @@ async fn run(opt: Opt) -> Result<()> {
             {
                 window_started = Instant::now();
             }
-            let (slow, listed) = (inbox.borrow().slow, inbox.borrow().listed);
+            let slow = inbox.borrow().slow;
             // The last one is left out if it is no window at all: the run
             // ended on a tick.
             let empty = services.is_empty()
@@ -313,7 +305,6 @@ async fn run(opt: Opt) -> Result<()> {
                         over_ns,
                         counters: &counters,
                         slow,
-                        listed,
                     },
                     None,
                 );
@@ -331,7 +322,6 @@ async fn run(opt: Opt) -> Result<()> {
                     over_ns: elapsed_ns(started),
                     counters: &counters,
                     slow,
-                    listed,
                 });
             }
         }};
@@ -372,8 +362,7 @@ async fn run(opt: Opt) -> Result<()> {
         events.drain()?;
         take_requests(&inbox, &mut resolver, &opt, skel, &mut places, out);
     }
-    list_slowest(&inbox, &mut resolver, out);
-    let (slow, listed) = (inbox.borrow().slow, inbox.borrow().listed);
+    let slow = inbox.borrow().slow;
     let counters = Counters::read(skel)?;
     let cpu = cpu_tracker.read(skel)?;
     let over_ns = elapsed_ns(started);
@@ -395,7 +384,6 @@ async fn run(opt: Opt) -> Result<()> {
             over_ns,
             counters: &counters,
             slow,
-            listed,
         },
         Some(&end),
     );
@@ -420,33 +408,8 @@ fn slow_ns(opt: &Opt) -> u64 {
     (opt.above.max(0.0) * 1e6) as u64
 }
 
-/// How many slow requests are listed at most; `None`: all, as they end.
-fn list_max(opt: &Opt) -> Option<u64> {
-    match opt.list {
-        Some(0) => None,
-        Some(max) => Some(max),
-        None => opt.json.then_some(50),
-    }
-}
-
-/// With `--list N`: list the N slowest requests of the run, slowest first.
-fn list_slowest(inbox: &RefCell<Inbox>, resolver: &mut Resolver, out: &mut dyn Output) {
-    let mut inbox = inbox.borrow_mut();
-    let kept = std::mem::take(&mut inbox.slowest).into_sorted_vec();
-    inbox.listed += kept.len() as u64;
-    for one in &kept {
-        out.request(&Request {
-            event: &one.event,
-            what: one.what.as_ref(),
-            waited: &one.waited,
-            service: &resolver.label(one.event.hdr.cgroup_id),
-        });
-    }
-    out.flush();
-}
-
 /// Take in the requests that arrived since the last call: sum them up, and
-/// list the slow ones (or keep the slowest for the end).
+/// list the slow ones.
 fn take_requests(
     inbox: &RefCell<Inbox>,
     resolver: &mut Resolver,
@@ -462,11 +425,8 @@ fn take_requests(
         meta,
         methods,
         slow,
-        listed,
-        slowest,
         ..
     } = &mut *inbox;
-    let list_max = list_max(opt);
     for event in cgroups.drain(..) {
         resolver.learn(&event);
     }
@@ -489,20 +449,6 @@ fn take_requests(
         } else {
             Vec::new()
         };
-        if let Some(max) = list_max {
-            slowest.push(Slowest {
-                latency_ns: event.latency_ns(),
-                order: *slow,
-                event,
-                what,
-                waited,
-            });
-            if slowest.len() as u64 > max {
-                slowest.pop();
-            }
-            continue;
-        }
-        *listed += 1;
         out.request(&Request {
             event: &event,
             what: what.as_ref(),

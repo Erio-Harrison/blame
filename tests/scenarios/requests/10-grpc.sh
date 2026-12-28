@@ -179,7 +179,7 @@ if [[ -n "${GO_CMD:=${GO:-$(command -v go || true)}}" ]] \
 
     # --json: the same findings as records, one JSON object a line and
     # nothing else on standard output. Every call is slow here (--above 0),
-    # so only the 50 slowest are listed, at the end.
+    # so every one is listed.
     spawn "$WORK/grpc_go" "$PORT" "$WORK/g_json.srv" 2
     SERVER_PID="${_TRACKED[-1]}"
     sleep 0.5
@@ -195,9 +195,9 @@ if [[ -n "${GO_CMD:=${GO:-$(command -v go || true)}}" ]] \
     (( $(gval lines) > 20 && $(gval bad) == 0 && $(gval framed) == 1 )) && [[ ! -s "$WORK/g_json.err" ]] \
         && ok "json: every line of output is a record of a known type, from start to the final health ($(gval lines))" \
         || bad "json: lines=$(gval lines) bad=$(gval bad) framed=$(gval framed) stderr=$(head -c 200 "$WORK/g_json.err")"
-    (( $(gval calls) == 50 && $(gval slowest) == 1 && $(gval slow) == $(gval total_calls) && $(gval slow) > 1000 )) \
-        && ok "json: of $(gval slow) slow calls the 50 slowest are listed, slowest first" \
-        || bad "json: calls=$(gval calls) slowest=$(gval slowest) slow=$(gval slow) total_calls=$(gval total_calls)"
+    (( $(gval every) == 1 && $(gval calls) == $(gval total_calls) && $(gval slow) > 1000 )) \
+        && ok "json: each of $(gval slow) slow calls is listed" \
+        || bad "json: calls=$(gval calls) every=$(gval every) slow=$(gval slow) total_calls=$(gval total_calls)"
     (( $(gval m_paths) == 4 && $(gval m_calls_ok) == 4 && $(gval m_ends_ok) == 4 )) \
         && ok "json: the summary by method agrees with the server and the client" \
         || bad "json: methods=$(gval m_paths) calls_ok=$(gval m_calls_ok) ends_ok=$(gval m_ends_ok)"

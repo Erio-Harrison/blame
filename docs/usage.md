@@ -37,7 +37,6 @@ connections.
 | `--duration SECS` | Stop after this many seconds. Default: run until interrupted. |
 | `--interval SECS` | Seconds between summaries; 0 prints one only on exit. Default: 10, or 2 with `--tui`. |
 | `--rows N` | Services to show per summary; the rest are left out. Default: 20. |
-| `--list N` | List only the N slowest of the slow requests, at the end of the run, instead of each one as it ends; the others are still counted and in the summaries. Default: 0 (every one, as it ends), or 50 with `--json`. |
 | `--json` | Everything as JSON, one object per line: slow requests, summaries by service and by method, what was found out about each process, and what was lost. |
 | `--json-fields` | Print what every field of the `--json` records means, and exit. |
 | `--tui` | A screen kept up to date instead of lines (below). Needs a terminal. |

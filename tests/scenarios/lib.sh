@@ -113,6 +113,6 @@ kernel_counter() { grep -oP "(?<=\b$2=)[0-9]+" "$1" | tail -1; }
 blame_kv() {
     local log=$1
     shift
-    { sudo -n "$BIN" --json --list 0 "$@" 2>&1 | python3 -u "$SCN_DIR/workloads/blame_kv.py" >"$log"; } &
+    { sudo -n "$BIN" --json "$@" 2>&1 | python3 -u "$SCN_DIR/workloads/blame_kv.py" >"$log"; } &
     AGENT_JOB=$!
 }

@@ -25,8 +25,6 @@ pub struct Start {
     pub slow_ns: u64,
     /// Seconds between the summaries of a window; 0: only the final one.
     pub window_s: u64,
-    /// How many slow requests are listed at most; `None`: all, as they end.
-    pub list_max: Option<u64>,
     /// Processes traced from the start, and whether they were named
     /// (`--pid`) or are the ones found listening.
     pub traced: usize,
@@ -59,9 +57,8 @@ pub struct Summary<'a> {
     /// The time `cpu` covers.
     pub over_ns: u64,
     pub counters: &'a Counters,
-    /// Slow requests so far, and how many of them were listed.
+    /// Slow requests so far: each was listed.
     pub slow: u64,
-    pub listed: u64,
 }
 
 /// What only the summary of the whole run says: what the agent itself used
@@ -189,7 +186,7 @@ pub fn new(mode: Mode, config: Config) -> anyhow::Result<Box<dyn Output>> {
 /// Where an output writes: the standard output, a batch in one write. Line
 /// by line, a server answering tens of thousands of calls a second fills
 /// the ring buffer faster than the agent empties it when every call is
-/// listed (`--list 0`).
+/// listed (`--above 0`).
 type Out = std::io::BufWriter<std::io::Stdout>;
 
 fn out() -> Out {

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """`blame --json` as `key=value` lines, for the checks of the scenario scripts.
 
-    sudo blame --json --list 0 ... 2>&1 | blame_kv.py > LOG
+    sudo blame --json ... 2>&1 | blame_kv.py > LOG
 
 Reads records from stdin as they come and writes, flushing each line:
 

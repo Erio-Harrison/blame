@@ -51,7 +51,7 @@ start_agent "$WORK/late_down.log" --pid "$SERVER_PID" && {
 spawn python3 "$WORKLOADS/sleepers.py" 64 4
 sleepers=${_TRACKED[-1]}
 sleep 1
-sudo -n "$BIN" --json --above 0 --list 0 --interval 0 --pid "$sleepers" \
+sudo -n "$BIN" --json --above 0 --interval 0 --pid "$sleepers" \
     >"$WORK/sleepers.json" 2>"$WORK/sleepers.err" &
 AGENT_JOB=$!
 sleep 5
@@ -68,7 +68,7 @@ lost=$(grep -o '"lost":{[^}]*}' "$WORK/sleepers.json" | tail -1)
 spawn python3 "$WORKLOADS/sleepers.py" 2000 12 20
 sleepers=${_TRACKED[-1]}
 sleep 1
-sudo -n "$BIN" --json --above 0 --list 0 --interval 0 --pid "$sleepers" \
+sudo -n "$BIN" --json --above 0 --interval 0 --pid "$sleepers" \
     >"$WORK/born.json" 2>"$WORK/born.err" &
 AGENT_JOB=$!
 sleep 14

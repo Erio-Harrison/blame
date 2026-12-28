@@ -50,7 +50,7 @@ fn known(name: &str) -> Option<&str> {
 
 impl Output for Json {
     fn start(&mut self, at: &Start) {
-        self.record(&start(at.slow_ns, at.window_s, at.list_max, at.traced));
+        self.record(&start(at.slow_ns, at.window_s, at.traced));
         let _ = self.out.flush();
     }
 
@@ -105,13 +105,7 @@ impl Output for Json {
             }
         }
         let agent = end.map(|end| (end.cpu_percent, end.rss_bytes));
-        self.record(&health(
-            window_s,
-            summary.counters,
-            summary.slow,
-            summary.listed,
-            agent,
-        ));
+        self.record(&health(window_s, summary.counters, summary.slow, agent));
         let _ = self.out.flush();
     }
 }
@@ -147,14 +141,13 @@ pub fn rfc3339(unix_ns: i128) -> Option<String> {
 }
 
 /// The first record: what this run is.
-pub fn start(threshold_ns: u64, window_s: u64, list_max: Option<u64>, traced: usize) -> Value {
+pub fn start(threshold_ns: u64, window_s: u64, traced: usize) -> Value {
     json!({
         "type": "start",
         "format": FORMAT,
         "blame": env!("CARGO_PKG_VERSION"),
         "threshold_ns": threshold_ns,
         "window_s": window_s,
-        "list_max": list_max,
         "processes_traced": traced,
     })
 }
@@ -468,7 +461,6 @@ pub fn health(
     window_s: Option<u64>,
     counters: &Counters,
     slow: u64,
-    listed: u64,
     agent: Option<(f64, u64)>,
 ) -> Value {
     let (scope, window_s) = scope(window_s);
@@ -493,7 +485,6 @@ pub fn health(
             "in_flight": started.saturating_sub(finished + reset + aborted),
         },
         "calls_slow": slow,
-        "calls_listed": listed,
         "lost": lost,
         "counters": Counter::ALL
             .into_iter()
@@ -523,7 +514,6 @@ pub fn fields() -> Value {
                 "blame": "Version of the agent.",
                 "threshold_ns": "Requests at least this slow are listed as `call` records (--above).",
                 "window_s": "Seconds between summaries; 0: only at the end (--interval).",
-                "list_max": "Only the this many slowest requests are written as `call` records, at the end of the run, slowest first. null: every slow request is written, as it ends (--list).",
                 "processes_traced": "Processes traced from the start; others are added when they accept a connection.",
             },
             "process": {
@@ -632,7 +622,6 @@ pub fn fields() -> Value {
                 "window_s": "As in `service`.",
                 "requests": "{started, finished, reset, aborted, in_flight}: started = finished + reset + aborted + in_flight. `aborted`: the connection closed, or its parsing was lost, before the request ended; these are in no summary.",
                 "calls_slow": "Requests that took at least `threshold_ns`, so far.",
-                "calls_listed": "`call` records written so far. With `list_max` they are written only at the end of the run, the slowest first; a difference to `calls_slow` in the `total` record is requests left out by `list_max`. Those are still in the summaries.",
                 "lost": "Counters that mean data was lost or degraded, by name, only those that are not zero. Empty: nothing was lost. `ringbuf_full`: records were dropped, so summaries are short by up to that many and some calls lost their names.",
                 "counters": "Every counter of the kernel side, by name, zero or not: those of `lost` and the others (requests started and finished, connections upgraded, HTTP/2 streams followed and the like).",
                 "openmp_team_idle_cpu_ns": "Where a process's OpenMP teams are followed: CPU time so far of the teams' threads outside the pieces of work they took up for requests (spinning for the rest of their team to finish a region, or for the next region, and the runtime's own doings). It is in no request's `spawned`: what the requests' CPU and this add up to is what the process used. null if none.",
@@ -801,7 +790,7 @@ mod tests {
         let mut http1 = event(0);
         http1.down_calls = 1;
         keys(&call(&http1, None, None, 0), &mut written);
-        keys(&start(1, 10, Some(50), 1), &mut written);
+        keys(&start(1, 10, 1), &mut written);
         keys(
             &process(1, "goroutine", true, Some("x"), &["y".to_string()]),
             &mut written,
@@ -820,7 +809,7 @@ mod tests {
         let rows = crate::methods::rows(methods.total(), |_| "s".to_string());
         keys(&method(None, 1, Some("s"), &rows[0]), &mut written);
         let counters = Counters::zero();
-        keys(&health(None, &counters, 1, 2, Some((1.0, 2))), &mut written);
+        keys(&health(None, &counters, 1, Some((1.0, 2))), &mut written);
         for key in written {
             let (kind, field) = key.split_once('.').unwrap();
             if field == "type" {

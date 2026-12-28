@@ -11,8 +11,8 @@ printed. Prints one line:
   framed        1 if the first record is `start` and the last a `health` of
                 scope `total`
   calls         `call` records
-  slowest       1 if those are the slowest requests of the run, slowest
-                first, as many as `start.list_max` allows
+  every         1 if every slow request has its `call` record, the longest
+                being the longest any method's summary knows
   slow          `health.calls_slow` of the last record
   m_paths       `method` records of scope `total`
   m_calls_ok    of those, with as many calls as the server answered plus the
@@ -60,13 +60,12 @@ def main():
     durations = [r["duration_ns"] for r in calls]
     methods = [r for r in records if r["type"] == "method" and r["scope"] == "total"]
     total_calls = sum(m["calls"] for m in methods)
-    # The slowest: none of the requests left out took longer than the
-    # shortest listed (the summaries know the longest per method).
-    slowest = (
-        durations == sorted(durations, reverse=True)
-        and len(calls) == min(start.get("list_max") or 0, last.get("calls_slow", -1))
+    # Every slow request is listed, and the longest is the longest the
+    # summaries know per method.
+    every = (
+        len(calls) == last.get("calls_slow", -1)
         and bool(durations)
-        and max(m["max_ns"] for m in methods) == durations[0]
+        and max(m["max_ns"] for m in methods) == max(durations)
     )
 
     given_up = dict(l.split()[1:3] for l in open(client_path) if l.startswith("X "))
@@ -90,7 +89,7 @@ def main():
 
     print(
         f"json lines={len(lines)} bad={bad} framed={int(framed)} calls={len(calls)}"
-        f" slowest={int(slowest)} slow={last.get('calls_slow', -1)} total_calls={total_calls}"
+        f" every={int(every)} slow={last.get('calls_slow', -1)} total_calls={total_calls}"
         f" m_paths={len(methods)} m_calls_ok={m_calls_ok} m_ends_ok={m_ends_ok}"
         f" followed={int(any(r['type'] == 'process' and r['http2_handlers_followed'] for r in records))}"
         f" lost={len(last.get('lost', {'?': 1}))} undescribed={len(undescribed)}"

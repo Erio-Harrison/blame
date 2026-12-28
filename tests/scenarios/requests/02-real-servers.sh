@@ -154,7 +154,7 @@ for run in 5 4; do
     load 8 $((run + 12)) 200 /cpu?us=100,/sleep?us=500 &
     LOAD_JOB=$!
     sleep 0.5
-    sudo -n "$BIN" --json --list 0 --above 0 --interval 2 --duration "$run" --pid "$SERVER_PID" \
+    sudo -n "$BIN" --json --above 0 --interval 2 --duration "$run" --pid "$SERVER_PID" \
         >"$WORK/win$run.json" 2>"$WORK/win$run.err"
     kill -TERM "$LOAD_JOB" 2>/dev/null
     wait "$LOAD_JOB" 2>/dev/null

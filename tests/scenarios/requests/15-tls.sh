@@ -17,7 +17,7 @@ else
     sleep 0.5
     spawn python3 "$WORKLOADS/tls_http.py" load "$PORT" "$LATE_SECS" 8
     sleep 2
-    sudo -n "$BIN" --json --tls --above 0 --list 0 --interval 0 --pid "$tls_server" \
+    sudo -n "$BIN" --json --tls --above 0 --interval 0 --pid "$tls_server" \
         >"$WORK/tls.json" 2>"$WORK/tls.err" &
     AGENT_JOB=$!
     for _ in $(seq 100); do
@@ -52,7 +52,7 @@ else
     sleep 0.5
     spawn python3 "$WORKLOADS/tls_http.py" load "$PORT" "$LATE_SECS" 8 1
     sleep 2
-    sudo -n "$BIN" --json --tls --above 0 --list 0 --interval 0 --pid "$tls_server" \
+    sudo -n "$BIN" --json --tls --above 0 --interval 0 --pid "$tls_server" \
         >"$WORK/tls_churn.json" 2>"$WORK/tls_churn.err" &
     AGENT_JOB=$!
     for _ in $(seq 100); do
@@ -75,7 +75,7 @@ else
     spawn python3 "$WORKLOADS/tls_http.py" server "$PORT" "$WORK/tls.crt" "$WORK/tls.key"
     tls_server=${_TRACKED[-1]}
     sleep 0.5
-    sudo -n "$BIN" --json --above 0 --list 0 --interval 0 --pid "$tls_server" \
+    sudo -n "$BIN" --json --above 0 --interval 0 --pid "$tls_server" \
         >"$WORK/tls-off.json" 2>"$WORK/tls-off.err" &
     AGENT_JOB=$!
     for _ in $(seq 100); do
@@ -116,7 +116,7 @@ else
         _TRACKED+=("$!")
         tls_server=${_TRACKED[-1]}
         sleep 0.5
-        sudo -n "$BIN" --json --above 0 --list 0 --interval 0 --pid "$tls_server" \
+        sudo -n "$BIN" --json --above 0 --interval 0 --pid "$tls_server" \
             >"$WORK/ktls.json" 2>"$WORK/ktls.err" &
         AGENT_JOB=$!
         for _ in $(seq 100); do

@@ -6,36 +6,7 @@ use crate::wire::{
 };
 
 use super::methods::Methods;
-use crate::proto::h2meta::{H2Meta, Meta};
-
-/// A slow request kept for the end of the run, ordered by how long it took
-/// (shortest first out of the heap), then by which came first.
-pub(super) struct Slowest {
-    pub(super) latency_ns: u64,
-    pub(super) order: u64,
-    pub(super) event: RequestEvent,
-    pub(super) what: Option<Meta>,
-    /// With `--where`: where it waited.
-    pub(super) waited: Vec<crate::places::Waited>,
-}
-
-impl PartialEq for Slowest {
-    fn eq(&self, other: &Self) -> bool {
-        (self.latency_ns, self.order) == (other.latency_ns, other.order)
-    }
-}
-impl Eq for Slowest {}
-impl PartialOrd for Slowest {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for Slowest {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        // Reversed: the heap's top is the one to drop first.
-        (other.latency_ns, other.order).cmp(&(self.latency_ns, self.order))
-    }
-}
+use crate::proto::h2meta::H2Meta;
 
 /// What the ring buffer callback hands to the main loop.
 #[derive(Default)]
@@ -46,11 +17,8 @@ pub(super) struct Inbox {
     pub(super) meta: H2Meta,
     /// HTTP/2 requests summed up by service and method.
     pub(super) methods: Methods,
-    /// Slow requests seen, and those of them listed so far.
+    /// Slow requests seen: each is listed.
     pub(super) slow: u64,
-    pub(super) listed: u64,
-    /// With `--list N`: the N slowest so far, to be listed at the end.
-    pub(super) slowest: std::collections::BinaryHeap<Slowest>,
     /// Records that are not a known event of this build's version.
     pub(super) rejected: u64,
 }

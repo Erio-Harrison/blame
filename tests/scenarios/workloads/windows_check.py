@@ -3,7 +3,7 @@
 
     windows_check.py JSON PORT
 
-JSON: `blame --json --list 0 --above 0 --interval N --duration D` of a load that went on past
+JSON: `blame --json --above 0 --interval N --duration D` of a load that went on past
 the end of the run. Of the requests on PORT, prints
     windows n=N short=N over_s=S total_over_s=S service=N service_total=N methods=N methods_total=N
             calls=N finished=N same=0|1

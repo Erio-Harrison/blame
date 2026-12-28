@@ -105,15 +105,8 @@ impl Output for Text {
             "{}",
             proc_cpu::render(summary.cpu, summary.over_ns, rows)
         );
-        let (slow, listed) = (summary.slow, summary.listed);
         if end.is_some() {
-            let _ = writeln!(out, "  {}", request_line(summary.counters, listed));
-            if slow > listed {
-                let _ = writeln!(
-                    out,
-                    "  listed  the {listed} slowest of {slow} slow requests (--list)"
-                );
-            }
+            let _ = writeln!(out, "  {}", request_line(summary.counters, summary.slow));
         }
         let _ = writeln!(out, "  {}", kernel_line(summary.counters));
         if let Some(end) = end {
