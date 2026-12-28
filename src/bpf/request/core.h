@@ -90,6 +90,11 @@ static __always_inline void req_abort(u64 id)
 static __always_inline u8 handler_times(u64 id, const struct req_state *req, u64 end_ns,
 					u64 *before, u64 *after, u64 *runnable)
 {
+	/*
+	 * A key on the stack: `req` can be a map iterator's (flight.h), which
+	 * verifiers before 6.2 take as no map's key.
+	 */
+	struct unit_key unit = req->first_unit;
 	struct binding *b;
 	u64 on = req->handler_on_ns;
 
@@ -98,9 +103,9 @@ static __always_inline u8 handler_times(u64 id, const struct req_state *req, u64
 	*before = 0;
 	*after = 0;
 	*runnable = (u64)-1;
-	if (!on || !unit_moves(&req->first_unit))
+	if (!on || !unit_moves(&unit))
 		return 0;
-	b = bpf_map_lookup_elem(&UNIT_BINDING, &req->first_unit);
+	b = bpf_map_lookup_elem(&UNIT_BINDING, &unit);
 	if (b && b->req_id == id && b->source == SRC_RUNTIME && b->ran)
 		left = b->off_ns;
 	else if (req->handler_left_ns)
