@@ -331,6 +331,41 @@ static __always_inline u64 relay_of(struct carrier *waker)
 	return id;
 }
 
+/*
+ * The binding of `cr`'s unit to the request it read, `req_id` on socket
+ * `sk`, on thread `tid`. A global function, so that the binding it builds
+ * is on a frame of its own: in the parsers it was on theirs, which a TLS
+ * read's chain of calls has at its deepest (512 bytes in all). The thread
+ * is the caller's to find, for the same reason (pidns_nested).
+ */
+__noinline int bind_observed_unit(struct carrier *cr, u64 req_id, u64 sk, u32 tid)
+{
+	/* A key on the stack: verifiers before 6.2 take none in a global function's argument (unbind_once). */
+	struct unit_key unit;
+	struct binding b = {};
+
+	if (!cr)
+		return 0;
+	unit = cr->unit;
+	if (!unit_moves(&unit))
+		return 0;
+	b.req_id = req_id;
+	b.req_sk = sk;
+	b.source = SRC_OBSERVED;
+	/*
+	 * It is on this thread: it read the request here, and has been
+	 * running since the thread's time was last settled.
+	 */
+	b.on_tid = tid;
+	if (cr->on_ns) {
+		b.since = cr->on_ns;
+		b.doing = BIND_RUNNING;
+		b.memstall = cr->memstall;
+	}
+	bpf_map_update_elem(&UNIT_BINDING, &unit, &b, BPF_ANY);
+	return 0;
+}
+
 /* The unit read the request itself. What it did before was not for it. */
 static __always_inline void bind_observed(struct carrier *cr, u64 req_id, u64 sk)
 {
@@ -340,24 +375,8 @@ static __always_inline void bind_observed(struct carrier *cr, u64 req_id, u64 sk
 	cr->req_id = req_id;
 	cr->req_sk = sk;
 	cr->source = SRC_OBSERVED;
-	if (unit_moves(&cr->unit)) {
-		struct binding b = {};
-
-		b.req_id = req_id;
-		b.req_sk = sk;
-		b.source = SRC_OBSERVED;
-		/*
-		 * It is on this thread: it read the request here, and has been
-		 * running since the thread's time was last settled.
-		 */
-		b.on_tid = (u32)cur_pid_tgid();
-		if (cr->on_ns) {
-			b.since = cr->on_ns;
-			b.doing = BIND_RUNNING;
-			b.memstall = cr->memstall;
-		}
-		bpf_map_update_elem(&UNIT_BINDING, &cr->unit, &b, BPF_ANY);
-	}
+	if (unit_moves(&cr->unit))
+		bind_observed_unit(cr, req_id, sk, (u32)cur_pid_tgid());
 }
 
 /*
