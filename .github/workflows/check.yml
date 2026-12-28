@@ -33,3 +33,32 @@ jobs:
             target
           key: check-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
       - run: tests/check.sh
+  # The stack of the eBPF object (src/bpf_stack.rs) as each clang lays it
+  # out: frames differ by version, and a chain near the verifier's 512 bytes
+  # fails to load with some only. The architectures make the same frames.
+  # clang 15 crashes compiling the programs, and is left out.
+  bpf-stack:
+    strategy:
+      fail-fast: false
+      matrix:
+        clang: [14, 16, 17, 18, 19, 20]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-${{ matrix.clang }} make libelf-dev zlib1g-dev pkg-config
+      - name: Rust toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: stack-clang${{ matrix.clang }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+      - run: cargo test bpf_stack
+        env:
+          BPF_CLANG: clang-${{ matrix.clang }}
