@@ -48,7 +48,9 @@ pub fn read(skel: &Skel) -> Vec<RequestEvent> {
         return Vec::new();
     }
     records
-        .chunks_exact(size_of::<RequestEvent>())
+        .as_chunks::<{ size_of::<RequestEvent>() }>()
+        .0
+        .iter()
         // SAFETY: `RequestEvent` is plain data, and the chunk is as long.
         .map(|record| unsafe { record.as_ptr().cast::<RequestEvent>().read_unaligned() })
         .filter(|event| event.hdr.version == EVENT_VERSION)
