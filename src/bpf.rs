@@ -19,6 +19,12 @@ mod skel {
     include!(concat!(env!("OUT_DIR"), "/blame.skel.rs"));
 }
 
+/// The eBPF object the skeleton loads (build.rs keeps it beside it).
+#[cfg(test)]
+pub fn object() -> &'static [u8] {
+    include_bytes!(concat!(env!("OUT_DIR"), "/blame.bpf.o"))
+}
+
 pub type Skel = skel::BlameSkel<'static>;
 pub type OpenSkel = skel::OpenBlameSkel<'static>;
 

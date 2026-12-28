@@ -14,6 +14,8 @@
 mod arch;
 mod attach;
 mod bpf;
+#[cfg(test)]
+mod bpf_stack;
 mod clock;
 mod flight;
 mod fsvc;
