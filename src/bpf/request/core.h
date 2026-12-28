@@ -86,15 +86,17 @@ static __always_inline void req_abort(u64 id)
  * LeaseKeepAlive), and the request can be over, answered by that goroutine,
  * with the handler never back. That wait is its reason's, as it would have
  * been had it come back in time.
+ *
+ * `unit` is req->first_unit where a map takes it as a key: the request's
+ * entry itself, or a copy on the stack of one a map iterator gave
+ * (flight.h), which verifiers before 6.2 take as no map's key. A copy here
+ * would be on the frame of req_end_of(), which is at the bottom of a TLS
+ * read's chain of calls (bpf_stack.rs).
  */
-static __always_inline u8 handler_times(u64 id, const struct req_state *req, u64 end_ns,
-					u64 *before, u64 *after, u64 *runnable)
+static __always_inline u8 handler_times(u64 id, const struct req_state *req,
+					const struct unit_key *unit, u64 end_ns, u64 *before,
+					u64 *after, u64 *runnable)
 {
-	/*
-	 * A key on the stack: `req` can be a map iterator's (flight.h), which
-	 * verifiers before 6.2 take as no map's key.
-	 */
-	struct unit_key unit = req->first_unit;
 	struct binding *b;
 	u64 on = req->handler_on_ns;
 
@@ -103,9 +105,9 @@ static __always_inline u8 handler_times(u64 id, const struct req_state *req, u64
 	*before = 0;
 	*after = 0;
 	*runnable = (u64)-1;
-	if (!on || !unit_moves(&unit))
+	if (!on || !unit_moves(unit))
 		return 0;
-	b = bpf_map_lookup_elem(&UNIT_BINDING, &unit);
+	b = bpf_map_lookup_elem(&UNIT_BINDING, unit);
 	if (b && b->req_id == id && b->source == SRC_RUNTIME && b->ran)
 		left = b->off_ns;
 	else if (req->handler_left_ns)
@@ -182,7 +184,7 @@ __noinline int req_handler_settle(u64 id)
 
 /*
  * `event` is the record of request `id` as its state `req` stands, up to
- * `end_ns`. Left to the caller: the handler's times (handler_times, with
+ * `end_ns`. Left to the caller: the handler's times (req_event_handler, with
  * its flag and bit), and what is open of its own unit.
  */
 static __always_inline void req_event_fill(struct request_event *event, u64 id,
@@ -267,17 +269,25 @@ static __always_inline void req_event_fill(struct request_event *event, u64 id,
 	__builtin_memset(&event->open_at, 0, sizeof(event->open_at));
 }
 
-/* The handler's times in `event`, as handler_times() gave them. */
-static __always_inline void req_event_handler(struct request_event *event, u8 timed, u64 before,
-					      u64 after, u64 runnable)
+/*
+ * The handler's times of request `id` up to `end_ns`, into `event` (filled by
+ * req_event_fill). handler_times() writes them there itself, not to the
+ * stack: on req_end_of()'s frame, at the bottom of a TLS read's chain of
+ * calls, they took a rounding step of its 512 bytes with some compilers
+ * (bpf_stack.rs). `unit` as handler_times() takes it.
+ */
+static __always_inline void req_event_handler(struct request_event *event, u64 id,
+					      const struct req_state *req,
+					      const struct unit_key *unit, u64 end_ns)
 {
+	u8 timed = handler_times(id, req, unit, end_ns, &event->before_handler_ns,
+				 &event->after_handler_ns, &event->before_handler_runnable_ns);
+
 	event->flags |= timed;
-	if (timed && runnable != (u64)-1) {
+	if (timed && event->before_handler_runnable_ns != (u64)-1)
 		event->bits |= REQ_B_HANDLER_RUNNABLE;
-		event->before_handler_runnable_ns = runnable;
-	}
-	event->before_handler_ns = before;
-	event->after_handler_ns = after;
+	else
+		event->before_handler_runnable_ns = 0;
 }
 
 /*
@@ -305,8 +315,7 @@ __noinline int req_end_of(u64 id)
 {
 	struct req_state *req;
 	struct request_event *event;
-	u64 end_ns, latency, unread, before, after, runnable;
-	u8 timed;
+	u64 end_ns, latency, unread;
 	bool answered;
 
 	req = bpf_map_lookup_elem(&REQ_TABLE, &id);
@@ -315,7 +324,6 @@ __noinline int req_end_of(u64 id)
 	end_ns = req->end_ns;
 	answered = req->end_answered;
 	latency = end_ns > req->start_ns ? end_ns - req->start_ns : 0;
-	timed = handler_times(id, req, end_ns, &before, &after, &runnable);
 	if (answered)
 		hist_add(&REQ_GROUP_HIST, req->cgroup_id, runq_bucket(latency),
 			 REQ_GROUP_INSERT_FAILED);
@@ -366,7 +374,7 @@ __noinline int req_end_of(u64 id)
 			}
 			req_event_fill(event, id, req, end_ns);
 			event->observed_ns += open;
-			req_event_handler(event, timed, before, after, runnable);
+			req_event_handler(event, id, req, &req->first_unit, end_ns);
 			/*
 			 * A wakeup per request costs more than everything else here, so
 			 * the agent polls. It is woken early only when the buffer is

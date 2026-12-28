@@ -122,13 +122,12 @@ static __noinline int flight_fill(struct request_event *event, u64 id, const str
 {
 	struct binding *b = flight_unit(id, req);
 	u64 mark = flight_mark(req, b), now = bpf_ktime_get_boot_ns();
-	u64 before, after, runnable;
-	u8 timed;
+	/* A key on the stack: `req` is the iterator's (handler_times). */
+	struct unit_key unit = req->first_unit;
 
 	req_event_fill(event, id, req, now);
 	event->bits = REQ_B_IN_FLIGHT;
-	timed = handler_times(id, req, now, &before, &after, &runnable);
-	req_event_handler(event, timed, before, after, runnable);
+	req_event_handler(event, id, req, &unit, now);
 	if (b)
 		flight_open(event, req, b, now);
 	return flight_unit(id, req) == b && flight_mark(req, b) == mark;
