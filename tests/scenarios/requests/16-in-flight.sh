@@ -119,6 +119,30 @@ if { fl_tt_build --offline 2>/dev/null || fl_tt_build; }; then
     fl_run tokio "$FL_TT/release/tokio_truth" sleep=sleep down=d spin=cpu \
         && fl_expect tokio 3 sleep=off_thread down=off_thread spin=running
     fl_fresh tokio-fresh "$FL_TT/release/tokio_truth"
+    # The same server without the names of the functions that wake a task
+    # (as a build that inlined them has none): its tasks are followed, why
+    # they wait is not, and nothing says when one has left its thread. One
+    # asleep is then told with nothing open, not as running since it last ran.
+    if command -v nm >/dev/null && command -v objcopy >/dev/null; then
+        nm "$FL_TT/release/tokio_truth" | awk '{ print $3 }' \
+            | grep -E '13schedule_task|4task8Schedule8schedule|8Schedule9yield_now|6Driver4turn|15process_at_time' \
+            | sort -u >"$WORK/fl_wakes.syms"
+        objcopy --strip-symbols="$WORK/fl_wakes.syms" "$FL_TT/release/tokio_truth" "$WORK/tokio_nowake"
+        if fl_run tokio-nowake "$WORK/tokio_nowake" sleep=sleep down=d; then
+            grep -q 'why tasks wait not followed' "$WORK/fl_tokio-nowake.json" \
+                && ok "tokio-nowake: tasks are followed, why they wait is not" \
+                || bad "tokio-nowake: $(grep -m1 -o '"note":"[^"]*"' "$WORK/fl_tokio-nowake.json")"
+            run_checker CHECK "$WORKLOADS/flight_check.py" "$WORK/fl_tokio-nowake.json" "$FL_ABOVE_MS" sleep=- down=-
+            if [[ -n "$CHECK" ]]; then
+                note "$CHECK"
+                (( $(val records) >= 4 && $(val open_wrong) == 0 && $(val shrunk) == 0 )) \
+                    && ok "tokio-nowake: a task asleep is told with nothing open, and no part it has not ($(val records) records)" \
+                    || bad "tokio-nowake: $(val open_wrong) of $(val records) records told as in the middle of something, $(val shrunk) parts smaller later"
+            fi
+        fi
+    else
+        note "no nm or objcopy: tokio-nowake case skipped"
+    fi
 else
     bad "tokio: the test server did not build"
 fi

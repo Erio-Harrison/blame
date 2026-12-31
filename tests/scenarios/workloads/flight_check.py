@@ -4,7 +4,8 @@
 The records of requests in flight (`call_in_flight`) of a `blame --json` run
 against a server whose requests each do one thing for long, named by their
 path: `/fl-KIND`. KIND=STATE:WHY says what a request of that kind is in the
-middle of while it is in flight (`time.open`); WHY `-` for none known.
+middle of while it is in flight (`time.open`); WHY `-` for none known, and
+STATE `-` for a request that is told with nothing open.
 `/fl-short` requests end before ABOVE_MS and `/fl-stuck` ones never end.
 A record that is not timed (`time` null) is one with nothing open.
 
@@ -61,7 +62,7 @@ def main():
     for arg in sys.argv[3:]:
         kind, _, opened = arg.partition("=")
         state, _, why = opened.partition(":")
-        want[kind] = (state, None if why in ("", "-") else why)
+        want[kind] = (None if state == "-" else state, None if why in ("", "-") else why)
 
     flights = collections.defaultdict(list)
     ends = collections.defaultdict(list)
@@ -112,6 +113,8 @@ def main():
             opened = t.get("open") or {}
             if opened.get("state") != state or opened.get("why") != why:
                 n["open_wrong"] += 1
+                continue
+            if state is None:
                 continue
             unseen = max(unseen, t.get("not_seen_ns") or 0)
             now = t["on_cpu_ns"] + t["interrupts_ns"] if state == "running" else opened["ns"]

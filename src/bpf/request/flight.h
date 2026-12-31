@@ -22,16 +22,29 @@ struct {
 	__type(value, struct request_event);
 } FLIGHT_EVENT SEC(".maps");
 
-/* The binding of `req`'s own unit, while it is this request's. */
+/*
+ * The binding of `req`'s own unit, while it is this request's, in a process
+ * where the binding is told when the unit leaves its thread (unit_off: why
+ * units wait is followed, or every switch of a handler its runtime bound).
+ * Where it is not, the binding stays as it was when the unit last ran, and
+ * a task asleep since would be told as running all that time.
+ */
 static __always_inline struct binding *flight_unit(u64 id, const struct req_state *req)
 {
 	struct unit_key unit = req->first_unit;
+	struct proc_cfg *cfg;
 	struct binding *b;
 
 	if (!unit_moves(&unit))
 		return NULL;
 	b = bpf_map_lookup_elem(&UNIT_BINDING, &unit);
 	if (!b || b->req_id != id || (b->source != SRC_RUNTIME && b->source != SRC_OBSERVED))
+		return NULL;
+	cfg = bpf_map_lookup_elem(&REQ_PROCS, &unit.tgid);
+	if (!cfg)
+		return NULL;
+	if (!(cfg->flags & PROC_F_PARK) &&
+	    !(b->source == SRC_RUNTIME && (cfg->flags & (PROC_F_UNIT_PROBES | PROC_F_GO_EXECUTE))))
 		return NULL;
 	return b;
 }
