@@ -265,7 +265,14 @@ __noinline int h2_open(struct conn *c, struct carrier *cr, struct h2_run *x, u32
 		req_abort(id);
 		return 0;
 	}
-	c->h2_open++;
+	/*
+	 * Counted whole: the thread that reads the connection opens streams
+	 * while the one that writes it ends others, each on its CPU. A count
+	 * that lost one of two changes made at once came to nothing with
+	 * streams left, the connection's close then walked none of them
+	 * (h2_abort_streams), and their requests stayed in flight for good.
+	 */
+	__sync_fetch_and_add(&c->h2_open, 1);
 	return 0;
 }
 
@@ -295,8 +302,11 @@ __noinline u64 h2_close(struct conn *c, struct carrier *cr, struct h2_run *x, u3
 	 */
 	if (bpf_map_delete_elem(&REQ_STREAMS, &key))
 		return 0;
-	if (c->h2_open)
-		c->h2_open--;
+	/*
+	 * Its opener may not have counted it yet: below nothing for a moment
+	 * then, which is not nothing, and at worst a walk that finds none.
+	 */
+	__sync_fetch_and_sub(&c->h2_open, 1);
 	/* Answered, or reset by the side whose bytes these are. */
 	flags = x->ev[i].kind == H2_EV_END ? 0 : x->is_tx ? REQ_F_RESET_SERVER : REQ_F_RESET_CLIENT;
 	return req_end_mark(id, x->now, 0, flags, &cr->unit, x->tid, !flags) ? id : 0;

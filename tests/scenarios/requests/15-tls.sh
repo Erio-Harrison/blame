@@ -144,3 +144,66 @@ else
         fi
     fi
 fi
+
+# Go's HTTP/2 over TLS, read from crypto/tls, with many connections that come
+# and go: 8 clients, each 40 streams at once on a connection of its own, again
+# and again. The goroutine that reads a connection opens its streams while the
+# handlers' end others, on other CPUs.
+#
+# h2_tls_churn CASE SECS SERVER...: the agent's last record of its health in
+# $WORK/h2c_CASE.health, as `key=value`s (h2_tls_val).
+h2_tls_churn() {
+    local name=$1 secs=$2 n i stop
+    shift 2
+    local urls=()
+    for i in $(seq 40); do
+        urls+=("https://127.0.0.1:$PORT/w$((i % 5))?size=$((500 + i * 100))&cpu=$((i % 3 * 300))" -o /dev/null)
+    done
+    TLS_CERT="$WORK/tls.crt" TLS_KEY="$WORK/tls.key" spawn "$@" "$PORT" "$WORK/h2c_$name.txt" -p 8 -h2 1
+    SERVER_PID="${_TRACKED[-1]}"
+    sleep 0.5
+    sudo -n "$BIN" --json --tls --above 100000 --interval 0 --pid "$SERVER_PID" \
+        >"$WORK/h2c_$name.json" 2>"$WORK/h2c_$name.err" &
+    AGENT_JOB=$!
+    for _ in $(seq 100); do
+        grep -q '"type":"start"' "$WORK/h2c_$name.json" 2>/dev/null && break
+        sleep 0.1
+    done
+    stop=$(( $(date +%s) + secs ))
+    local clients=()
+    for n in $(seq 8); do
+        ( while (( $(date +%s) < stop )); do
+              curl -sk --http2 --parallel --parallel-max 40 "${urls[@]}"
+          done ) &
+        clients+=("$!")
+    done
+    wait "${clients[@]}"
+    # Every connection is closed; what is in flight now stays so.
+    sleep 2
+    stop_agent
+    stop_servers
+    grep '"type":"health"' "$WORK/h2c_$name.json" | grep '"scope":"total"' | tail -1 | python3 -c '
+import json, sys
+r = json.loads(sys.stdin.readline() or "{}")
+q, c = r.get("requests", {}), r.get("counters", {})
+print(" ".join(f"{k}={v}" for k, v in list(q.items()) + [(k, c.get(k, -1)) for k in ("req_h2_lost", "grpc_handoff_unmatched", "tls_unread")]))
+' >"$WORK/h2c_$name.health"
+    note "$name: $(cat "$WORK/h2c_$name.health")"
+}
+h2_tls_val() { grep -oP "(?<=\b$2=)-?[0-9]+" "$WORK/h2c_$1.health"; }
+
+H2T_GO="${GO:-$(command -v go || true)}"
+if [[ -z "$H2T_GO" ]] || ! curl -V 2>/dev/null | grep -qw HTTP2 || [[ ! -s "$WORK/tls.crt" ]]; then
+    note "no Go toolchain, no curl with HTTP/2 or no certificate: Go HTTP/2 over TLS cases skipped"
+elif ! (cd "$SCN_DIR/../tools/go_truth" && GOTOOLCHAIN=local "$H2T_GO" build -o "$WORK/go_truth" .); then
+    bad "go-h2-tls: the test server did not build"
+else
+    # Once its connections are closed, no request is left in flight: the
+    # count of a connection's open streams, kept from two CPUs, came to
+    # nothing with streams left, and the close then gave up on none of them.
+    h2_tls_churn go-h2-tls-churn 45 "$WORK/go_truth"
+    (( $(h2_tls_val go-h2-tls-churn started) > 20000 && $(h2_tls_val go-h2-tls-churn in_flight) == 0 \
+       && $(h2_tls_val go-h2-tls-churn req_h2_lost) == 0 )) \
+        && ok "go-h2-tls-churn: no request left in flight once its connection is closed ($(h2_tls_val go-h2-tls-churn started) requests)" \
+        || bad "go-h2-tls-churn: $(cat "$WORK/h2c_go-h2-tls-churn.health")"
+fi
