@@ -23,6 +23,11 @@ Prints one line of key=value:
     short          in-flight records of /fl-short requests
     shrunk         parts of a record smaller in a later record of its request
     unseen_over    in-flight records with more unaccounted than the end's
+    sum_wrong      in-flight records whose time off a thread is not its parts:
+                   before and after the handler, by why, unaccounted, and
+                   the wait it is in
+    sum_over       of the others, those whose parts are more than it (threads
+                   at work for the request at the same time)
     no_end         requests in flight, not /fl-stuck, that have no end record
     ends           end records of a request beyond its first
     after_end      in-flight records of a request that began after it ended
@@ -41,6 +46,18 @@ PARTS = ["on_cpu_ns", "interrupts_ns", "runq_ns", "blocked_downstream_ns", "bloc
 def kind_of(record):
     path = (record.get("request") or "").split(" ")[-1]
     return path[len("/fl-"):] if path.startswith("/fl-") else None
+
+
+WAITS = ("asleep", "off_thread", "handler_not_started")
+
+
+def off_thread_sum(t):
+    """How `off_thread_ns` of an in-flight record's `time` compares with its parts: -1, 0, 1."""
+    opened = t.get("open") or {}
+    parts = ((t.get("before_handler_ns") or 0) + (t.get("after_handler_ns") or 0)
+             + sum((t.get("off_thread_by_why") or {}).values()) + t["not_seen_ns"]
+             + (opened["ns"] if opened.get("state") in WAITS else 0))
+    return (parts > t["off_thread_ns"]) - (parts < t["off_thread_ns"])
 
 
 def times(record):
@@ -86,6 +103,12 @@ def main():
         n["shrunk"] += sum(shrunk(a, b) for a, b in zip(records, records[1:]))
         n["after_end"] += sum(1 for a, b in zip(ages, ages[1:]) if b <= a)
         n["under_above"] += sum(1 for age in ages if age < above_ns)
+        for r in records:
+            if times(r):
+                cmp = off_thread_sum(times(r))
+                # More than it only with nothing left unaccounted.
+                wrong = cmp < 0 or (cmp > 0 and times(r)["not_seen_ns"])
+                n["sum_wrong" if wrong else "sum_over" if cmp else "sum_right"] += 1
         end = ends.get(key)
         if kind == "stuck":
             n["stuck"] += len(records)
@@ -121,7 +144,8 @@ def main():
             open_off = max(open_off, abs(r["duration_ns"] - now))
 
     names = ["requests", "records", "open_wrong", "under_above", "short", "shrunk",
-             "unseen_over", "no_end", "ends", "after_end", "stuck", "stuck_ended"]
+             "unseen_over", "sum_wrong", "sum_over", "no_end", "ends", "after_end", "stuck",
+             "stuck_ended"]
     print(" ".join(f"{name}={n[name]}" for name in names)
           + f" kinds_missing={len(set(want) - seen_kinds)}"
           + f" open_off_us={open_off // 1000} unseen_us={unseen // 1000}"

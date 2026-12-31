@@ -90,6 +90,9 @@ fl_expect() {
     (( $(val shrunk) == 0 && $(val unseen_over) == 0 )) \
         && ok "$name: no part smaller in a later record, none with more unaccounted than at its end" \
         || bad "$name: $(val shrunk) parts smaller later, $(val unseen_over) records with more unaccounted than at the end"
+    (( $(val sum_wrong) == 0 )) \
+        && ok "$name: the time off a thread is its parts and the wait it is in (in $(val sum_over) records the parts are more)" \
+        || bad "$name: $(val sum_wrong) records whose time off a thread is not its parts and the wait it is in"
     (( $(val no_end) == 0 && $(val ends) == 0 && $(val after_end) == 0 )) \
         && ok "$name: each has its one record when it ends, and none in flight after" \
         || bad "$name: no end record: $(val no_end), more than one: $(val ends), in flight after the end: $(val after_end)"
