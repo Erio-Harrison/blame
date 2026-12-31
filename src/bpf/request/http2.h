@@ -399,7 +399,7 @@ static __always_inline bool h2_call(struct conn *c, u64 sk, struct carrier *cr, 
 		.tid = (u32)pid_tgid,
 	};
 	bool owner = false, picked = false;
-	u32 zero = 0;
+	u32 slot;
 	struct h2_run *x;
 
 	if (!dir->synced) {
@@ -428,7 +428,8 @@ static __always_inline bool h2_call(struct conn *c, u64 sk, struct carrier *cr, 
 		 */
 		picked = dir->joined && !(c->fresh && !dir->missed);
 	}
-	x = bpf_map_lookup_elem(&REQ_SCRATCH_H2, &zero);
+	slot = scratch_of(pass.cr);
+	x = bpf_map_lookup_elem(&REQ_SCRATCH_H2, &slot);
 	if (!x)
 		return true;
 	/* Its header blocks can be decoded: followed from its first byte. */

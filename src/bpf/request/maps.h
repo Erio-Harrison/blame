@@ -566,7 +566,8 @@ struct carrier {
 	 * switches, as the kernel keeps the section open.
 	 */
 	u8 memstall;
-	u8 _pad5[1];
+	/* The slot of scratch this thread's program has claimed (scratch.h); 0: none, the first. */
+	u8 scratch;
 	/*
 	 * Interrupt time (units.h): since when the stretch that is open has
 	 * not been counted (0: none open, or not said yet), all that was

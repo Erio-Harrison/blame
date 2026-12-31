@@ -34,10 +34,10 @@ static __always_inline void conn_lose(struct conn *c)
 }
 
 /* Run one direction's parser over the call. NULL if there is no scratch. */
-static __always_inline struct http_run *http_parse(struct conn *c, struct call_data *d, bool resp)
+static __always_inline struct http_run *http_parse(struct conn *c, struct call_data *d, bool resp,
+						   u32 slot)
 {
-	u32 zero = 0;
-	struct http_run *x = bpf_map_lookup_elem(&REQ_SCRATCH_HTTP, &zero);
+	struct http_run *x = bpf_map_lookup_elem(&REQ_SCRATCH_HTTP, &slot);
 
 	if (!x)
 		return NULL;
@@ -209,7 +209,7 @@ static __always_inline void on_client_read(struct conn *c, u64 sk, struct carrie
 	u64 ready = ready_take(c);
 	struct http_run *x;
 
-	x = http_parse(c, d, false);
+	x = http_parse(c, d, false, scratch_of(cr));
 	if (!x)
 		return;
 	if (x->nstart)
@@ -416,7 +416,7 @@ static __always_inline void on_client_write(struct conn *c, struct carrier *cr, 
 		}
 	}
 
-	x = http_parse(c, d, true);
+	x = http_parse(c, d, true, scratch_of(cr));
 	if (!x)
 		return;
 	if (x->desync || x->ndone > HTTP_BATCH) {

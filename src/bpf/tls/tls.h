@@ -52,7 +52,15 @@ static __always_inline void tls_mark(struct sock *sk)
 	struct conn *c = bpf_map_lookup_elem(&REQ_CONNS, &key);
 
 	if (!c) {
-		c = conn_new(sk, 0);
+		/* In a slot of its own, as tls_feed_here() parses in one. */
+		struct carrier *cr = carrier_of_current(true);
+		bool claimed = cr && !cr->scratch && scratch_claim(cr);
+
+		if (!cr || !cr->scratch)
+			return;
+		c = conn_new(sk, 0, scratch_of(cr));
+		if (claimed)
+			scratch_release(cr);
 		if (!c)
 			return;
 	}
@@ -147,7 +155,7 @@ static __always_inline u64 tls_outp(void)
  */
 struct {
 	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
-	__uint(max_entries, 1);
+	__uint(max_entries, SCRATCH_SLOTS);
 	__type(key, u32);
 	__type(value, struct call_data);
 } TLS_CALL SEC(".maps");
@@ -159,17 +167,27 @@ struct {
  */
 static __always_inline void tls_feed_here(struct carrier *cr, u64 sk, u64 buf, u64 n, bool read)
 {
-	u32 zero = 0;
-	struct call_data *d = bpf_map_lookup_elem(&TLS_CALL, &zero);
+	struct call_data *d;
+	u32 slot;
 
-	if (!d)
+	/* A slot of its own, or what it parses with may be another thread's when it is back (request/scratch.h). */
+	if (!scratch_claim(cr)) {
+		bump(TLS_CALL_UNREAD);
 		return;
+	}
+	slot = scratch_of(cr);
+	d = bpf_map_lookup_elem(&TLS_CALL, &slot);
+	if (!d) {
+		scratch_release(cr);
+		return;
+	}
 	__builtin_memset(d, 0, sizeof(*d));
 	d->nseg = 1;
 	d->base[0] = buf;
 	d->len[0] = n;
 	d->total = n;
 	on_data((struct sock *)sk, cr, read, d, true);
+	scratch_release(cr);
 }
 
 /*

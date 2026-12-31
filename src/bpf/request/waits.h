@@ -137,7 +137,7 @@ struct {
 
 struct {
 	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
-	__uint(max_entries, 1);
+	__uint(max_entries, SCRATCH_SLOTS);
 	__type(key, u32);
 	__type(value, struct wait_frames);
 } WAIT_FRAMES_NOW SEC(".maps");
@@ -188,18 +188,18 @@ static __always_inline struct unwind_row *unwind_find(const struct unwind_proc *
  * The user stack at `ctx` by `up`'s rows, kept in WAIT_FRAMES: its key
  * there, or 0 if not one frame's caller was found.
  */
-static __noinline u32 wait_unwind(struct pt_regs *ctx, const struct unwind_proc *up)
+static __noinline u32 wait_unwind(struct pt_regs *ctx, const struct unwind_proc *up, u32 slot)
 {
 	u64 pc, sp, bp, h = 0xcbf29ce484222325ULL;
 	struct return_instance *ri = NULL;
 	struct task_struct *task;
 	struct wait_frames *f;
-	u32 zero = 0, id, len = 0;
+	u32 id, len = 0;
 	bool whole = false;
 
 	if (!ctx || !up)
 		return 0;
-	f = bpf_map_lookup_elem(&WAIT_FRAMES_NOW, &zero);
+	f = bpf_map_lookup_elem(&WAIT_FRAMES_NOW, &slot);
 	if (!f)
 		return 0;
 	pc = reg_pc(ctx);
@@ -265,18 +265,18 @@ static __noinline u32 wait_unwind(struct pt_regs *ctx, const struct unwind_proc 
  * The user stack at `ctx` as the kernel walks it, by frame pointers, kept
  * in WAIT_FRAMES: its key there, or 0 if the kernel got none.
  */
-static __noinline u32 wait_walk(struct pt_regs *ctx)
+static __noinline u32 wait_walk(struct pt_regs *ctx, u32 slot)
 {
 	u64 tramp = 0, h = 0xcbf29ce484222325ULL;
 	struct return_instance *ri = NULL;
 	struct task_struct *task;
 	struct wait_frames *f;
-	u32 zero = 0, id, len;
+	u32 id, len;
 	long got;
 
 	if (!ctx)
 		return 0;
-	f = bpf_map_lookup_elem(&WAIT_FRAMES_NOW, &zero);
+	f = bpf_map_lookup_elem(&WAIT_FRAMES_NOW, &slot);
 	if (!f)
 		return 0;
 	got = bpf_get_stack(ctx, f->pc, sizeof(f->pc), BPF_F_USER_STACK);
@@ -344,6 +344,35 @@ static __noinline int wait_keep(const struct unit_key *unit, struct wait_from *f
 }
 
 /*
+ * The user stack at `ctx`, kept: by `up`'s rows if given and they find a
+ * frame's caller (`*ruled`), else as the kernel walks it; 0 if neither got
+ * one. The frames are gathered in a slot of scratch the thread claims for
+ * the walk (scratch.h): these are probes in the process's code, which a
+ * kernel that preempts its own takes off the CPU in the middle, and another
+ * thread's walk there would leave its frames in the first one's.
+ */
+static __always_inline u32 wait_frames_at(struct pt_regs *ctx, const struct unwind_proc *up,
+					  bool *ruled)
+{
+	struct carrier *cr = carrier_of_current(false);
+	u32 slot, id = 0;
+
+	*ruled = false;
+	/* None free: no stack, not one that may be another's. */
+	if (!cr || !scratch_claim(cr))
+		return 0;
+	slot = scratch_of(cr);
+	if (up)
+		id = wait_unwind(ctx, up, slot);
+	if (id)
+		*ruled = true;
+	else
+		id = wait_walk(ctx, slot);
+	scratch_release(cr);
+	return id;
+}
+
+/*
  * At the entry of the function a unit waits through (`ctx`: its probe's
  * registers), in the unit's own thread: note where for `unit`. `rules`: by
  * the binary's unwind rules if its process has them. `poll`: see wait_from.
@@ -352,22 +381,23 @@ static __always_inline void wait_note(struct pt_regs *ctx, const struct unit_key
 				      u64 poll)
 {
 	struct wait_from from = {};
+	struct unwind_proc *up = NULL;
+	bool ruled;
 
 	if (!req_where)
 		return;
 	from.poll = poll;
 	if (rules) {
 		u32 tgid = unit->tgid;
-		struct unwind_proc *up = bpf_map_lookup_elem(&UNWIND_PROCS, &tgid);
 
-		from.stack = up ? wait_unwind(ctx, up) : 0;
-		if (from.stack) {
-			/* Its caller is on it. */
-			wait_keep(unit, &from);
-			return;
-		}
+		up = bpf_map_lookup_elem(&UNWIND_PROCS, &tgid);
 	}
-	from.stack = wait_walk(ctx);
+	from.stack = wait_frames_at(ctx, up, &ruled);
+	if (ruled) {
+		/* Its caller is on it. */
+		wait_keep(unit, &from);
+		return;
+	}
 	if (!from.stack) {
 		/* Not where it was the last time, either. */
 		bump(WAIT_STACK_FAILED);
@@ -450,13 +480,12 @@ static __noinline int wait_add(struct req_state *req, const struct unit_key *uni
 __noinline int wait_stack(struct pt_regs *ctx __arg_ctx, u32 tgid)
 {
 	struct unwind_proc *up;
-	u32 id;
+	bool ruled;
 
 	if (!ctx)
 		return 0;
 	up = bpf_map_lookup_elem(&UNWIND_PROCS, &tgid);
-	id = up ? wait_unwind(ctx, up) : 0;
-	return id ? id : wait_walk(ctx);
+	return wait_frames_at(ctx, up, &ruled);
 }
 
 /*

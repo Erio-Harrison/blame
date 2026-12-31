@@ -27,7 +27,7 @@
 /* Where a new struct h2c is made: too big for the stack of the calls that make one. */
 struct {
 	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
-	__uint(max_entries, 1);
+	__uint(max_entries, SCRATCH_SLOTS);
 	__type(key, u32);
 	__type(value, struct h2c);
 } H2C_NEW SEC(".maps");
@@ -386,8 +386,9 @@ static __always_inline void h2c_unread(u64 sk)
  */
 static __always_inline void h2c_new(u64 sk, bool synced, u64 how)
 {
-	u32 zero = 0;
-	struct h2c *h = bpf_map_lookup_elem(&H2C_NEW, &zero);
+	/* The slot its thread parses in (scratch.h): a TLS library's probe is not alone on its CPU. */
+	u32 slot = scratch_of(carrier_of_current(false));
+	struct h2c *h = bpf_map_lookup_elem(&H2C_NEW, &slot);
 
 	if (!h)
 		return;

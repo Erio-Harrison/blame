@@ -78,11 +78,10 @@ static __always_inline struct sock *fd_to_sk(int fd)
  * being attached (req_attaching): its class is known, what it carried so far
  * is not.
  */
-static __always_inline struct conn *conn_new(struct sock *sk, u8 cls)
+static __always_inline struct conn *conn_new(struct sock *sk, u8 cls, u32 slot)
 {
 	u64 key = (u64)sk;
-	u32 zero = 0;
-	struct conn *c = bpf_map_lookup_elem(&REQ_SCRATCH_CONN, &zero);
+	struct conn *c = bpf_map_lookup_elem(&REQ_SCRATCH_CONN, &slot);
 
 	if (!c)
 		return NULL;

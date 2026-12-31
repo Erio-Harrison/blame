@@ -49,7 +49,7 @@ static __always_inline void on_data(struct sock *sk, struct carrier *cr, bool rx
 	struct conn *c = bpf_map_lookup_elem(&REQ_CONNS, &key);
 
 	if (!c) {
-		c = conn_new(sk, 0);
+		c = conn_new(sk, 0, scratch_of(cr));
 		if (!c)
 			return;
 	}
@@ -458,7 +458,7 @@ static __always_inline int accepted(struct trace_event_raw_sys_exit *ctx)
 		bump(REQ_PROC_INSERT_FAILED);
 		return 0;
 	}
-	conn_new(sk, CONN_CLIENT);
+	conn_new(sk, CONN_CLIENT, 0);
 	return 0;
 }
 
@@ -496,7 +496,7 @@ int req_exit_connect(struct trace_event_raw_sys_exit *ctx)
 		call_would_block(cr);
 	sk = fd_to_sk((int)cr->sc_fd);
 	if (sk)
-		conn_new(sk, CONN_DOWN);
+		conn_new(sk, CONN_DOWN, 0);
 	return 0;
 }
 

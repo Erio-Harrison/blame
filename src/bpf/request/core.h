@@ -24,13 +24,14 @@ struct {
 __noinline u64 req_start(const struct conn *c, const struct carrier *cr, u64 now, u64 ready,
 			 u64 pid_tgid)
 {
-	u32 zero = 0;
+	u32 slot;
 	struct req_state *req;
 	u64 id;
 
 	if (!c || !cr)
 		return 0;
-	req = bpf_map_lookup_elem(&REQ_SCRATCH_REQ, &zero);
+	slot = scratch_of(cr);
+	req = bpf_map_lookup_elem(&REQ_SCRATCH_REQ, &slot);
 	if (!req)
 		return 0;
 	/*

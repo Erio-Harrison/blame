@@ -206,4 +206,23 @@ else
        && $(h2_tls_val go-h2-tls-churn req_h2_lost) == 0 )) \
         && ok "go-h2-tls-churn: no request left in flight once its connection is closed ($(h2_tls_val go-h2-tls-churn started) requests)" \
         || bad "go-h2-tls-churn: $(cat "$WORK/h2c_go-h2-tls-churn.health")"
+
+    # On a kernel that preempts its own code (preempt=full here; lazy, and
+    # full, are what newer ones boot with), with the server's threads all on
+    # one CPU: a TLS library's probe is taken off the CPU in the middle of
+    # parsing, and the next thread there parses too. Each has scratch of its
+    # own; sharing one, requests were lost and streams' frames mixed up.
+    H2T_KNOB=/sys/kernel/debug/sched/preempt
+    H2T_WAS=$(sudo -n cat "$H2T_KNOB" 2>/dev/null | grep -oP '(?<=\()[a-z]+(?=\))')
+    if [[ -z "$H2T_WAS" ]] || ! sudo -n grep -qw full "$H2T_KNOB" || ! command -v taskset >/dev/null; then
+        note "the kernel's preemption cannot be set here: preempted TLS probe case skipped"
+    else
+        echo full | sudo -n tee "$H2T_KNOB" >/dev/null
+        h2_tls_churn go-h2-tls-preempt 20 taskset -c "$((NCPU - 1))" "$WORK/go_truth"
+        echo "$H2T_WAS" | sudo -n tee "$H2T_KNOB" >/dev/null
+        (( $(h2_tls_val go-h2-tls-preempt started) > 5000 && $(h2_tls_val go-h2-tls-preempt req_h2_lost) == 0 \
+           && $(h2_tls_val go-h2-tls-preempt grpc_handoff_unmatched) == 0 && $(h2_tls_val go-h2-tls-preempt tls_unread) == 0 )) \
+            && ok "go-h2-tls-preempt: probes preempted in the middle lose no request and mix up no stream ($(h2_tls_val go-h2-tls-preempt started) requests)" \
+            || bad "go-h2-tls-preempt: $(cat "$WORK/h2c_go-h2-tls-preempt.health")"
+    fi
 fi
