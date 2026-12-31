@@ -518,13 +518,27 @@ static __always_inline void conn_closed(const struct conn *c)
 		bump(EVENTS_PRODUCED);
 }
 
-/* Every way a TCP socket with a file goes away ends here. */
-SEC("fentry/tcp_close")
+/*
+ * A TCP socket with a file goes away: every way it does ends in tcp_close,
+ * which, once the socket is off its file (SOCK_DEAD), takes in what was
+ * left for it with this, in the thread that closes and with soft interrupts
+ * off. Hooked there and not at tcp_close's entry: a program that is taken
+ * off its CPU in the middle is not run for another thread that comes to the
+ * same hook on that CPU meanwhile, which a kernel that preempts its own
+ * code does at tcp_close's entry and not here. A close not seen left its
+ * connection and its streams behind; the next connection at the socket's
+ * address took the streams' places, and their requests stayed in flight
+ * for good. Its other callers have a socket that is on its file still.
+ */
+SEC("fentry/__release_sock")
 int BPF_PROG(req_tcp_close, struct sock *sk)
 {
 	u64 key = (u64)sk;
-	struct conn *c = bpf_map_lookup_elem(&REQ_CONNS, &key);
+	struct conn *c;
 
+	if (!(sk->__sk_common.skc_flags & (1UL << bpf_core_enum_value(enum sock_flags, SOCK_DEAD))))
+		return 0;
+	c = bpf_map_lookup_elem(&REQ_CONNS, &key);
 	if (!c)
 		return 0;
 	if (c->cls == CONN_CLIENT) {

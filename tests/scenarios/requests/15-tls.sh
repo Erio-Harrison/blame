@@ -224,5 +224,11 @@ else
            && $(h2_tls_val go-h2-tls-preempt grpc_handoff_unmatched) == 0 && $(h2_tls_val go-h2-tls-preempt tls_unread) == 0 )) \
             && ok "go-h2-tls-preempt: probes preempted in the middle lose no request and mix up no stream ($(h2_tls_val go-h2-tls-preempt started) requests)" \
             || bad "go-h2-tls-preempt: $(cat "$WORK/h2c_go-h2-tls-preempt.health")"
+        # A close is seen whatever its thread cut into: with the hook where a
+        # program is taken off the CPU, the kernel skipped the closes that came
+        # while one was, and the requests open on those stayed in flight.
+        (( $(h2_tls_val go-h2-tls-preempt in_flight) == 0 )) \
+            && ok "go-h2-tls-preempt: no request left in flight once its connection is closed" \
+            || bad "go-h2-tls-preempt: $(h2_tls_val go-h2-tls-preempt in_flight) requests left in flight"
     fi
 fi

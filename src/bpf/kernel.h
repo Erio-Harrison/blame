@@ -138,7 +138,13 @@ struct sock_common {
 	__be16 skc_dport;
 	__u16 skc_num;
 	volatile unsigned char skc_state;
+	unsigned long skc_flags;
 	possible_net_t skc_net;
+};
+
+/* The bits of sock_common.skc_flags, by number. */
+enum sock_flags {
+	SOCK_DEAD,
 };
 
 struct sock {
