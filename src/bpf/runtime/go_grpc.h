@@ -59,7 +59,26 @@ struct transport_key {
 	u32 _pad;
 };
 
-/* grpc-go: server transport -> its connection. */
+/*
+ * grpc-go's client: the request a stream is a call of, by the stream's
+ * address: said by the goroutine that makes the call when it writes a
+ * message of it (up_go_grpcc_write), and kept until the stream is closed
+ * (up_go_grpcc_close), when its id is known whichever goroutine gave it one.
+ */
+struct grpc_call_key {
+	u64 stream;
+	u32 tgid;
+	u32 _pad;
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, 65536);
+	__type(key, struct grpc_call_key);
+	__type(value, u64);
+} GRPC_CALLS SEC(".maps");
+
+/* grpc-go: transport -> its connection (a server's; a client's, once its reader handled a frame). */
 struct {
 	__uint(type, BPF_MAP_TYPE_LRU_HASH);
 	__uint(max_entries, 16384);
@@ -317,7 +336,7 @@ int up_go_execute(struct pt_regs *ctx)
  * header (DataFrame starts with it; MetaHeadersFrame with a pointer to the
  * HeadersFrame that does).
  */
-static __always_inline int go_grpc_client_frame(struct pt_regs *ctx, bool headers)
+static __always_inline int go_grpc_client_frame(struct pt_regs *ctx, bool headers, bool grpc)
 {
 	struct carrier *cr = carrier_of_current(false);
 	struct unit_key reader;
@@ -348,19 +367,117 @@ static __always_inline int go_grpc_client_frame(struct pt_regs *ctx, bool header
 		return 0;
 	}
 	h2c_handle(&reader, p->rd_sk, (u32)user_u64(f + 8) & 0x7fffffff);
+	if (grpc) {
+		/* The transport whose frames this goroutine handles is on the connection it reads. */
+		struct transport_key key = { .addr = go_arg(ctx, 0), .tgid = reader.tgid };
+		struct conn_ref *known = bpf_map_lookup_elem(&GO_TRANSPORTS, &key);
+		u64 sk = p->rd_sk;
+		struct conn *c = bpf_map_lookup_elem(&REQ_CONNS, &sk);
+
+		if (c && key.addr && (!known || known->id != c->ref.id))
+			bpf_map_update_elem(&GO_TRANSPORTS, &key, &c->ref, BPF_ANY);
+	}
 	return 0;
 }
 
 SEC("uprobe")
 int up_go_h2c_data(struct pt_regs *ctx)
 {
-	return go_grpc_client_frame(ctx, false);
+	return go_grpc_client_frame(ctx, false, false);
 }
 
 SEC("uprobe")
 int up_go_h2c_hdr(struct pt_regs *ctx)
 {
-	return go_grpc_client_frame(ctx, true);
+	return go_grpc_client_frame(ctx, true, false);
+}
+
+SEC("uprobe")
+int up_go_grpcc_data(struct pt_regs *ctx)
+{
+	return go_grpc_client_frame(ctx, false, true);
+}
+
+SEC("uprobe")
+int up_go_grpcc_hdr(struct pt_regs *ctx)
+{
+	return go_grpc_client_frame(ctx, true, true);
+}
+
+/*
+ * grpc-go's client writes a message of a call: (*http2Client).write(s
+ * *ClientStream, ...), Write(s *Stream, ...) in older versions, in the
+ * goroutine that makes the call. The stream's HEADERS are written by the
+ * goroutine that writes all of the connection's; whose call the stream is,
+ * is this goroutine's to say.
+ */
+SEC("uprobe")
+int up_go_grpcc_write(struct pt_regs *ctx)
+{
+	struct grpc_call_key key = {};
+	struct proc_cfg *cfg;
+	struct unit_key unit;
+	struct binding *b;
+	u64 goid;
+
+	key.tgid = cur_pid_tgid() >> 32;
+	cfg = bpf_map_lookup_elem(&REQ_PROCS, &key.tgid);
+	if (!cfg || cfg->runtime != RT_GO)
+		return 0;
+	key.stream = go_arg(ctx, 1);
+	goid = go_current_goid(ctx, cfg);
+	if (!key.stream || !goid)
+		return 0;
+	unit = goroutine(key.tgid, goid);
+	b = bpf_map_lookup_elem(&UNIT_BINDING, &unit);
+	if (b && b->req_id)
+		bpf_map_update_elem(&GRPC_CALLS, &key, &b->req_id, BPF_ANY);
+	return 0;
+}
+
+/*
+ * grpc-go's client closes a stream: (*http2Client).closeStream(s, ...), by
+ * the goroutine reading the connection when the answer has ended, or by the
+ * one that made the call when it gives up. The stream has its id by now: it
+ * is the call of the request that wrote its messages, on the connection the
+ * transport's frames are read from (request/http2.h: down_stream_claim).
+ */
+SEC("uprobe")
+int up_go_grpcc_close(struct pt_regs *ctx)
+{
+	struct grpc_call_key key = {};
+	struct transport_key tkey = {};
+	struct conn_ref *ref;
+	struct proc_cfg *cfg;
+	struct conn *c;
+	u64 stream, *found, req_id;
+	u32 sid = 0;
+
+	key.tgid = cur_pid_tgid() >> 32;
+	cfg = bpf_map_lookup_elem(&REQ_PROCS, &key.tgid);
+	if (!cfg || cfg->runtime != RT_GO || cfg->grpc_id_how == GRPC_ID_NONE)
+		return 0;
+	key.stream = go_arg(ctx, 1);
+	found = key.stream ? bpf_map_lookup_elem(&GRPC_CALLS, &key) : NULL;
+	if (!found)
+		return 0;
+	req_id = *found;
+	bpf_map_delete_elem(&GRPC_CALLS, &key);
+	stream = key.stream;
+	if (cfg->grpc_id_how == GRPC_ID_BEHIND_PTR)
+		stream = user_u64(stream);
+	if (!stream)
+		return 0;
+	bpf_probe_read_user(&sid, sizeof(sid), (void *)(stream + cfg->grpc_id_off));
+	if (!sid)
+		return 0;
+	tkey.addr = go_arg(ctx, 0);
+	tkey.tgid = key.tgid;
+	ref = bpf_map_lookup_elem(&GO_TRANSPORTS, &tkey);
+	c = ref ? conn_of(ref) : NULL;
+	if (c)
+		down_stream_claim(c->ref.id, c->h2d_gen, sid, req_id);
+	return 0;
 }
 
 /*

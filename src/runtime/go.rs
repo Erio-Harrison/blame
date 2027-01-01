@@ -51,6 +51,19 @@ const H2_CLIENT_FRAMES: [(&str, &str, &str); 4] = [
         "golang.org/x/net/http2.(*clientConnReadLoop).processHeaders",
     ),
 ];
+/// Where grpc-go's client writes a message of a call, in the goroutine that
+/// makes the call: `write` from 1.69 on, `Write` before; and where it closes
+/// a stream. The stream is the first argument of each after the receiver,
+/// its id read as the server's is (`grpc_stream_id`). Read from the debug
+/// information of a client built with the latest patch release of every
+/// minor version from 1.40 to 1.86, and run under load on 1.40, 1.60, 1.69
+/// and 1.85.
+const GRPC_CLIENT_CLOSE: &str =
+    "google.golang.org/grpc/internal/transport.(*http2Client).closeStream";
+const GRPC_CLIENT_WRITES: [&str; 2] = [
+    "google.golang.org/grpc/internal/transport.(*http2Client).write",
+    "google.golang.org/grpc/internal/transport.(*http2Client).Write",
+];
 /// Where net/http's HTTP/2 client writes a request, in a goroutine that
 /// makes that one call: in its own package, bundled, golang.org/x/net/http2.
 const H2_CLIENT_WRITES: [&str; 3] = [
@@ -666,19 +679,58 @@ fn follow_spawned(elf: &Elf, minor: u32, found: &mut Inspected, plain_cfg: ProcC
                     let names = H2_CLIENT_FRAMES.map(|(_, d, h)| [d, h]).concat();
                     let addrs: [Option<u64>; 8] = go_functions(elf, names.try_into().unwrap());
                     let mut libs: Vec<&str> = Vec::new();
+                    // Whose call a stream of grpc-go's client is: said where
+                    // the stream's id can be read behind its pointer.
+                    let grpc_calls = elf
+                        .section(".go.buildinfo")
+                        .and_then(|buildinfo| grpc_module(&go_modules(buildinfo)))
+                        .filter(|(_, replaced)| !replaced)
+                        .and_then(|(version, _)| grpc_minor(&version))
+                        .and_then(grpc_stream_id)
+                        .zip(
+                            go_functions(elf, GRPC_CLIENT_WRITES)
+                                .into_iter()
+                                .flatten()
+                                .find_map(|addr| go_probe_offset(elf, addr)),
+                        )
+                        .zip(
+                            go_functions(elf, [GRPC_CLIENT_CLOSE])[0]
+                                .and_then(|addr| go_probe_offset(elf, addr)),
+                        );
                     for (i, (lib, _, _)) in H2_CLIENT_FRAMES.iter().enumerate() {
                         if let (Some(data), Some(hdr)) = (
                             addrs[2 * i].and_then(|a| go_probe_offset(elf, a)),
                             addrs[2 * i + 1].and_then(|a| go_probe_offset(elf, a)),
                         ) {
+                            let grpc = *lib == "grpc-go" && grpc_calls.is_some();
                             found.probes.push(Probe {
-                                at: ProbeAt::GoH2ClientData,
+                                at: if grpc {
+                                    ProbeAt::GoGrpcClientData
+                                } else {
+                                    ProbeAt::GoH2ClientData
+                                },
                                 offset: data,
                             });
                             found.probes.push(Probe {
-                                at: ProbeAt::GoH2ClientHeaders,
+                                at: if grpc {
+                                    ProbeAt::GoGrpcClientHeaders
+                                } else {
+                                    ProbeAt::GoH2ClientHeaders
+                                },
                                 offset: hdr,
                             });
+                            if let (true, Some((((how, off), write), close))) = (grpc, grpc_calls) {
+                                found.probes.push(Probe {
+                                    at: ProbeAt::GoGrpcClientWrite,
+                                    offset: write,
+                                });
+                                found.probes.push(Probe {
+                                    at: ProbeAt::GoGrpcClientClose,
+                                    offset: close,
+                                });
+                                found.cfg.grpc_id_how = how;
+                                found.cfg.grpc_id_off = off;
+                            }
                             if !libs.contains(lib) {
                                 libs.push(lib);
                             }

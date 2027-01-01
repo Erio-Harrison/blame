@@ -364,11 +364,16 @@ PY
             return
         fi
         if [[ -n "${H2_OWN_CALLS:-}" ]]; then
-            # Many calls at once on one connection, and CPUs to spare: the
-            # goroutine that writes a call is woken by those of other calls
-            # as the connection's locks pass on, and the call it writes is
-            # its own request's: each request has its one call, as long as
-            # its own backend call took.
+            # Many calls at once on one connection, short ones and long, and
+            # CPUs to spare. net/http: the goroutine that writes a call is
+            # woken by those of other calls as the connection's locks pass
+            # on, and the call it writes is its own request's. grpc-go: one
+            # goroutine writes the headers of every call, and whose each is,
+            # is said by the goroutine that made it. Each request has its
+            # one call, as long as its own backend call took: a short
+            # request given a long one's call has waited longer than its
+            # front's call took, a long one given a short one's less than
+            # its backend did.
             (( $(val n) > 500 && $(val once) * 1000 >= $(val n) * 999 && $(val wait_ok) * 100 >= $(val n) * 99 )) \
                 && ok "$name: each request's call is its own ($(val once) of $(val n) one call, $(val wait_ok) within the backend's and the front's times)" \
                 || bad "$name: $(val once) of $(val n) requests with one call timed, $(val wait_ok) within the backend's and the front's times"
@@ -390,24 +395,17 @@ PY
             && ok "$name: no request starts before the client could send it" \
             || bad "$name: $(val early) of $(val n) requests started before the answer before them on their connection"
         # The backend's connection speaks HTTP/2: its writes and reads are
-        # frames of many streams, and a call is a stream. net/http's are
-        # timed, each its request's one call: from the write of its headers
-        # to the end of its answer, no less than the backend took and no
-        # more than the front's call. Where whose call a stream is is not
-        # known (grpc-go), none is timed.
-        if [[ $lib == net/http ]]; then
-            (( $(val n) > 500 && $(val once) * 1000 >= $(val n) * 999 && $(val wait_ok) * 100 >= $(val n) * 99 )) \
-                && ok "$name: each request's call on the HTTP/2 connection is timed, as long as it took ($(val once) of $(val n) one call, $(val wait_ok) within the backend's and the front's times)" \
-                || bad "$name: $(val once) of $(val n) requests with one call timed on the HTTP/2 connection, $(val wait_ok) within the backend's and the front's times"
-            if (( $(val first_n) > 0 )); then
-                (( $(val first_n) > 500 && $(val first_ok) * 100 >= $(val first_n) * 99 )) \
-                    && ok "$name: the first of its answer is when the backend's headers came ($(val first_ok) of $(val first_n))" \
-                    || bad "$name: first of the answer: $(val first_ok) of $(val first_n) between the backend's headers sent and the front having them"
-            fi
-        else
-            (( $(val n) > 500 && $(val timed) == 0 )) \
-                && ok "$name: no write on the HTTP/2 connection is timed as a call and its answer" \
-                || bad "$name: $(val timed) of $(val n) requests have downstream calls timed on an HTTP/2 connection"
+        # frames of many streams, and a call is a stream, timed as its
+        # request's one call: from the write of its headers to the end of
+        # its answer, no less than the backend took and no more than the
+        # front's call.
+        (( $(val n) > 500 && $(val once) * 1000 >= $(val n) * 999 && $(val wait_ok) * 100 >= $(val n) * 99 )) \
+            && ok "$name: each request's call on the HTTP/2 connection is timed, as long as it took ($(val once) of $(val n) one call, $(val wait_ok) within the backend's and the front's times)" \
+            || bad "$name: $(val once) of $(val n) requests with one call timed on the HTTP/2 connection, $(val wait_ok) within the backend's and the front's times"
+        if (( $(val first_n) > 0 )); then
+            (( $(val first_n) > 500 && $(val first_ok) * 100 >= $(val first_n) * 99 )) \
+                && ok "$name: the first of its answer is when the backend's headers came ($(val first_ok) of $(val first_n))" \
+                || bad "$name: first of the answer: $(val first_ok) of $(val first_n) between the backend's headers sent and the front having them"
         fi
         # The connection followed from its preface, every read of it walked
         # to its end, every frame the client handled placed (a handful at
@@ -435,7 +433,8 @@ PY
         && GOTOOLCHAIN=local "$PK_GO" build -o "$WORK/h2_grpc_back" ./server) 2>"$WORK/h2_build.log"; then
         h2_case h2-grpc grpc grpc-go 1 16 "/c?cpu=300&d=500" 93 -- "$WORK/h2_grpc_back"
         h2_case h2-http http net/http 1 16 "/c?cpu=300&d=500" 93 -- "$WORK/h2_front" back
-        H2_OWN_CALLS=1 h2_case h2-http-own-calls http net/http 4 64 "/c?d=1000" "" -- "$WORK/h2_front" back
+        H2_OWN_CALLS=1 h2_case h2-http-own-calls http net/http 4 64 "/c?d=300,/c?d=3000" "" -- "$WORK/h2_front" back
+        H2_OWN_CALLS=1 h2_case h2-grpc-own-calls grpc grpc-go 4 64 "/c?d=300,/c?d=3000" "" -- "$WORK/h2_grpc_back"
         H2_BUSY_ATTACH=1 h2_case h2-grpc-busy-attach grpc grpc-go 1 16 "/c?cpu=300&d=500" "" -- "$WORK/h2_grpc_back"
         # One request at a time: every write on the backend's connection
         # is one request's, and the reads after it look like its answer.

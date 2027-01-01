@@ -91,6 +91,10 @@ fn attach_probes(skel: &Skel, opt: &Opt, pid: u32, probes: &[Probe]) -> Result<V
             ProbeAt::GoH2ClientData => at(&progs.up_go_h2c_data, false)?,
             ProbeAt::GoH2ClientHeaders => at(&progs.up_go_h2c_hdr, false)?,
             ProbeAt::GoH2ClientWrite => at(&progs.up_go_h2c_write, false)?,
+            ProbeAt::GoGrpcClientData => at(&progs.up_go_grpcc_data, false)?,
+            ProbeAt::GoGrpcClientHeaders => at(&progs.up_go_grpcc_hdr, false)?,
+            ProbeAt::GoGrpcClientWrite => at(&progs.up_go_grpcc_write, false)?,
+            ProbeAt::GoGrpcClientClose => at(&progs.up_go_grpcc_close, false)?,
             ProbeAt::GoExit => at(&progs.up_go_exit, false)?,
             ProbeAt::GoSpawn => {
                 at(&progs.up_go_newproc, false)?;

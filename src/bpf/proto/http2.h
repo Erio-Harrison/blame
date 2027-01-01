@@ -42,8 +42,8 @@
 #define H2_BATCH 128
 /* Rounds per call: enough for an event at every step. */
 #define H2_ROUNDS (H2_STEPS / H2_BATCH)
-/* Frames a call must chain through to get an unknown connection in step. */
-#define H2_CHAIN 16
+/* Frames a call may chain through, at most, to get an unknown connection in step. */
+#define H2_CHAIN 256
 /* The largest frame a peer may send without negotiating a larger one. */
 #define H2_FRAME_MAX 16384
 
@@ -90,13 +90,15 @@ struct down_stream_key {
 };
 
 struct down_stream {
-	/* The request that made the call. */
+	/* The request that made the call (0: not known yet). */
 	u64 owner;
 	/* The write of its HEADERS began at. */
 	u64 open_ns;
 	/* The first and the latest frame of its answer read so far had arrived by (0: none read). */
 	u64 first_ns;
 	u64 last_ns;
+	/* The read that took the end of its answer returned at (0: not ended): kept until its request is known. */
+	u64 end_ns;
 };
 
 /* One direction of a connection, kept between calls. */

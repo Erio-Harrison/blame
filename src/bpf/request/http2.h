@@ -544,6 +544,41 @@ static __always_inline int down_h2(struct conn *c, bool rx, struct call_data *d)
 	return 0;
 }
 
+/* The call `s` was, over at `end`, is its request's: counted and timed (as down_charge does an HTTP/1 call). */
+static __always_inline void down_stream_charge(const struct down_stream *s, u64 end)
+{
+	struct req_state *req = bpf_map_lookup_elem(&REQ_TABLE, &s->owner);
+
+	if (!req)
+		return;
+	__sync_fetch_and_add(&req->down_calls, 1);
+	__sync_fetch_and_add(&req->down_wait_ns, end - s->open_ns);
+	__sync_fetch_and_add(&req->down_service_ns, s->first_ns - s->open_ns);
+	__sync_fetch_and_add(&req->down_transfer_ns, s->last_ns - s->first_ns);
+}
+
+/*
+ * The stream `sid` of the downstream connection `conn` (conn.ref.id, at its
+ * h2d_gen `gen`) is a call of the request `req_id`, as the library that made
+ * it says. Said after its answer ended, the call is counted now.
+ */
+static __noinline int down_stream_claim(u64 conn, u32 gen, u32 sid, u64 req_id)
+{
+	struct down_stream_key key = { .conn = conn, .sid = sid, .gen = gen };
+	struct down_stream *s = bpf_map_lookup_elem(&DOWN_STREAMS, &key);
+	struct down_stream was;
+
+	if (!s || s->owner || !req_id)
+		return 0;
+	s->owner = req_id;
+	if (!s->end_ns)
+		return 0;
+	was = *s;
+	bpf_map_delete_elem(&DOWN_STREAMS, &key);
+	down_stream_charge(&was, was.end_ns);
+	return 0;
+}
+
 /*
  * The i-th event of the batch in `x`, on a downstream connection: a stream
  * this process opened is a call, kept from the write of its HEADERS, and its
@@ -551,12 +586,13 @@ static __always_inline int down_h2(struct conn *c, bool rx, struct call_data *d)
  * down_charge): the wait from that write to the read that took the end, the
  * first of its answer there at the arrival before the read that took its
  * first frame, the rest by the arrival before the read that took its last.
- * One reset with none of its answer read is no call.
+ * Whose call it is may be said later than its HEADERS were written, by the
+ * library that made it (down_stream_claim): one that ended first is kept
+ * until then. One reset with none of its answer read is no call.
  */
 static __noinline int h2d_event(struct h2_run *x, u32 i)
 {
 	struct down_stream *s;
-	struct req_state *req;
 	u32 kind;
 
 	if (!x || i >= H2_BATCH)
@@ -566,17 +602,16 @@ static __noinline int h2d_event(struct h2_run *x, u32 i)
 	x->dkey.gen = x->gen;
 	kind = x->ev[i].kind;
 	if (kind == H2_EV_OPEN) {
-		if (!x->owner)
-			return 0;
 		x->dval.owner = x->owner;
 		x->dval.open_ns = x->start;
 		x->dval.first_ns = 0;
 		x->dval.last_ns = 0;
+		x->dval.end_ns = 0;
 		bpf_map_update_elem(&DOWN_STREAMS, &x->dkey, &x->dval, BPF_ANY);
 		return 0;
 	}
 	s = bpf_map_lookup_elem(&DOWN_STREAMS, &x->dkey);
-	if (!s)
+	if (!s || s->end_ns)
 		return 0;
 	/* Read: a frame of its answer. */
 	if (x->is_tx) {
@@ -589,17 +624,14 @@ static __noinline int h2d_event(struct h2_run *x, u32 i)
 	}
 	if (kind == H2_EV_HEAD || kind == H2_EV_DATA)
 		return 0;
+	if (s->first_ns && x->now > s->open_ns && !s->owner) {
+		s->end_ns = x->now;
+		return 0;
+	}
 	x->dval = *s;
 	bpf_map_delete_elem(&DOWN_STREAMS, &x->dkey);
-	if (!x->dval.first_ns || x->now <= x->dval.open_ns)
-		return 0;
-	req = bpf_map_lookup_elem(&REQ_TABLE, &x->dval.owner);
-	if (!req)
-		return 0;
-	__sync_fetch_and_add(&req->down_calls, 1);
-	__sync_fetch_and_add(&req->down_wait_ns, x->now - x->dval.open_ns);
-	__sync_fetch_and_add(&req->down_service_ns, x->dval.first_ns - x->dval.open_ns);
-	__sync_fetch_and_add(&req->down_transfer_ns, x->dval.last_ns - x->dval.first_ns);
+	if (x->dval.first_ns && x->now > x->dval.open_ns)
+		down_stream_charge(&x->dval, x->now);
 	return 0;
 }
 
@@ -632,7 +664,8 @@ static long h2d_round(u32 i, void *ctx)
  * (what is written here is the client's). `sk_rx`: the socket, and in its
  * lowest bit whether this is a read. `start`: when a write began. The
  * streams it opens are calls of the request its unit is known to make
- * them for; of no request where that is not known.
+ * them for; where that is not known, of the one their library names later
+ * (down_stream_claim), or of none.
  */
 __noinline int h2d_call(struct conn *c, struct carrier *cr, struct call_data *d, u64 sk_rx,
 			u64 start)
