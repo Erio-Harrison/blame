@@ -723,7 +723,8 @@ pub enum Counter {
     /// with no kernel event in between; it is charged to no request.
     UnitCpuUnseenNs = 22,
     /// An HTTP/2 connection's frames could no longer be followed; its open
-    /// streams are dropped (counted as aborted).
+    /// streams are dropped (counted as aborted), and on a connection the
+    /// process called out on, the calls in flight are not timed.
     ReqH2Lost = 23,
     /// The stream table is full; the stream is not tracked.
     ReqStreamInsertFailed = 24,

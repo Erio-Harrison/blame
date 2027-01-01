@@ -354,10 +354,11 @@ PY
         if [[ -n "$busy" ]]; then
             # The connection was in use while blame attached: the frames
             # handled before its reads were seen are not counted as frames
-            # whose arrival was lost.
+            # whose arrival was lost (those of the reads under way when the
+            # last program went on still are: a few dozen).
             local late_unplaced
             late_unplaced=$(kernel_counter "$WORK/h_$name.log" h2c_unplaced)
-            isnum "$late_unplaced" && (( $(val n) > 500 && late_unplaced * 100 <= $(val n) )) \
+            isnum "$late_unplaced" && (( $(val n) > 500 && late_unplaced * 20 <= $(val n) )) \
                 && ok "$name: frames handled while blame attached are not counted as lost (h2c_unplaced=$late_unplaced of $(val n) requests)" \
                 || bad "$name: h2c_unplaced=${late_unplaced:-none} of $(val n) requests, the connection in use while blame attached"
             return
@@ -366,10 +367,11 @@ PY
             # Many calls at once on one connection, and CPUs to spare: the
             # goroutine that writes a call is woken by those of other calls
             # as the connection's locks pass on, and the call it writes is
-            # its own request's. Each request waited for its own answer.
-            (( $(val n) > 500 && $(val down_low) * 20 <= $(val n) )) \
-                && ok "$name: each request's wait for the backend is its own call's ($(val down_low) of $(val n) told under half of what the backend took)" \
-                || bad "$name: $(val down_low) of $(val n) requests told to have waited for the backend under half of what it took"
+            # its own request's: each request has its one call, as long as
+            # its own backend call took.
+            (( $(val n) > 500 && $(val once) * 1000 >= $(val n) * 999 && $(val wait_ok) * 100 >= $(val n) * 99 )) \
+                && ok "$name: each request's call is its own ($(val once) of $(val n) one call, $(val wait_ok) within the backend's and the front's times)" \
+                || bad "$name: $(val once) of $(val n) requests with one call timed, $(val wait_ok) within the backend's and the front's times"
             return
         fi
         # Every call the front made is a request blame reported, by its trace id.
@@ -388,10 +390,25 @@ PY
             && ok "$name: no request starts before the client could send it" \
             || bad "$name: $(val early) of $(val n) requests started before the answer before them on their connection"
         # The backend's connection speaks HTTP/2: its writes and reads are
-        # frames of many streams, and none of them is timed as a call.
-        (( $(val n) > 500 && $(val timed) == 0 )) \
-            && ok "$name: no write on the HTTP/2 connection is timed as a call and its answer" \
-            || bad "$name: $(val timed) of $(val n) requests have downstream calls timed on an HTTP/2 connection"
+        # frames of many streams, and a call is a stream. net/http's are
+        # timed, each its request's one call: from the write of its headers
+        # to the end of its answer, no less than the backend took and no
+        # more than the front's call. Where whose call a stream is is not
+        # known (grpc-go), none is timed.
+        if [[ $lib == net/http ]]; then
+            (( $(val n) > 500 && $(val once) * 1000 >= $(val n) * 999 && $(val wait_ok) * 100 >= $(val n) * 99 )) \
+                && ok "$name: each request's call on the HTTP/2 connection is timed, as long as it took ($(val once) of $(val n) one call, $(val wait_ok) within the backend's and the front's times)" \
+                || bad "$name: $(val once) of $(val n) requests with one call timed on the HTTP/2 connection, $(val wait_ok) within the backend's and the front's times"
+            if (( $(val first_n) > 0 )); then
+                (( $(val first_n) > 500 && $(val first_ok) * 100 >= $(val first_n) * 99 )) \
+                    && ok "$name: the first of its answer is when the backend's headers came ($(val first_ok) of $(val first_n))" \
+                    || bad "$name: first of the answer: $(val first_ok) of $(val first_n) between the backend's headers sent and the front having them"
+            fi
+        else
+            (( $(val n) > 500 && $(val timed) == 0 )) \
+                && ok "$name: no write on the HTTP/2 connection is timed as a call and its answer" \
+                || bad "$name: $(val timed) of $(val n) requests have downstream calls timed on an HTTP/2 connection"
+        fi
         # The connection followed from its preface, every read of it walked
         # to its end, every frame the client handled placed (a handful at
         # most). Counters that are not printed fail: they are not zero.

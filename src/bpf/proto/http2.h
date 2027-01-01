@@ -80,6 +80,25 @@ struct h2_event {
 	u32 kind;
 };
 
+/* A stream this process opened on a downstream connection, and what is kept of it (request/maps.h: DOWN_STREAMS). */
+struct down_stream_key {
+	/* conn.ref.id */
+	u64 conn;
+	u32 sid;
+	/* conn.h2d_gen */
+	u32 gen;
+};
+
+struct down_stream {
+	/* The request that made the call. */
+	u64 owner;
+	/* The write of its HEADERS began at. */
+	u64 open_ns;
+	/* The first and the latest frame of its answer read so far had arrived by (0: none read). */
+	u64 first_ns;
+	u64 last_ns;
+};
+
 /* One direction of a connection, kept between calls. */
 struct h2_dir {
 	/* In step with the frames. */
@@ -166,7 +185,9 @@ struct h2_run {
 	u8 exported;
 	/* The call got the direction in step by what its bytes look like (H2H_PICKED_UP). */
 	u8 picked;
-	u8 _pad[2];
+	/* Header blocks are passed over, not sent to the agent. */
+	u8 quiet;
+	u8 _pad;
 	/* The connection (conn.ref.id), for the header events. */
 	u64 conn;
 	u64 cgroup_id;
@@ -182,6 +203,21 @@ struct h2_run {
 	u64 sk;
 	u64 now;
 	u64 ready;
+	/*
+	 * A downstream connection's call (request/http2.h: h2d_call): the
+	 * request a stream it opens is a call of (0: not known), when the
+	 * write began, by when what a read took had arrived, and the
+	 * connection's h2d_gen.
+	 */
+	u64 owner;
+	u64 start;
+	u64 arrived;
+	u32 gen;
+	/* The stream an event is of and what is kept of it, while it is acted on: not on the stack. */
+	struct down_stream_key dkey;
+	struct down_stream dval;
+	/* Where the bytes of a frame header are read to: not on the stack. */
+	u8 part[16];
 	struct h2_event ev[H2_BATCH];
 	/* A header event being put together. */
 	struct h2_headers_event hev;
@@ -354,17 +390,14 @@ static long h2_step(u32 i, void *ctx)
 {
 	struct h2_run *x = *(struct h2_run **)ctx;
 	struct h2_dir *h;
-	/*
-	 * Cleared: a read into the stack of a length that may be 0 is checked as a
-	 * read of what is there on kernels before 6.2 (refused if uninitialised).
-	 */
-	u8 part[16] = {};
+	u8 *part;
 	u64 avail;
 	u32 k;
 
 	if (!x || !x->left || x->lost || x->nev >= H2_BATCH)
 		return 1;
 	h = &x->h;
+	part = x->part;
 	if (x->so >= x->seg_len) {
 		struct iovec v;
 
@@ -410,7 +443,7 @@ static long h2_step(u32 i, void *ctx)
 	if (h->skip) {
 		u64 pass = h->skip < avail ? h->skip : avail;
 
-		if (h->hb) {
+		if (h->hb && !x->quiet) {
 			if (pass > H2_HDR_CHUNK)
 				pass = H2_HDR_CHUNK;
 			h2_export(x, pass);
@@ -455,7 +488,7 @@ static long h2_step(u32 i, void *ctx)
 	 * where each block starts and ends (src/proto/h2meta.rs).
 	 */
 	if (!h->skip) {
-		if (h->hb && !x->lost)
+		if (h->hb && !x->lost && !x->quiet)
 			h2_export(x, 0);
 		h2_frame_done(x);
 	}

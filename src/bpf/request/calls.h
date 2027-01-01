@@ -104,8 +104,11 @@ static __always_inline void on_down_data(struct sock *sk, struct conn *c, struct
 		c->raw_end = d->nseg == 1 && d->base[0] ? d->base[0] + d->len[0] : 0;
 		c->raw_seq = BPF_CORE_READ((struct tcp_sock *)sk, copied_seq);
 	}
-	if (clear && c->proto != PROTO_HTTP2)
+	/* Each direction gets in step on its own, and its frames are passed from the call that got it there. */
+	if (clear && (c->proto != PROTO_HTTP2 || !(rx ? c->h2tx.synced : c->h2rx.synced)))
 		down_h2(c, rx, d);
+	if (clear && c->proto == PROTO_HTTP2)
+		h2d_call(c, cr, d, (u64)sk | rx, start);
 	if (rx)
 		on_down_read(c, cr, now, sock, clear);
 	else

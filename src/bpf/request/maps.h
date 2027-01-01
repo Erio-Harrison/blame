@@ -272,6 +272,12 @@ struct conn {
 	/* HTTP/2: the highest stream ever opened. */
 	u32 h2_seen_sid;
 	/*
+	 * Downstream socket speaking HTTP/2: how often its frames could no
+	 * longer be followed. The calls kept from before are of no stream
+	 * seen since (DOWN_STREAMS).
+	 */
+	u32 h2d_gen;
+	/*
 	 * TLS taken apart by Go's crypto/tls (tls/go_tls.h): where the latest
 	 * read of the socket ended, in memory (0: not known) and in the byte
 	 * stream, and where in the byte stream the record last taken apart
@@ -847,6 +853,20 @@ struct {
 	__type(key, u64);
 	__type(value, struct req_state);
 } REQ_TABLE SEC(".maps");
+
+/*
+ * A call on a downstream connection that speaks HTTP/2: a stream this
+ * process opened there, kept from the write of its HEADERS to the end of its
+ * answer. Many are out on one connection at once, so they are not kept with
+ * it. One whose connection closed or lost its frames first stays until the
+ * map needs its place.
+ */
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, 65536);
+	__type(key, struct down_stream_key);
+	__type(value, struct down_stream);
+} DOWN_STREAMS SEC(".maps");
 
 /*
  * HTTP/2 streams in flight -> request id. One connection carries many, so

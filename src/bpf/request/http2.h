@@ -221,6 +221,7 @@ static __always_inline void h2_run_begin(struct h2_run *x, const struct h2_dir *
 	x->picked = picked;
 	x->opened = 0;
 	x->exported = 0;
+	x->quiet = 0;
 }
 
 /* What a call's rounds work on. */
@@ -517,6 +518,20 @@ static __always_inline int down_h2(struct conn *c, bool rx, struct call_data *d)
 	/* h2rx: the direction the client's side speaks, which is written here. */
 	struct h2_dir *dir = rx ? &c->h2tx : &c->h2rx;
 
+	/*
+	 * What the server sends, read from its first byte on a connection
+	 * whose preface was written: frames from there, wherever the reads
+	 * cut them.
+	 */
+	if (rx && c->proto == PROTO_HTTP2 && c->fresh && !dir->missed && d->total) {
+		u32 hseq = dir->hseq;
+
+		__builtin_memset(dir, 0, sizeof(*dir));
+		dir->synced = 1;
+		dir->hseq = hseq;
+		dir->begun = 1;
+		return 1;
+	}
 	if (h2_sync(dir, !rx, c->fresh, d)) {
 		c->proto = PROTO_HTTP2;
 		/* What a write before opened is no call. */
@@ -526,6 +541,150 @@ static __always_inline int down_h2(struct conn *c, bool rx, struct call_data *d)
 	}
 	if (d->total)
 		dir->missed = 1;
+	return 0;
+}
+
+/*
+ * The i-th event of the batch in `x`, on a downstream connection: a stream
+ * this process opened is a call, kept from the write of its HEADERS, and its
+ * request's once its answer has ended (as an HTTP/1 call is, request/http1.h:
+ * down_charge): the wait from that write to the read that took the end, the
+ * first of its answer there at the arrival before the read that took its
+ * first frame, the rest by the arrival before the read that took its last.
+ * One reset with none of its answer read is no call.
+ */
+static __noinline int h2d_event(struct h2_run *x, u32 i)
+{
+	struct down_stream *s;
+	struct req_state *req;
+	u32 kind;
+
+	if (!x || i >= H2_BATCH)
+		return 0;
+	x->dkey.conn = x->conn;
+	x->dkey.sid = x->ev[i].sid;
+	x->dkey.gen = x->gen;
+	kind = x->ev[i].kind;
+	if (kind == H2_EV_OPEN) {
+		if (!x->owner)
+			return 0;
+		x->dval.owner = x->owner;
+		x->dval.open_ns = x->start;
+		x->dval.first_ns = 0;
+		x->dval.last_ns = 0;
+		bpf_map_update_elem(&DOWN_STREAMS, &x->dkey, &x->dval, BPF_ANY);
+		return 0;
+	}
+	s = bpf_map_lookup_elem(&DOWN_STREAMS, &x->dkey);
+	if (!s)
+		return 0;
+	/* Read: a frame of its answer. */
+	if (x->is_tx) {
+		u64 at = x->arrived > s->open_ns ? x->arrived : x->now;
+
+		if (!s->first_ns)
+			s->first_ns = at;
+		if (at > s->last_ns)
+			s->last_ns = at;
+	}
+	if (kind == H2_EV_HEAD || kind == H2_EV_DATA)
+		return 0;
+	x->dval = *s;
+	bpf_map_delete_elem(&DOWN_STREAMS, &x->dkey);
+	if (!x->dval.first_ns || x->now <= x->dval.open_ns)
+		return 0;
+	req = bpf_map_lookup_elem(&REQ_TABLE, &x->dval.owner);
+	if (!req)
+		return 0;
+	__sync_fetch_and_add(&req->down_calls, 1);
+	__sync_fetch_and_add(&req->down_wait_ns, x->now - x->dval.open_ns);
+	__sync_fetch_and_add(&req->down_service_ns, x->dval.first_ns - x->dval.open_ns);
+	__sync_fetch_and_add(&req->down_transfer_ns, x->dval.last_ns - x->dval.first_ns);
+	return 0;
+}
+
+/* bpf_loop callback, one round of a downstream connection's call (as h2_round). */
+static long h2d_round(u32 i, void *ctx)
+{
+	struct h2_run **xp = ctx;
+	struct h2_run *x = *xp;
+	long done;
+
+	if (!x || x->steps >= H2_STEPS)
+		return 1;
+	done = bpf_loop(H2_STEPS - x->steps, h2_step, ctx, 0);
+	if (done > 0)
+		x->steps += done;
+	if (x->lost)
+		return 1;
+	for (u32 k = 0; k < H2_BATCH; k++) {
+		if (k >= x->nev)
+			break;
+		h2d_event(x, k);
+	}
+	x->nev = 0;
+	return !x->left;
+}
+
+/*
+ * A call on the downstream connection `c`, which speaks HTTP/2, in a
+ * direction that is in step: its frames, with the sides the other way round
+ * (what is written here is the client's). `sk_rx`: the socket, and in its
+ * lowest bit whether this is a read. `start`: when a write began. The
+ * streams it opens are calls of the request its unit is known to make
+ * them for; of no request where that is not known.
+ */
+__noinline int h2d_call(struct conn *c, struct carrier *cr, struct call_data *d, u64 sk_rx,
+			u64 start)
+{
+	struct h2_dir *dir;
+	struct h2_run *x;
+	bool rx;
+	u32 slot;
+
+	if (!c || !cr || !d)
+		return 0;
+	rx = sk_rx & 1;
+	dir = rx ? &c->h2tx : &c->h2rx;
+	if (!dir->synced)
+		return 0;
+	slot = scratch_of(cr);
+	x = bpf_map_lookup_elem(&REQ_SCRATCH_H2, &slot);
+	if (!x)
+		return 0;
+	h2_run_begin(x, dir, d, c->h2_max_sid, !rx, false, false);
+	x->quiet = 1;
+	x->conn = c->ref.id;
+	x->gen = c->h2d_gen;
+	x->sk = sk_rx & ~1ULL;
+	x->now = bpf_ktime_get_boot_ns();
+	x->start = start;
+	x->arrived = c->rx_ns && c->rx_ns < x->now ? c->rx_ns : x->now;
+	x->owner = 0;
+	if (!rx && unit_moves(&cr->unit)) {
+		struct unit_path *p = bpf_map_lookup_elem(&UNIT_PATH, &cr->unit);
+
+		/* A unit that writes its own request's call and no other. */
+		if (p && p->own_call)
+			x->owner = cr->req_id;
+	}
+	bpf_loop(H2_ROUNDS, h2d_round, &x, 0);
+	x = bpf_map_lookup_elem(&REQ_SCRATCH_H2, &slot);
+	if (!x)
+		return 0;
+	/* Out of steps with data left, or frames that make no sense. */
+	if (x->left || x->lost) {
+		bump(REQ_H2_LOST);
+		c->h2rx.synced = 0;
+		c->h2tx.synced = 0;
+		c->h2_max_sid = 0;
+		c->h2d_gen++;
+		/* Neither direction is followed from its first byte any more. */
+		c->fresh = 0;
+		return 0;
+	}
+	*dir = x->h;
+	c->h2_max_sid = x->max_sid;
 	return 0;
 }
 
