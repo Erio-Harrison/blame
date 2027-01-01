@@ -9,9 +9,9 @@
 
 use std::path::Path;
 
-use crate::runtime::{
-    elf::Elf,
-    omp::{Mapping, mappings},
+use crate::{
+    procfs::{Mapping, mappings},
+    runtime::elf::Elf,
 };
 
 /// A function of libssl the kernel side probes.
@@ -148,7 +148,7 @@ pub fn libssls(proc: &Path, pid: u32) -> Vec<Result<Libssl, String>> {
     };
     libssls_in(
         &maps,
-        |mapping| crate::runtime::omp::mapped_file(proc, pid, mapping),
+        |mapping| crate::procfs::mapped_file(proc, pid, mapping),
         |file| std::fs::read(file).ok(),
     )
 }

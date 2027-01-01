@@ -13,14 +13,12 @@
 #   [5] the probes of a process that is gone are taken off
 #   [6] a process named by --pid is followed after its main thread has ended
 #   [7] the agent ends quietly when what reads its output has gone
-#   [8] OpenMP: a libgomp replaced under the running server, and a second
-#       copy in the same process, are followed
-#   [9] a process that ends while its TLS probes go on does not leave its
+#   [8] a process that ends while its TLS probes go on does not leave its
 #       libssl taken for probed
-#  [10] header tables of connections joined late are held to their size
-#  [11] grpc-go: a handler that starts or ends after its connection was
+#   [9] header tables of connections joined late are held to their size
+#  [10] grpc-go: a handler that starts or ends after its connection was
 #       closed is not taken for one of the next connection at that address
-#  [12] what the kernel spends reclaiming memory for a request is said to be
+#  [11] what the kernel spends reclaiming memory for a request is said to be
 #       that, out of its time on a CPU
 #
 # Usage: lifetime_acceptance.sh [path-to-blame-binary]
@@ -109,10 +107,7 @@ get() { curl -s -o /dev/null --max-time 5 "http://127.0.0.1:$1"; }
 want() { [[ -z "${ONLY:-}" || " $ONLY " == *" $1 "* ]]; }
 isnum() { [[ $1 =~ ^[0-9]+$ ]]; }
 
-cc -O2 -Wall -pthread -fopenmp -o "$WORK/http_truth" "$TOOLS/http_truth.c" 2>/dev/null && HAVE_OMP=1 || {
-    HAVE_OMP=
-    cc -O2 -Wall -pthread -o "$WORK/http_truth" "$TOOLS/http_truth.c" || exit 1
-}
+cc -O2 -Wall -pthread -o "$WORK/http_truth" "$TOOLS/http_truth.c" || exit 1
 GO_CMD="${GO:-$(command -v go || true)}"
 TT_TARGET="$(dirname "$(dirname "$BIN")")/tokio_truth"
 tt_build() { cargo build --release --quiet "$@" --manifest-path "$TOOLS/tokio_truth/Cargo.toml" --target-dir "$TT_TARGET"; }
@@ -418,73 +413,10 @@ status=$(cat "$WORK/pipe.status")
     || bad "status $status; $(grep -m1 panicked "$WORK/pipe.err" | cut -c1-120)"
 }
 
-# --- [8] OpenMP runtimes ---------------------------------------------------------------
+# --- [8] a process that ends while its TLS probes go on ------------------------------
 want 8 && {
 echo
-echo "[8] OpenMP: a libgomp replaced under the server, and two in one process"
-LIBGOMP=$(ldconfig -p 2>/dev/null | awk '/libgomp\.so\.1 /{print $NF; exit}')
-if [[ -z "$HAVE_OMP" || -z "$LIBGOMP" ]]; then
-    skip "no OpenMP to build with"
-else
-    # helpers NAME LOG: requests in LOG that had three helpers, and all of them.
-    omp_helped() { grep '^req ' "$1" | grep -c ' helpers=3 '; }
-    # A package upgrade puts a new file under the library's name; the server
-    # goes on with the one it mapped.
-    mkdir -p "$WORK/gomp"
-    cp "$LIBGOMP" "$WORK/gomp/libgomp.so.1"
-    LD_LIBRARY_PATH="$WORK/gomp" spawn "$WORK/http_truth" tpc "$PORT" /dev/null
-    server=${_TRACKED[-1]}
-    sleep 0.5
-    cp "$LIBGOMP" "$WORK/gomp/new" && mv "$WORK/gomp/new" "$WORK/gomp/libgomp.so.1"
-    if ! grep -q 'gomp/libgomp.so.1 (deleted)' "/proc/$server/maps"; then
-        bad "replaced: the server does not run on the copy that was replaced"
-    else
-        start_agent "$WORK/omp_replaced.log" --kv --pid "$server" && {
-            # The first region's function gets its probes at the next round.
-            for _ in $(seq 8); do get "$PORT/n?omp=4&ocpu=3000"; sleep 0.4; done
-            stop_agent
-            helped=$(omp_helped "$WORK/omp_replaced.log")
-            (( helped >= 6 )) \
-                && ok "replaced: the team's threads are followed ($helped of 8 requests)" \
-                || bad "replaced: $helped of 8 requests with their three helpers"
-        }
-    fi
-    stop_servers
-
-    cp "$LIBGOMP" "$WORK/gomp/libgomp.so.1"
-    if ! cc -O2 -Wall -fopenmp -shared -fPIC -DWORK_ONLY -Wl,-rpath,"$WORK/gomp" \
-            -o "$WORK/omp_work.so" "$TOOLS/omp_two.c" \
-        || ! cc -O2 -Wall -pthread -fopenmp -o "$WORK/omp_two" "$TOOLS/omp_two.c"; then
-        bad "omp_two did not build"
-    else
-        spawn "$WORK/omp_two" "$PORT" "$WORK/omp_work.so"
-        server=${_TRACKED[-1]}
-        sleep 0.5
-        copies=$(grep libgomp "/proc/$server/maps" | awk '{print $6}' | sort -u | wc -l)
-        if (( copies != 2 )); then
-            bad "two copies: the server maps $copies libgomp files"
-        else
-            start_agent "$WORK/omp_two.log" --kv --pid "$server" && {
-                for path in a b; do
-                    for _ in $(seq 6); do get "$PORT/$path"; sleep 0.4; done
-                done
-                stop_agent
-                a=$(grep 'line="GET /a"' "$WORK/omp_two.log" | grep -c ' helpers=3 ')
-                b=$(grep 'line="GET /b"' "$WORK/omp_two.log" | grep -c ' helpers=3 ')
-                (( a >= 4 && b >= 4 )) \
-                    && ok "two copies: the teams of both are followed ($a and $b of 6 requests)" \
-                    || bad "two copies: requests with their helpers: $a of 6 through one, $b of 6 through the other"
-            }
-        fi
-        stop_servers
-    fi
-fi
-}
-
-# --- [9] a process that ends while its TLS probes go on ------------------------------
-want 9 && {
-echo
-echo "[9] TLS: a process ends between its libssl probes and the rest (--tls)"
+echo "[8] TLS: a process ends between its libssl probes and the rest (--tls)"
 # A process with OpenSSL and rustls gets the probes on its libssl file first
 # (they serve every process that maps the file), then those in its own
 # binary. The agent is stopped between the two, the process killed, and the
@@ -560,10 +492,10 @@ else
 fi
 }
 
-# --- [10] header tables joined late --------------------------------------------------
-want 10 && {
+# --- [9] header tables joined late --------------------------------------------------
+want 9 && {
 echo
-echo "[10] HTTP/2 connections open before the agent, with large headers told to be kept"
+echo "[9] HTTP/2 connections open before the agent, with large headers told to be kept"
 # A header table joined late is kept by guess: by what the largest table
 # could hold, not by a number of entries of any size.
 spawn python3 "$WORKLOADS/h2_short.py" server "$PORT"
@@ -588,10 +520,10 @@ ABOVE=60000 start_agent "$WORK/headers.log" --kv --pid "$server" && {
 stop_servers
 }
 
-# --- [11] handlers that outlive their connection -----------------------------------
-want 11 && {
+# --- [10] handlers that outlive their connection -----------------------------------
+want 10 && {
 echo
-echo "[11] grpc-go: connections closed while their handlers still run"
+echo "[10] grpc-go: connections closed while their handlers still run"
 # grpc-go hands a stream it has read to its handler after the connection was
 # closed, and the handler answers. By then the socket's address is a later
 # connection's, whose streams have the same ids: found by address alone, the
@@ -634,10 +566,10 @@ else
 fi
 }
 
-# --- [12] memory reclaim on a request's thread ---------------------------------
-want 12 && {
+# --- [11] memory reclaim on a request's thread ---------------------------------
+want 11 && {
 echo
-echo "[12] requests the kernel reclaims memory for, in a control group at its limit"
+echo "[11] requests the kernel reclaims memory for, in a control group at its limit"
 # A thread whose memory the group cannot hold runs the kernel's reclaim
 # itself, mostly on its CPU: that time was counted as its own computing, and
 # only what it slept of it as memory. The tracepoints of reclaim are the

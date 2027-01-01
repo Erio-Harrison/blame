@@ -623,20 +623,6 @@ struct carrier {
 	/* The socket of the unit's last socket call that did something (0: none since it came on). */
 	u64 last_sk;
 	/*
-	 * OpenMP (runtime/omp.h): the thread whose team it was last seen working
-	 * in (0: none), and whether it is inside a piece of that team's work now.
-	 */
-	u32 omp_team;
-	u8 omp_bound;
-	u8 _pad3[3];
-	/*
-	 * What it has waited for a CPU, working for no request, while the region
-	 * its team's thread opened at omp_wait_open was open: the region's if it
-	 * goes on to take up a piece of that region's work.
-	 */
-	u64 omp_wait_ns;
-	u64 omp_wait_open;
-	/*
 	 * Its wait for a CPU now (request/proc_cpu.h): the CPU it is queued on,
 	 * what threads of its own process had run there when it joined that
 	 * queue, and what they ran on the queues it was on before.
@@ -818,37 +804,6 @@ static __always_inline u64 conn_id_at(u64 sk)
 
 	return c ? c->ref.id : 0;
 }
-
-/*
- * OpenMP (runtime/omp.h). A thread that enters a parallel region hands out
- * work by a pointer to what the region shares, on its own stack: every thread
- * of the team is given that pointer. `at` is that pointer (OMP_REGIONS), the
- * thread that opened the region (OMP_OPEN), or the address of a region's
- * function (OMP_FNS).
- */
-struct omp_key {
-	u64 at;
-	u32 tgid;
-	u32 _pad;
-};
-
-struct omp_region {
-	/* The request the thread that opened it was working for. */
-	u64 req_id;
-	u64 open_ns;
-	u64 data;
-	/* The thread that opened it. */
-	u32 master;
-	u32 _pad;
-};
-
-/* The same, by the thread that opened them: one region per thread at a time. */
-struct {
-	__uint(type, BPF_MAP_TYPE_HASH);
-	__uint(max_entries, 4096);
-	__type(key, struct omp_key);
-	__type(value, struct omp_region);
-} OMP_OPEN SEC(".maps");
 
 /* Requests in flight, keyed by request id. */
 struct {

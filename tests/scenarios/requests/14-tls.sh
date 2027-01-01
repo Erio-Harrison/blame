@@ -1,7 +1,7 @@
 # shellcheck shell=bash
-# Section 15 of ../requests_acceptance.sh, which sources it.
+# Section 14 of ../requests_acceptance.sh, which sources it.
 echo
-echo "[15] requests over TLS, read from OpenSSL's calls (--tls)"
+echo "[14] requests over TLS, read from OpenSSL's calls (--tls)"
 # A Python HTTPS server whose handler only sleeps 20 ms, already busy when the
 # agent attaches. Each sleep must be seen as one from the first requests on:
 # a TLS probe that starts requests before the scheduler hook is on takes

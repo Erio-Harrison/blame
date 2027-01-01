@@ -40,8 +40,8 @@ prints what it saw over the whole run.
   request was on no thread, a process's waits for a CPU, interrupts, memory
   reclaim, TLS, `--where`.
 - `blame --json-fields`: what the fields of the JSON records mean.
-- [examples/](examples/): worked examples with their figures
-  (`thread-server`, `torch-inference`, `pay-demo`, `rattle-server`).
+- [examples/](examples/): worked examples
+  (`thread-server`, `pay-demo`, `rattle-server`).
 
 ## Building
 

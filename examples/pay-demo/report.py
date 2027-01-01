@@ -31,7 +31,7 @@ def load(dirname):
         elif d.get("type") == "process_cpu" and d.get("scope") == "total":
             waited.append((names.get(str(d["pid"]), "?"), d))
     truth = {}
-    for svc in ("gateway", "payment", "account", "ledger", "risk"):
+    for svc in ("gateway", "payment", "account", "ledger"):
         try:
             lines = open(f"{dirname}/{svc}.truth").readlines()
         except FileNotFoundError:
@@ -85,7 +85,7 @@ def breakdown(calls):
     for d in calls:
         if d["what"] and d.get("time"):
             groups[(d["svc"], d["what"])].append(d)
-    order = {"gateway": 0, "payment": 1, "account": 2, "risk": 3, "ledger": 4}
+    order = {"gateway": 0, "payment": 1, "account": 2, "ledger": 3}
     print("| service | request | calls | p50 | p99 | " + " | ".join(c[1] for c in cols) + " |")
     print("|" + "---|" * (5 + len(cols)))
     for (svc, what), ds in sorted(groups.items(), key=lambda x: (order.get(x[0][0], 9), x[0][1])):
@@ -127,18 +127,13 @@ def compare(calls, truth):
          "waiting: lock", lambda p: p["sync"]),
         ("account", "Debit", "lock, computing and the statement", lambda t: t["lock"] + t["compute"] + t["statement"],
          "everything but the library before/after", lambda p: p["lat"] - p["hand"]),
-        ("payment", "Charge", "the debit and the score, then the entry", lambda t: t["checks"] + t["ledger"],
-         "waiting: lock (sync.WaitGroup) + channel (the gRPC client's), what woke it waited for CPU, then to be run",
-         lambda p: p["sync"] + p["channel"] + p["waker_cpu"] + p["late"] + p["waker_gc"] + p["runnable"]),
+        ("payment", "Charge", "the debit, then the entry", lambda t: t["debit"] + t["ledger"],
+         "waiting: channel (the gRPC client's), what woke it waited for CPU, then to be run",
+         lambda p: p["channel"] + p["waker_cpu"] + p["late"] + p["waker_gc"] + p["runnable"]),
         ("ledger", "Append", "the database transaction", lambda t: t["db"],
          "everything but the library before/after", lambda p: p["lat"] - p["hand"]),
         ("gateway", "POST /pay", "the audit write (tokio::fs)", lambda t: t["audit"],
          "waiting: blocking pool + waiting to be run", lambda p: p["blocking"] + p["runnable"]),
-        ("risk", "GET /score", "its thread's CPU", lambda t: t["handler_cpu"], "CPU", lambda p: p["cpu"]),
-        ("risk", "GET /score", "asleep until account answered with the features", lambda t: t["features_asleep"],
-         "downstream", lambda p: p["down"]),
-        ("risk", "GET /score", "its team's CPU (all of it, idle spinning too)", lambda t: t["team_cpu"],
-         "helpers: CPU", lambda p: p["sp_cpu"]),
     ]
     print("| service | request | the service measured | blame | calls | service mean | blame mean | total diff | calls within 100 us or 10% |")
     print("|---|---|---|---|---|---|---|---|---|")
@@ -167,12 +162,6 @@ def main():
         follow(calls, 99)
         print("\nblame against the services' own measurements (joined by trace id):\n")
         compare(calls, truth)
-        scores = [d for d in calls if d["svc"] == "risk" and d.get("time") and ("risk", d.get("trace_id"), "GET /score") in truth]
-        if scores and health:
-            idle = health.get("openmp_team_idle_cpu_ns") or 0
-            left = sum(truth[("risk", d["trace_id"], "GET /score")]["team_cpu"] - parts(d)["sp_cpu"] for d in scores)
-            print(f"\nrisk's teams outside their pieces of work, which is no request's: {us(idle / len(scores))} us a request "
-                  f"by blame; the service's team figure less blame's is {us(left / len(scores))} us a request.")
         if waited:
             print("\nWhat each process's threads waited for a CPU, in ms per second, by what the CPU did meanwhile:\n")
             print("| service | its own threads had it | a CPU limit kept them off | others had it | it was idle |\n|---|---|---|---|---|")

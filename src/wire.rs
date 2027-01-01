@@ -721,78 +721,68 @@ pub enum Counter {
     /// charged to no request. From then on the unit is not followed, and
     /// what it does is not counted here either.
     HelperLateNs = 28,
-    /// OpenMP parallel regions opened for a request whose function had no
-    /// probes yet (one seen for the first time, until the agent has put them
-    /// there), or that shared nothing to tell their work by: the threads
-    /// that took up their work were not followed.
-    OmpRegionUnfollowed = 29,
-    /// CPU time, in ns, of threads of OpenMP teams outside the pieces of
-    /// work they took up: spinning for the rest of their team to finish a
-    /// region, or for the next region, and the runtime's own doings. It is
-    /// charged to no request.
-    OmpTeamIdleCpuNs = 30,
     /// A traced process's figures on a CPU had no room in the table of
     /// what each process ran and waited on each CPU: its threads' waits
     /// there, and what they ran there, are not counted.
-    ProcCpuInsertFailed = 31,
+    ProcCpuInsertFailed = 29,
     /// A probe in a server process was given a request's headers or its
     /// status, on a connection whose header blocks cannot be decoded here,
     /// and what it read there did not hold together: the request's method
     /// and trace id, or its status, are not known from the process.
-    H2ProcessUnread = 32,
+    H2ProcessUnread = 30,
     /// Client connections whose bytes are taken from a TLS library's calls.
-    TlsFollowed = 33,
+    TlsFollowed = 31,
     /// Calls of a TLS library whose socket is not known (its session was set
     /// up before the probes were there, and no socket call has shown it
     /// since): their bytes are not looked at.
-    TlsNoSocket = 34,
+    TlsNoSocket = 32,
     /// Client connections that began with a TLS handshake, in a process
     /// whose TLS library is not read (no `--tls`, or a library blame does not
     /// know): their requests are not seen. Those kernel TLS took up after
     /// the handshake ([`Counter::TlsKernel`]) are taken off when read.
-    TlsUnread = 35,
+    TlsUnread = 33,
     /// Client connections that began with a TLS handshake and that kernel TLS
     /// then took up: their plaintext goes through the socket calls.
-    TlsKernel = 36,
+    TlsKernel = 34,
     /// Reads of an HTTP/2 client connection followed by stream whose frames
     /// were not all placed (out of step: a frame header cut between reads,
     /// more frames than are walked, attached in the middle). Until in step
     /// again, its streams' waits are cut at the read's latest arrival.
-    H2cUnsynced = 37,
+    H2cUnsynced = 35,
     /// Frames such a client handled whose arrival was not known: the wait
     /// they end is cut at the read's latest arrival, short of their own.
-    H2cUnplaced = 38,
+    H2cUnplaced = 36,
     /// HTTP/2 client connections followed by stream.
-    H2cFollowed = 39,
+    H2cFollowed = 37,
     /// With `--where`: waits of a request's unit whose stack could not be
     /// kept (the table of stacks was full, or two stacks fell on one
     /// entry); their time is in [`RequestEvent::waited_elsewhere_ns`].
-    WaitStackFailed = 40,
+    WaitStackFailed = 38,
     /// With `--where`: stacks walked by a binary's unwind rules.
-    WaitUnwound = 41,
+    WaitUnwound = 39,
     /// Those of them that stopped before they were out of the binary's code
     /// (no rule for an address, memory that could not be read, deeper than
     /// is kept): kept as far as they go.
-    WaitUnwindCut = 42,
+    WaitUnwindCut = 40,
     /// With `--where`, tokio: timers a request's task waited for that fired
     /// after they were due.
-    TimerLate = 43,
+    TimerLate = 41,
     /// By how much, in all.
-    TimerLateNs = 44,
+    TimerLateNs = 42,
     /// Responses written by a thread that had not read the request, whose
     /// time since it last had nothing to do was more than the request had
     /// lasted: what could only be from before the request was left out, the
     /// waits first, and what the request is given may not be what was its.
-    ReqRetroClipped = 45,
+    ReqRetroClipped = 43,
     /// Calls of a TLS library's function whose plaintext, or how much of it
     /// the library took, was not at any place it is known to be given at:
     /// their bytes are not looked at, and the requests and responses they
     /// carry are not seen.
-    TlsCallUnread = 46,
+    TlsCallUnread = 44,
 }
 
 /// Number of slots in the counter array.
-pub const COUNTER_MAX: u32 = 47;
+pub const COUNTER_MAX: u32 = 45;
 
 impl Counter {
     pub const ALL: [Self; COUNTER_MAX as usize] = [
@@ -825,8 +815,6 @@ impl Counter {
         Self::ReqReset,
         Self::SpawnFollowed,
         Self::HelperLateNs,
-        Self::OmpRegionUnfollowed,
-        Self::OmpTeamIdleCpuNs,
         Self::ProcCpuInsertFailed,
         Self::H2ProcessUnread,
         Self::TlsFollowed,
@@ -876,8 +864,6 @@ impl Counter {
             Self::ReqReset => "req_reset",
             Self::SpawnFollowed => "spawn_followed",
             Self::HelperLateNs => "helper_late_ns",
-            Self::OmpRegionUnfollowed => "omp_region_unfollowed",
-            Self::OmpTeamIdleCpuNs => "omp_team_idle_cpu_ns",
             Self::ProcCpuInsertFailed => "proc_cpu_insert_failed",
             Self::H2ProcessUnread => "h2_process_unread",
             Self::TlsFollowed => "tls_followed",
@@ -914,7 +900,6 @@ impl Counter {
             | Self::UnitRead
             | Self::UnitCpuUnseenNs
             | Self::SpawnFollowed
-            | Self::OmpTeamIdleCpuNs
             | Self::TlsFollowed
             | Self::TlsKernel
             | Self::H2cFollowed
@@ -935,7 +920,6 @@ impl Counter {
             | Self::ReqLateTime
             | Self::ReqCarrierFailed
             | Self::ReqGroupInsertFailed
-            | Self::OmpRegionUnfollowed
             | Self::ProcCpuInsertFailed
             | Self::UnitReadInconsistent
             | Self::ReqH2Lost

@@ -153,15 +153,6 @@ pub(super) fn kernel_line(counters: &Counters) -> String {
             render_counter(counters, Counter::HelperLateNs)
         );
     }
-    // Only where a process opens OpenMP regions for its requests.
-    if counters.get(Counter::OmpRegionUnfollowed) > 0 || counters.get(Counter::OmpTeamIdleCpuNs) > 0
-    {
-        line += &format!(
-            "  {}  {}",
-            render_counter(counters, Counter::OmpRegionUnfollowed),
-            render_counter(counters, Counter::OmpTeamIdleCpuNs)
-        );
-    }
     // Only where TLS connections were seen: read from their library
     // (`--tls`), or not read.
     if counters.get(Counter::TlsFollowed) > 0

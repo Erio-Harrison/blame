@@ -3,8 +3,7 @@
 #
 #   examples/pay-demo/run.sh SCENARIO STATEMENTS_DIR OUT_DIR
 #
-# SCENARIO: normal, cpu (three processes spin on the CPUs risk runs on),
-# downstream (ledger keeps the database locked 3 ms per entry), lock (account
+# SCENARIO: normal, downstream (ledger keeps the database locked 3 ms per entry), lock (account
 # computes 1 ms under its balances' lock), nfs (5 ms added to the network path
 # of NFS requests: STATEMENTS_DIR must be on an NFS mount from 127.0.0.1), disk
 # (another process writes and flushes on the disk of the ledger's database and
@@ -13,16 +12,13 @@
 # with account, ledger and the load), docker (nothing wrong; payment runs in a
 # container, on Docker's bridge network), docker-cpu (the same, the container
 # limited to a quarter of a CPU).
-# Needs root through sudo (blame, tc), Go and cargo, and for the risk service a
-# python3 with torch: PYTHON names it (default: python3). Without torch the
-# demo runs without the risk service. The docker scenarios need docker through
-# sudo and an image with glibc: PAY_IMAGE names it (default:
-# debian:stable-slim). Uses CPUs 0-5: gateway, account, ledger
-# and the load on 0-1, payment on 2, risk on 3-5.
+# Needs root through sudo (blame, tc), Go, cargo and python3. The docker
+# scenarios need docker through sudo and an image with glibc: PAY_IMAGE names
+# it (default: debian:stable-slim). Uses CPUs 0-2: gateway, account, ledger
+# and the load on 0-1, payment on 2.
 set -uo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 scenario=$1 statements=$2 out=$3/$1
-python=${PYTHON:-python3}
 blame="${BLAME_BIN:-$(cargo metadata --manifest-path "$here/../../Cargo.toml" --no-deps --format-version 1 | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')/release/blame}"
 mkdir -p "$out" "$3/bin"
 (cd "$here/go" && go build -o "$3/bin/pay" .) || exit 1
@@ -51,17 +47,8 @@ pay=$3/bin/pay
 # What payment reaches the others at: from a container, the bridge's address.
 host=127.0.0.1
 [[ $scenario == docker* ]] && host=$(sudo -n docker network inspect bridge -f '{{(index .IPAM.Config 0).Gateway}}')
-taskset -c 0-1 "$pay" -role account -addr $host:9402 -http 127.0.0.1:9412 -statements "$statements" -lock-work $lock -log "$out/account.truth" >/dev/null & pids+=($!); names+=(account)
+taskset -c 0-1 "$pay" -role account -addr $host:9402 -statements "$statements" -lock-work $lock -log "$out/account.truth" >/dev/null & pids+=($!); names+=(account)
 taskset -c 0-1 "$pay" -role ledger -addr $host:9403 -db "$db/ledger.db" -hold $hold -log "$out/ledger.truth" >/dev/null & pids+=($!); names+=(ledger)
-risk=()
-if "$python" -c 'import torch' 2>/dev/null; then
-    OMP_NUM_THREADS=3 OMP_WAIT_POLICY=passive taskset -c 3-5 "$python" "$here/risk/server.py" $host:9404 127.0.0.1:9412 "$out/risk.truth" > "$out/risk.out" 2>&1 & pids+=($!); names+=(risk)
-    for _ in $(seq 300); do grep -q ready "$out/risk.out" 2>/dev/null && break; sleep 0.2; done
-    grep -q ready "$out/risk.out" || { cat "$out/risk.out"; exit 1; }
-    risk=(-risk $host:9404)
-else
-    echo "no torch in $python: running without the risk service" >&2
-fi
 sleep 0.5
 payment=127.0.0.1
 if [[ $scenario == docker* ]]; then
@@ -69,12 +56,12 @@ if [[ $scenario == docker* ]]; then
     container=pay-demo-payment-$$
     sudo -n docker run -d --rm --name $container --user "$(id -u):$(id -g)" --cpuset-cpus 2 "${limit[@]}" \
         -v "$(realpath "$pay"):/pay:ro" -v "$(realpath "$out"):/out" "${PAY_IMAGE:-debian:stable-slim}" \
-        /pay -role payment -addr 0.0.0.0:9401 -account $host:9402 -ledger $host:9403 "${risk[@]}" \
+        /pay -role payment -addr 0.0.0.0:9401 -account $host:9402 -ledger $host:9403 \
         -log /out/payment.truth >/dev/null || exit 1
     pids+=($(sudo -n docker inspect -f '{{.State.Pid}}' $container)); names+=(payment)
     payment=$(sudo -n docker inspect -f '{{.NetworkSettings.Networks.bridge.IPAddress}}' $container)
 else
-    taskset -c 2 "$pay" -role payment -addr 127.0.0.1:9401 -account $host:9402 -ledger $host:9403 "${risk[@]}" \
+    taskset -c 2 "$pay" -role payment -addr 127.0.0.1:9401 -account $host:9402 -ledger $host:9403 \
         -log "$out/payment.truth" >/dev/null & pids+=($!); names+=(payment)
 fi
 taskset -c 0-1 "$3/bin/target/release/pay-gateway" 127.0.0.1:8490 http://$payment:9401 http://$host:9402 \
@@ -87,8 +74,6 @@ args=(); for p in "${pids[@]}"; do args+=(--pid "$p"); done
 sudo -n "$blame" --json --above 0 --interval 0 "${args[@]}" > "$out/blame.json" 2> "$out/blame.err" & agent=$!
 for _ in $(seq 300); do (( $(grep -c '"type":"process"' "$out/blame.json" 2>/dev/null) >= ${#pids[@]} )) && break; sleep 0.1; done
 case $scenario in
-cpu)
-    for _ in 1 2 3; do taskset -c 3-5 python3 -c 'while 1: pass' & hogs+=($!); done ;;
 cpu-payment)
     for _ in 1 2; do taskset -c 2 python3 -c 'while 1: pass' & hogs+=($!); done ;;
 cpu-gateway)

@@ -41,7 +41,7 @@
 #   [11] siblings  two processes of one service on one CPU: each is the
 #                  other's "others" (the figures are per process)
 #   [12] idle      many threads woken together on idle CPUs (a pool on as
-#                  many CPUs as workers): as an OpenMP team's
+#                  many CPUs as workers)
 #   [13] Go        a Go server on one CPU, alone, then with the CPU taken,
 #                  then under a limit
 #   [14] tokio     the same for a tokio server

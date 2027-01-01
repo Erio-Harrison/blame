@@ -13,7 +13,6 @@
 
 pub(crate) mod elf;
 pub(crate) mod go;
-pub mod omp;
 mod tokio;
 
 use std::path::Path;

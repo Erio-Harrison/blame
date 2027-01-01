@@ -761,8 +761,6 @@ int BPF_PROG(req_switch, bool preempt, struct task_struct *prev, struct task_str
 		proc_wait_end(cr, next, cpu, now, now - runnable);
 		cr->rq_from = runnable;
 		cr->rq_to = now;
-		if (cr->omp_team && !cr->req_id)
-			omp_team_wait(cr, runnable, now);
 		cr->runq_ns = 0;
 		cr->on_ns = now;
 	}

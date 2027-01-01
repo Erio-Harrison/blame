@@ -68,13 +68,6 @@ are within PAIR_TOL of the server's. Prints one `check key=value ...` line:
   spawn_io_n, spawn_io_ok_pct, spawn_io_other_us
                       their disk waits, bounded as client waits are, and the
                       sleep left in other on those pairs
-  pool_wait_n, pool_wait_bounded_pct, pool_wait_us
-                      pairs where the server logged how long the threads of a
-                      pool (an OpenMP team) waited for a CPU for the request;
-                      the share where the agent's figure is at least what they
-                      waited inside their pieces of work and at most that,
-                      what they waited between pieces, and a wake-up (100 us)
-                      per piece; and the agent's mean
   spawn_extra_us      spawned units' CPU and disk time on pairs where the
                       server spawned nothing
   spawn_after_n, spawn_after_us
@@ -134,7 +127,7 @@ import sys
 REC = "<BBHIQQIIQQQQII"
 REC_SIZE = struct.calcsize(REC)
 FIELDS = "type label flags tid t0 t1 port seq cpu blk tdeq tdown tid_read outst".split()
-R_REQ, R_BLK, R_HELP, R_PARK, R_WAIT, R_POOL, R_BEHIND = 1, 2, 3, 4, 5, 6, 7
+R_REQ, R_BLK, R_HELP, R_PARK, R_WAIT, R_BEHIND = 1, 2, 3, 4, 5, 7
 # The log's CPU figures are how long handlers spun by the clock (the Go
 # server). Without it they are the kernel's per-thread CPU time, which has in
 # it the interrupts the thread's CPU handled meanwhile: the agent shows those
@@ -217,9 +210,6 @@ def main():
 
     # What the units a request spawned did, for servers that spawn some.
     helped = {(r["port"], r["seq"]): r for r in records if r["type"] == R_HELP}
-    # How long the threads of a pool waited for a CPU for a request: inside
-    # their pieces of work (cpu), between them (blk), and how many pieces (tdeq).
-    pooled = {(r["port"], r["seq"]): r for r in records if r["type"] == R_POOL}
     # How long the handler's goroutine waited on what, for servers that log it.
     waited = {(r["port"], r["seq"]): r for r in records if r["type"] == R_PARK}
     waited_tokio = {(r["port"], r["seq"]): r for r in records if r["type"] == R_WAIT}
@@ -277,7 +267,6 @@ def main():
     fsvc, fsvc_other, fsvc_disk, fsvc_lock, io_fsvc = [], 0, 0, 0, 0
     parked = []
     spawn, spawn_extra, spawn_plain = [], 0, []
-    pool_wait = []
     why = {name: [] for name in list(WHY) + [n for n in WHY_TOKIO if n not in WHY]}
     why_wrong = 0
     behind = {name: [] for name in BEHIND}
@@ -358,9 +347,6 @@ def main():
         else:
             spawn_extra += k.get("helper_cpu_ns", 0) + k.get("helper_io_ns", 0)
             spawn_plain.append(k.get("helpers", 0) - framework_spawns)
-        p = pooled.get(key)
-        if p:
-            pool_wait.append((k.get("helper_runq_ns", 0), p["cpu"], p["blk"], p["tdeq"]))
         not_asleep = k["runq_ns"] + k["cpu_ns"] + k.get("irq_ns", 0)
         if key in io_wait:
             io.append((k["blocked_io_ns"], io_wait[key], not_asleep))
@@ -447,19 +433,7 @@ def main():
         + f" chain_truth_us={chain_truth // max(chain_n, 1) // 1000} chain_waker_us={chain_waker // max(chain_n, 1) // 1000}"
         + f" chain_over={chain_over}"
         + f" spawn_plain_n={len(spawn_plain)} spawn_plain_exact_pct={pct(sum(d == 0 for d in spawn_plain), len(spawn_plain)):.2f}"
-        + f" pool_wait_n={len(pool_wait)}"
-        + f" pool_wait_bounded_pct={pct(sum(pool_wait_bounded(*w) for w in pool_wait), len(pool_wait)):.2f}"
-        + f" pool_wait_us={sum(w[0] for w in pool_wait) // max(len(pool_wait), 1) // 1000}"
     )
-
-
-def pool_wait_bounded(kernel, inside, between, pieces):
-    """The agent counts a wait from the wake-up, the server's figures (the
-    kernel's own) from when the thread is on a run queue; and what a thread
-    waits on its way back to idle, after its piece, is no request's. So the
-    agent's figure is held between two bounds, not to one value."""
-    tol = max(100_000, inside // 10)
-    return inside - tol <= kernel <= inside + between + pieces * 100_000 + tol
 
 
 def spawn_summary(spawn, extra, client_ok, ok_pct, err_pct):

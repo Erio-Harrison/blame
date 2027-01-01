@@ -662,24 +662,10 @@ enum counter {
 	 */
 	HELPER_LATE_NS = 28,
 	/*
-	 * OpenMP parallel regions opened for a request whose function had no
-	 * probes yet (one seen for the first time, until user space has put
-	 * them there), or that shared nothing to tell their work by: the threads
-	 * that took up their work were not followed.
-	 */
-	OMP_REGION_UNFOLLOWED = 29,
-	/*
-	 * CPU time, in ns, of threads of OpenMP teams outside the pieces of
-	 * work they took up: spinning for the rest of their team to finish a
-	 * region, or for the next region, and the runtime's own doings. It is
-	 * charged to no request.
-	 */
-	OMP_TEAM_IDLE_CPU_NS = 30,
-	/*
 	 * A traced process's figures on a CPU had no room in PROC_CPU: its
 	 * threads' waits there, and what they ran there, are not counted.
 	 */
-	PROC_CPU_INSERT_FAILED = 31,
+	PROC_CPU_INSERT_FAILED = 29,
 	/*
 	 * A probe in a server process was given a request's headers or its
 	 * status, on a connection whose header blocks cannot be decoded here,
@@ -688,15 +674,15 @@ enum counter {
 	 * request's method and trace id, or its status, are not known from the
 	 * process. The process's layout is not the one these probes know.
 	 */
-	H2_PROCESS_UNREAD = 32,
+	H2_PROCESS_UNREAD = 30,
 	/* Client connections whose bytes are taken from a TLS library's calls. */
-	TLS_FOLLOWED = 33,
+	TLS_FOLLOWED = 31,
 	/*
 	 * Calls of a TLS library whose socket is not known (its session was set
 	 * up before the probes were there, and no socket call has shown it
 	 * since): their bytes are not looked at.
 	 */
-	TLS_NO_SOCKET = 34,
+	TLS_NO_SOCKET = 32,
 	/*
 	 * Client connections that began with a TLS handshake, in a process
 	 * whose TLS library is not read (no --tls, or a library blame does not
@@ -704,8 +690,8 @@ enum counter {
 	 * after the handshake are counted again in TLS_KERNEL, and user space
 	 * takes them off: their plaintext goes through the socket calls.
 	 */
-	TLS_UNREAD = 35,
-	TLS_KERNEL = 36,
+	TLS_UNREAD = 33,
+	TLS_KERNEL = 34,
 	/*
 	 * Reads of an HTTP/2 client connection followed by stream (request/h2c.h)
 	 * whose frames were not all placed: out of step with its frames (a frame
@@ -713,52 +699,52 @@ enum counter {
 	 * middle). Until it is in step again, its streams' waits are cut at the
 	 * read's latest arrival.
 	 */
-	H2C_UNSYNCED = 37,
+	H2C_UNSYNCED = 35,
 	/*
 	 * Frames such a client handled whose arrival was not known: the read
 	 * that brought them was not walked, or more than H2C_ARR arrivals came
 	 * after theirs, or it came before the connection was followed. The
 	 * wait it ends is cut at a later arrival, short of the frame's own.
 	 */
-	H2C_UNPLACED = 38,
+	H2C_UNPLACED = 36,
 	/* Client connections followed so (request/h2c.h). */
-	H2C_FOLLOWED = 39,
+	H2C_FOLLOWED = 37,
 	/*
 	 * With --where: waits of a request's unit whose stack could not be
 	 * kept (the table of stacks was full, or two stacks fell on one
 	 * entry). Their time is in request_event.waited_elsewhere_ns.
 	 */
-	WAIT_STACK_FAILED = 40,
+	WAIT_STACK_FAILED = 38,
 	/*
 	 * With --where: stacks walked by a binary's unwind rules (waits.h),
 	 * and those of them that stopped before they were out of the binary's
 	 * code (no rule for an address, memory that could not be read, deeper
 	 * than is kept): kept as far as they go.
 	 */
-	WAIT_UNWOUND = 41,
-	WAIT_UNWIND_CUT = 42,
+	WAIT_UNWOUND = 39,
+	WAIT_UNWIND_CUT = 40,
 	/*
 	 * With --where, tokio: timers a request's task waited for that fired
 	 * late, and by how much in all (runtime/tokio_tasks.h): its wait up
 	 * to when the timer was due is the timer's, the rest its runtime's.
 	 */
-	TIMER_LATE = 43,
-	TIMER_LATE_NS = 44,
+	TIMER_LATE = 41,
+	TIMER_LATE_NS = 42,
 	/*
 	 * Responses written by a thread that had not read the request, whose
 	 * time since it last had nothing to do was more than the request had
 	 * lasted: what could only be from before the request was left out, the
 	 * waits first, and what the request is given may not be what was its.
 	 */
-	REQ_RETRO_CLIPPED = 45,
+	REQ_RETRO_CLIPPED = 43,
 	/*
 	 * Calls of a TLS library's function whose plaintext, or how much of it
 	 * the library took, was not at any place it is known to be given at
 	 * (tls/rustls.h): their bytes are not looked at, and the requests and
 	 * responses they carry are not seen.
 	 */
-	TLS_CALL_UNREAD = 46,
-	COUNTER_MAX = 47,
+	TLS_CALL_UNREAD = 44,
+	COUNTER_MAX = 45,
 };
 
 struct runq_hist {

@@ -31,14 +31,6 @@
 //   as such (L_FSVC), else as disk waits (L_IO).
 //   mem=KB  map, touch and unmap KB of memory (tpc only); it stalls when the
 //           server runs in a cgroup held below its memory.high
-//   omp=N   an OpenMP parallel region of N threads, the handler's among them,
-//           each computing ocpu=US; oreg=K: K regions one after another
-//           (tpc only, built with -fopenmp). What the other threads computed
-//           is logged apart (R_HELP), as the Go and tokio servers log what
-//           spawned units did. oq=1: also how long they waited for a CPU
-//           (R_POOL), from /proc/thread-self/schedstat read around each piece
-//           of work: inside the pieces (they were preempted), and between one
-//           piece and the next (waiting to start, and on the way back to idle).
 //
 // Log: binary records (struct rec), written out on SIGTERM or SIGINT and read
 // by tests/scenarios/workloads/http_check.py.
@@ -65,12 +57,9 @@
 #include <sys/uio.h>
 #include <time.h>
 #include <unistd.h>
-#ifdef _OPENMP
-#include <omp.h>
-#endif
 
-// 4 and 5 are the Go and tokio servers' (go_truth, tokio_truth).
-enum { R_REQ = 1, R_BLK = 2, R_HELP = 3, R_POOL = 6 };
+// 3, 4 and 5 are the Go and tokio servers' (go_truth, tokio_truth).
+enum { R_REQ = 1, R_BLK = 2 };
 enum {
 	L_IDLE = 1,
 	L_DOWN = 2,
@@ -160,8 +149,7 @@ static void dump_and_exit(int sig)
 struct req {
 	int head, close, expect100, chunked, status;
 	long clen, size, wchunk, wgap_us, cpu_us, sleep_us, down_us, down_chunk, down_gap_us, io_kb,
-		mem_kb, sync_kb, sync_how, sync_shared, rd_kb, mm_kb, st_n, omp_n, omp_us,
-		omp_regions, omp_waits;
+		mem_kb, sync_kb, sync_how, sync_shared, rd_kb, mm_kb, st_n;
 	size_t hdr_len; // bytes of start line + headers
 };
 
@@ -228,10 +216,6 @@ static int parse_req(const char *b, size_t n, struct req *r)
 	r->rd_kb = qparam(path, plen, "rd");
 	r->mm_kb = qparam(path, plen, "mm");
 	r->st_n = qparam(path, plen, "st");
-	r->omp_n = qparam(path, plen, "omp");
-	r->omp_us = qparam(path, plen, "ocpu");
-	r->omp_regions = qparam(path, plen, "oreg");
-	r->omp_waits = qparam(path, plen, "oq");
 	// headers (case-insensitive)
 	const char *p = memchr(b, '\n', r->hdr_len) + 1;
 	while (p < b + r->hdr_len - 2) {
@@ -465,79 +449,7 @@ static void spin_us(long us)
 	while (cpu_ns() - c0 < (uint64_t)us * 1000) {
 	}
 }
-// How long this thread has waited for a CPU so far, as the kernel counts it.
-static uint64_t run_delay_ns(void)
-{
-	char b[96] = { 0 };
-	unsigned long long run = 0, delay = 0;
-	int fd = open("/proc/thread-self/schedstat", O_RDONLY);
-	if (fd < 0)
-		return 0;
-	if (read(fd, b, sizeof(b) - 1) > 0)
-		sscanf(b, "%llu %llu", &run, &delay);
-	close(fd);
-	return delay;
-}
 
-// Parallel regions of n threads, each computing `us`. Logged for the request:
-// the CPU of the threads other than this one (cpu_ns), how many pieces of
-// work they took up (t_deq); and with `waits`, in a record of its own, how
-// long they waited for a CPU inside their pieces (cpu_ns) and from one piece
-// to the next (blk_ns).
-static void omp_work(long n, long us, long regions, long waits, uint32_t port, uint32_t seq)
-{
-#ifdef _OPENMP
-	static __thread uint64_t idle_since_delay;
-	if (n <= 0)
-		return;
-	uint64_t help = 0, pieces = 0, inside = 0, between = 0;
-	for (long k = 0; k < (regions > 0 ? regions : 1); k++) {
-#pragma omp parallel num_threads(n) reduction(+ : help, pieces, inside, between)
-		{
-			int helper = omp_get_thread_num() != 0;
-			uint64_t d0 = helper && waits > 0 ? run_delay_ns() : 0;
-			uint64_t c0 = cpu_ns();
-			spin_us(us);
-			if (helper) {
-				help += cpu_ns() - c0;
-				pieces++;
-				if (waits > 0) {
-					uint64_t d1 = run_delay_ns();
-					inside += d1 - d0;
-					// A thread at its first piece was made for this region
-					// (a team that grows gets new threads): all it has waited
-					// since it was created was on its way here.
-					between += d0 - idle_since_delay;
-					idle_since_delay = d1;
-				}
-			}
-		}
-	}
-	struct rec *x = log_new();
-	if (x)
-		*x = (struct rec){ .type = R_HELP,
-				   .tid = gettid_(),
-				   .port = port,
-				   .seq = seq,
-				   .cpu_ns = help,
-				   .t_deq = pieces };
-	if (waits > 0 && (x = log_new()))
-		*x = (struct rec){ .type = R_POOL,
-				   .tid = gettid_(),
-				   .port = port,
-				   .seq = seq,
-				   .cpu_ns = inside,
-				   .blk_ns = between,
-				   .t_deq = pieces };
-#else
-	(void)n;
-	(void)us;
-	(void)regions;
-	(void)waits;
-	(void)port;
-	(void)seq;
-#endif
-}
 static void sleep_us(long us, uint32_t port, uint32_t seq)
 {
 	if (us <= 0)
@@ -967,7 +879,6 @@ static void *tpc_conn(void *arg)
 		map_read(r.mm_kb, c->port, c->seq);
 		stat_file(r.st_n, c->port, c->seq);
 		mem_touch(r.mem_kb, c->port, c->seq);
-		omp_work(r.omp_n, r.omp_us, r.omp_regions, r.omp_waits, c->port, c->seq);
 		if (r.down_us >= 0)
 			down_call(&r, c->port, c->seq, NULL);
 		uint64_t end = respond(w_writev, c->fd, &r);

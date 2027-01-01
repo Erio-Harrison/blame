@@ -42,7 +42,7 @@ connections.
 | `--tui` | A screen kept up to date instead of lines (below). Needs a terminal. |
 | `--where` | Say where in its code a request's goroutine or tokio task waited ([measures.md](measures.md#where-in-the-code-a-request-waited---where)). |
 | `--tls` | Read the requests of TLS connections from the TLS library ([measures.md](measures.md#tls---tls)). Off unless asked for, because of what it costs. |
-| `--threads-only` | Attribute by thread in every process, also where a Go or tokio runtime was recognised, and follow no OpenMP teams: no probes in the processes' own code. |
+| `--threads-only` | Attribute by thread in every process, also where a Go or tokio runtime was recognised: no probes in the processes' own code. |
 | `--btf PATH` | BTF file to relocate the programs against instead of the running kernel's. |
 | `--max-connections N` | Connections that can be followed at once. |
 | `--max-requests N` | Requests that can be in flight at once. |

@@ -1,7 +1,7 @@
 # shellcheck shell=bash
-# Section 16 of ../requests_acceptance.sh, which sources it.
+# Section 15 of ../requests_acceptance.sh, which sources it.
 echo
-echo "[16] requests in flight (Go, tokio)"
+echo "[15] requests in flight (Go, tokio)"
 # Requests that each do one thing for 2.5 s, named by their path, while the
 # agent looks every second and tells those that began 200 ms ago or more:
 # each is told as it is, with what it is in the middle of; ones of 50 ms

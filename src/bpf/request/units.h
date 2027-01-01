@@ -183,35 +183,6 @@ static __always_inline void add_time(struct carrier *cr, u32 seg, u64 ns)
 		cr->acc.ns[seg] += ns;
 	else
 		cr->pend.ns[seg] += ns;
-	/* A thread of an OpenMP team between its pieces of work (runtime/omp.h). */
-	if (seg == SEG_CPU && cr->omp_team && !cr->req_id)
-		bump_by(OMP_TEAM_IDLE_CPU_NS, ns);
-}
-
-/*
- * A thread of an OpenMP team (runtime/omp.h) that works for no request right
- * now waited for a CPU from `from` to `now`. If the thread whose team it is
- * has a region open, it was most likely woken for it: the wait is kept, and
- * is the region's once the thread takes up a piece of its work (up_omp_fn).
- * Not before: libgomp wakes a whole team for a region that needs part of it
- * and sends the rest away, and a thread on its way back to idle waits too.
- */
-static __always_inline void omp_team_wait(struct carrier *cr, u64 from, u64 now)
-{
-	struct omp_key key = { .at = cr->omp_team, .tgid = cr->unit.tgid };
-	struct omp_region *open = bpf_map_lookup_elem(&OMP_OPEN, &key);
-
-	if (!open)
-		return;
-	if (from < open->open_ns)
-		from = open->open_ns;
-	if (now <= from)
-		return;
-	if (cr->omp_wait_open != open->open_ns) {
-		cr->omp_wait_open = open->open_ns;
-		cr->omp_wait_ns = 0;
-	}
-	cr->omp_wait_ns += now - from;
 }
 
 /*

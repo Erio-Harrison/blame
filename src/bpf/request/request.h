@@ -67,6 +67,5 @@
 #include "../runtime/go_park.h"
 #include "../runtime/tokio_tasks.h"
 #include "../runtime/rust_h2.h"
-#include "../runtime/omp.h"
 
 #endif

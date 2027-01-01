@@ -1,6 +1,6 @@
 //! Each traced process: what its runtime is, the probes its attribution
-//! needs in its binary, the tables those probes read, OpenMP teams to
-//! follow, and what to tell the user about it.
+//! needs in its binary, the tables those probes read, and what to tell the
+//! user about it.
 
 use std::{
     collections::{HashMap, HashSet, hash_map::Entry},
@@ -178,111 +178,6 @@ fn attach_hint(err: &str) -> &'static str {
         " (the limit on open files is too low for this binary: raise it with `ulimit -n`, as root also the hard limit)"
     } else {
         ""
-    }
-}
-
-/// In a process attributed by thread that has loaded GNU's
-/// OpenMP runtime: probes where it opens parallel regions, so that the
-/// threads of a team that take up a request's work are followed
-/// (`bpf/runtime/omp.h`). All of them, or none.
-fn follow_openmp(skel: &Skel, opt: &Opt, pid: u32, found: &mut Inspected) -> Vec<Link> {
-    if opt.threads_only || found.cfg != ProcCfg::threads() || found.note.is_some() {
-        return Vec::new();
-    }
-    let proc = Path::new("/proc");
-    let libs = runtime::omp::libgomps(proc, pid);
-    if libs.is_empty() {
-        return Vec::new();
-    }
-    let mut links = Vec::new();
-    for lib in &libs {
-        for offset in &lib.entries {
-            let Ok(offset) = usize::try_from(*offset) else {
-                return Vec::new();
-            };
-            let progs = &skel.progs;
-            for (program, ret) in [
-                (&progs.up_omp_parallel, false),
-                (&progs.up_omp_parallel_ret, true),
-            ] {
-                match program.attach_uprobe(ret, pid as i32, &lib.file, offset) {
-                    Ok(link) => links.push(link),
-                    Err(err) => {
-                        let text = format!("{err:#}");
-                        eprintln!(
-                            "blame: pid {pid}: OpenMP teams not followed: probe in {} at {offset:#x}: {text}{}",
-                            lib.path,
-                            attach_hint(&text)
-                        );
-                        return Vec::new();
-                    }
-                }
-            }
-        }
-    }
-    found.note = Some(
-        "OpenMP (libgomp): the threads that take up a request's parallel work are followed"
-            .to_owned(),
-    );
-    links
-}
-
-/// Functions of parallel regions the kernel side has seen run for a request
-/// and that have no probes yet: put them there, and say so. A function is
-/// known by its address in the process only.
-pub(super) fn follow_openmp_functions(attached: &Attached) {
-    let fns = &attached.skel.maps.OMP_FNS;
-    let proc = Path::new("/proc");
-    for key in fns.keys() {
-        // OMP_FN_NEW.
-        if !matches!(fns.lookup(&key, MapFlags::ANY), Ok(Some(value)) if value.first() == Some(&0))
-        {
-            continue;
-        }
-        let (Some(addr), Some(pid)) = (
-            key.get(..8)
-                .and_then(|b| b.try_into().ok())
-                .map(u64::from_ne_bytes),
-            key.get(8..12)
-                .and_then(|b| b.try_into().ok())
-                .map(u32::from_ne_bytes),
-        ) else {
-            continue;
-        };
-        let progs = &attached.skel.progs;
-        let attach = || -> Result<Vec<Link>> {
-            let runtime::omp::Located { path, file, offset } =
-                runtime::omp::locate(proc, pid, addr)
-                    .with_context(|| format!("{addr:#x} is in no file the process maps"))?;
-            let offset = usize::try_from(offset).context("probe offset")?;
-            Ok(vec![
-                progs
-                    .up_omp_fn_ret
-                    .attach_uprobe(true, pid as i32, &file, offset)
-                    .with_context(|| format!("probe in {path} at {offset:#x}"))?,
-                progs
-                    .up_omp_fn
-                    .attach_uprobe(false, pid as i32, &file, offset)
-                    .with_context(|| format!("probe in {path} at {offset:#x}"))?,
-            ])
-        };
-        // OMP_FN_PROBED, or OMP_FN_FAILED.
-        let state = match attach() {
-            Ok(links) => {
-                attached.probes.borrow_mut().hold(pid, Held::links(links));
-                1u8
-            }
-            Err(err) => {
-                let text = format!("{err:#}");
-                eprintln!(
-                    "blame: pid {pid}: an OpenMP region's function is not followed: {text}{}",
-                    attach_hint(&text)
-                );
-                2u8
-            }
-        };
-        // The process may be gone: then there is nothing to tell.
-        let _ = fns.update(&key, &[state], MapFlags::EXIST);
     }
 }
 
@@ -492,14 +387,6 @@ impl Probes {
         let Some(held) = self.of.remove(&pid) else {
             return;
         };
-        // The functions of its parallel regions. Deleting what is not there
-        // fails, which is as good.
-        let fns = &skel.maps.OMP_FNS;
-        for key in fns.keys() {
-            if key.get(8..12) == Some(&pid.to_ne_bytes()[..]) {
-                let _ = fns.delete(&key);
-            }
-        }
         self.unwinds.gone(skel, pid);
         self.take_off(held.links);
         for file in held.go_bins {
@@ -566,8 +453,6 @@ pub(super) fn inspect_and_attach(skel: &Skel, opt: &Opt, pid: u32, probes: &mut 
 fn inspect_and_attach_runtime(skel: &Skel, opt: &Opt, pid: u32, probes: &mut Probes) -> Inspected {
     let mut found = inspect(opt, pid);
     if found.probes.is_empty() {
-        let links = follow_openmp(skel, opt, pid, &mut found);
-        probes.hold(pid, Held::links(links));
         return found;
     }
     // The tables the probes look things up in go first: a probe that fires

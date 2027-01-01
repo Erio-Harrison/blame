@@ -1,19 +1,16 @@
 // The Go services of the pay demo, and its load. One binary, four roles:
 //
-//	pay -role payment -addr A -account A -ledger A [-risk HOST:PORT] -log FILE
-//	pay -role account -addr A -http A -statements DIR [-lock-work D] -log FILE
+//	pay -role payment -addr A -account A -ledger A -log FILE
+//	pay -role account -addr A -statements DIR [-lock-work D] -log FILE
 //	pay -role ledger  -addr A -db FILE [-hold D] -log FILE
 //	pay -role load    -addr GATEWAY -workers N -secs S [-think D]
 //
-// payment.Payments/Charge  300 us of computing; then, at the same time, the debit
-//                          (account.Accounts/Debit) and, with -risk, the score
-//                          (GET /score of the risk service, HTTP/1.1, at most 4
-//                          at a time); then the entry (ledger.Ledger/Append)
+// payment.Payments/Charge  300 us of computing; then the debit
+//                          (account.Accounts/Debit); then the entry
+//                          (ledger.Ledger/Append)
 // account.Accounts/Debit   100 us (or -lock-work) of computing under the balances'
 //                          lock, then a 16 KB statement written to DIR and flushed
 // account.Accounts/Balance 100 us of computing
-// account, GET /features/N (HTTP/1.1, on -http): 50 us of computing; what the risk
-//                          service asks for before it scores
 // ledger.Ledger/Append     a row in SQLite (synchronous=FULL, one connection: one writer);
 //                          with -hold, the transaction keeps the database locked that long
 //
@@ -134,10 +131,8 @@ func dial(addr string) *grpc.ClientConn {
 func main() {
 	role := flag.String("role", "", "payment | account | ledger | load")
 	addr := flag.String("addr", "", "listen address (load: the gateway)")
-	httpAddr := flag.String("http", "", "account: listen address of GET /features")
 	accountAddr := flag.String("account", "", "payment: account address")
 	ledgerAddr := flag.String("ledger", "", "payment: ledger address")
-	riskAddr := flag.String("risk", "", "payment: the risk service, host:port (none: no score)")
 	statements := flag.String("statements", "", "account: directory for statements")
 	dbPath := flag.String("db", "", "ledger: SQLite file")
 	hold := flag.Duration("hold", 0, "ledger: how long each transaction keeps the database locked")
@@ -155,51 +150,17 @@ func main() {
 		return
 	case "payment":
 		account, ledger := dial(*accountAddr), dial(*ledgerAddr)
-		scores := &http.Client{Transport: &http.Transport{MaxIdleConnsPerHost: 4, MaxConnsPerHost: 4}}
 		desc = grpc.ServiceDesc{ServiceName: "payment.Payments", HandlerType: (*any)(nil), Methods: []grpc.MethodDesc{
 			method("Charge", func(ctx context.Context, r *record) error {
 				r.add("compute", compute(300*time.Microsecond))
 				t := time.Now()
-				var wg sync.WaitGroup
-				var debitErr, riskErr error
-				var debit, risk time.Duration
-				wg.Add(1)
-				go func() {
-					defer wg.Done()
-					t := time.Now()
-					debitErr = call(ctx, account, "/account.Accounts/Debit")
-					debit = time.Since(t)
-				}()
-				if *riskAddr != "" {
-					wg.Add(1)
-					go func() {
-						defer wg.Done()
-						t := time.Now()
-						req, _ := http.NewRequestWithContext(ctx, "GET", "http://"+*riskAddr+"/score", nil)
-						req.Header.Set("traceparent", traceparent(ctx))
-						resp, err := scores.Do(req)
-						if err == nil {
-							io.Copy(io.Discard, resp.Body)
-							resp.Body.Close()
-						}
-						riskErr = err
-						risk = time.Since(t)
-					}()
-				}
-				wg.Wait()
-				r.add("debit", debit)
-				if *riskAddr != "" {
-					r.add("risk", risk)
-				}
-				r.add("checks", time.Since(t))
-				if debitErr != nil {
-					return debitErr
-				}
-				if riskErr != nil {
-					return riskErr
+				err := call(ctx, account, "/account.Accounts/Debit")
+				r.add("debit", time.Since(t))
+				if err != nil {
+					return err
 				}
 				t = time.Now()
-				err := call(ctx, ledger, "/ledger.Ledger/Append")
+				err = call(ctx, ledger, "/ledger.Ledger/Append")
 				r.add("ledger", time.Since(t))
 				return err
 			}),
@@ -232,16 +193,6 @@ func main() {
 				return nil
 			}),
 		}}
-		mux := http.NewServeMux()
-		mux.HandleFunc("/features/", func(w http.ResponseWriter, _ *http.Request) {
-			compute(50 * time.Microsecond)
-			io.WriteString(w, `{"age_days":412,"payments_30d":9}`)
-		})
-		hl, err := net.Listen("tcp", *httpAddr)
-		if err != nil {
-			panic(err)
-		}
-		go http.Serve(hl, mux)
 	case "ledger":
 		db, err := sql.Open("sqlite", "file:"+*dbPath+"?_pragma=journal_mode(DELETE)&_pragma=synchronous(FULL)&_pragma=busy_timeout(10000)")
 		if err != nil {

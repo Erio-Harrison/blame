@@ -1,6 +1,6 @@
-//! What procfs knows that the kernel side needs at startup: which processes
-//! listen on which TCP ports, and whether the pids procfs shows are the ones
-//! the kernel side reads.
+//! What procfs knows that the kernel side needs: which processes listen on
+//! which TCP ports, whether the pids procfs shows are the ones the kernel
+//! side reads, and which files a process maps.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -44,6 +44,60 @@ pub fn pid_ns(proc: &Path) -> Option<PidNs> {
 /// `major << 20 | minor`.
 fn kernel_dev(dev: u64) -> u64 {
     (u64::from(libc::major(dev)) << 20) | u64::from(libc::minor(dev))
+}
+
+/// One line of `/proc/<pid>/maps` that maps a file.
+pub(crate) struct Mapping<'a> {
+    start: u64,
+    end: u64,
+    pub(crate) path: &'a str,
+    /// The file is no longer under that name: deleted, or another put in its place.
+    pub(crate) deleted: bool,
+}
+
+impl Mapping<'_> {
+    /// The mapped file itself, whatever became of its name: the kernel's
+    /// link to it, which only root may follow.
+    pub(crate) fn map_file(&self, proc: &Path, pid: u32) -> String {
+        format!(
+            "{}/{pid}/map_files/{:x}-{:x}",
+            proc.display(),
+            self.start,
+            self.end
+        )
+    }
+}
+
+/// The lines of the text of `/proc/<pid>/maps` that map a file.
+pub(crate) fn mappings(maps: &str) -> impl Iterator<Item = Mapping<'_>> {
+    maps.lines().filter_map(|line| {
+        let mut fields = line.splitn(6, ' ');
+        let (start, end) = fields.next()?.split_once('-')?;
+        let _perms = fields.next()?;
+        let _offset = fields.next()?;
+        let _dev = fields.next()?;
+        let _inode = fields.next()?;
+        let path = fields.next()?.trim_start();
+        path.starts_with('/').then_some(Mapping {
+            start: u64::from_str_radix(start, 16).ok()?,
+            end: u64::from_str_radix(end, 16).ok()?,
+            path: path.strip_suffix(" (deleted)").unwrap_or(path),
+            deleted: path.ends_with(" (deleted)"),
+        })
+    })
+}
+
+/// The file a mapping is of, to read and to probe: by its path through the
+/// process's root (it may live in another mount namespace), unless the path
+/// no longer names it (the library was replaced under a running server: a
+/// package upgrade). Then the path is another file or none, and probes on it
+/// are not in the process: the mapping itself is followed.
+pub(crate) fn mapped_file(proc: &Path, pid: u32, mapping: &Mapping<'_>) -> String {
+    if mapping.deleted {
+        mapping.map_file(proc, pid)
+    } else {
+        format!("{}/{pid}/root{}", proc.display(), mapping.path)
+    }
 }
 
 /// TCP sockets that are listening right now.

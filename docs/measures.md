@@ -52,17 +52,6 @@ the answer's data was there), a timer (`waker_sleep`: a task that waits out a ti
 to send (`waker_client`). Each is a lower bound. For Go this costs
 some 10-13% of throughput on light requests.
 
-## OpenMP teams
-
-In a process attributed by thread that computes in parallel with GNU's OpenMP
-runtime (libgomp: PyTorch's Linux wheels bring their own), blame follows
-the threads of a team that take up a request's work, and shows their time on
-a CPU and waiting for one the same way: a forward pass of 4.5 ms whose thread
-was on a CPU 3.7 ms had 14.6 ms more of its team's. Not what a team's threads
-spin between regions, and not other OpenMP runtimes (LLVM's, Intel's) or
-thread pools of other kinds (ONNX Runtime's: there, one thread per request,
-`intra_op_num_threads=1`, is what is exact).
-
 ## A process's waits for a CPU
 
 With the summaries comes, per traced process, what all its threads waited

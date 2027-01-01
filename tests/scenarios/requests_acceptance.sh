@@ -30,13 +30,10 @@
 #                    waits (needs a directory on one: BLAME_FSVC_DIR, or this
 #                    checkout on one)
 # [13] park reasons  why a request's goroutine or task was on no thread
-# [14] OpenMP        the threads of a team that take up a request's parallel
-#                    work (GNU libgomp): their CPU and their wait for a CPU,
-#                    against a server that opens regions (needs -fopenmp)
-# [15] TLS           requests over TLS read from OpenSSL's calls (--tls), from
+# [14] TLS           requests over TLS read from OpenSSL's calls (--tls), from
 #                    the first ones after attaching to a busy server (needs
 #                    openssl)
-# [16] in flight     requests that have not ended are told as they are so far,
+# [15] in flight     requests that have not ended are told as they are so far,
 #                    with what each is in the middle of, against Go and tokio
 #                    servers whose requests each do one thing for long
 #
@@ -87,12 +84,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# With OpenMP where the compiler has it, for [14]; the rest does not use it.
-HAVE_OMP=1
-cc -O2 -Wall -pthread -fopenmp -o "$WORK/http_truth" "$SCN_DIR/../tools/http_truth.c" 2>/dev/null || {
-    HAVE_OMP=
-    cc -O2 -Wall -pthread -o "$WORK/http_truth" "$SCN_DIR/../tools/http_truth.c" || exit 1
-}
+cc -O2 -Wall -pthread -o "$WORK/http_truth" "$SCN_DIR/../tools/http_truth.c" || exit 1
 # HTTPS too where OpenSSL is there to build it with (HTTP_LOAD_TLS=1).
 if cc -O2 -Wall -pthread -DWITH_TLS -o "$WORK/http_load" "$SCN_DIR/../tools/http_load.c" -lssl -lcrypto 2>/dev/null \
     && openssl req -x509 -newkey rsa:2048 -nodes -keyout "$WORK/tls.key" -out "$WORK/tls.crt" \
@@ -348,14 +340,11 @@ want 12 && source "$SCN_DIR/requests/12-file-services.sh"
 # --- [13] why a goroutine is off its thread -------------------------------------
 want 13 && source "$SCN_DIR/requests/13-park-reasons.sh"
 
-# --- [14] OpenMP teams ----------------------------------------------------------
-want 14 && source "$SCN_DIR/requests/14-openmp.sh"
+# --- [14] TLS ---------------------------------------------------------------------
+want 14 && source "$SCN_DIR/requests/14-tls.sh"
 
-# --- [15] TLS ---------------------------------------------------------------------
-want 15 && source "$SCN_DIR/requests/15-tls.sh"
-
-# --- [16] in flight ---------------------------------------------------------------
-want 16 && source "$SCN_DIR/requests/16-in-flight.sh"
+# --- [15] in flight ---------------------------------------------------------------
+want 15 && source "$SCN_DIR/requests/15-in-flight.sh"
 
 echo
 echo "result: $PASS passed, $FAIL failed"

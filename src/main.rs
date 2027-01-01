@@ -61,9 +61,7 @@ use crate::{
 use attach::attach;
 use inbox::{Inbox, receive};
 use output::{Output, Request, RunEnd, Start, Summary};
-use process::{
-    ProcessNote, follow_openmp_functions, inspect_new_processes, raise_open_files_limit,
-};
+use process::{ProcessNote, inspect_new_processes, raise_open_files_limit};
 use summary::{aggregate, bpf_cost, read_groups};
 
 #[derive(Debug, Parser)]
@@ -118,8 +116,8 @@ pub struct Opt {
     max_requests: Option<u32>,
 
     /// Attribute by thread in every process, also where a Go or tokio
-    /// runtime was recognised, and follow no OpenMP teams: no probes in the
-    /// processes' own code. By default blame follows goroutines and tokio
+    /// runtime was recognised: no probes in the processes' own code. By
+    /// default blame follows goroutines and tokio
     /// tasks, the ones a request spawns too, and why they wait.
     #[clap(long)]
     threads_only: bool,
@@ -346,7 +344,6 @@ async fn run(opt: Opt) -> Result<()> {
                 process::warn_of_children(Path::new("/proc"), &opt.pids, &mut children_warned);
             }
             _ = drain.tick() => {
-                follow_openmp_functions(&attached);
                 events.drain()?;
                 take_requests(&inbox, &mut resolver, &opt, skel, &mut places, out);
             }
