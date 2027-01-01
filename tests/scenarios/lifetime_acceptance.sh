@@ -323,7 +323,7 @@ want 5 && {
 echo
 echo "[5] a server restarted under the agent: its probes come off"
 if ! tt_build 2>"$WORK/tt_build.log"; then
-    skip "tokio_truth did not build: $(tail -1 "$WORK/tt_build.log")"
+    bad "tokio_truth did not build: $(tail -1 "$WORK/tt_build.log")"
 else
     start_agent "$WORK/restart.log" --kv && {
         before=$(agent_fds)
@@ -431,7 +431,7 @@ elif ! openssl req -x509 -newkey rsa:2048 -nodes -keyout "$WORK/tls.key" -out "$
         -days 1 -subj /CN=localhost >/dev/null 2>&1; then
     bad "could not make a certificate"
 elif ! ttt_build 2>"$WORK/ttt_build.log"; then
-    skip "tokio_truth with TLS did not build: $(tail -1 "$WORK/ttt_build.log")"
+    bad "tokio_truth with TLS did not build: $(tail -1 "$WORK/ttt_build.log")"
 else
     # A copy of libssl that no other process of the machine maps.
     mkdir -p "$WORK/ssl"

@@ -405,10 +405,12 @@ rt() {
 want 13 && {
 echo "[13] a Go server"
 GO_CMD="${GO:-$(command -v go || true)}"
-if [[ -n "$GO_CMD" ]] && (cd "$SCN_DIR/../tools/go_truth" && GOTOOLCHAIN=local "$GO_CMD" build -o "$WORK/go_truth" .); then
+if [[ -z "$GO_CMD" ]]; then
+    note "no Go toolchain (set GO or put go on PATH): skipped"
+elif (cd "$SCN_DIR/../tools/go_truth" && GOTOOLCHAIN=local "$GO_CMD" build -o "$WORK/go_truth" .); then
     rt go "$WORK/go_truth"
 else
-    note "no Go toolchain (set GO or put go on PATH), or the server did not build: skipped"
+    bad "go: the test server did not build"
 fi
 }
 
@@ -419,7 +421,7 @@ tt_build() { cargo build --release --quiet "$@" --manifest-path "$SCN_DIR/../too
 if { tt_build --offline 2>/dev/null || tt_build; }; then
     rt tokio "$TT_TARGET/release/tokio_truth"
 else
-    note "the tokio server did not build: skipped"
+    bad "tokio: the test server did not build"
 fi
 }
 
