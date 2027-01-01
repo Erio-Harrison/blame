@@ -53,7 +53,9 @@ Without `--tui` or `--json`: each request that took `--above` or more, as it
 ends, on a few lines: when, how long, its status, what it was, the service
 and the process; then its time on a CPU, waiting for one and blocked, by what
 it was blocked on; why its goroutine or task was on no thread; what the units
-it spawned did; its downstream calls; with `--where`, the places it waited
+it spawned did; its downstream calls; for a response written in more than
+one go (a stream of events, say), when its first byte, the first byte of its
+body and the last so far were written; with `--where`, the places it waited
 at. Every `--interval` seconds, and at the end of the run, a summary follows:
 by service, by method, each process's waits for a CPU, and what was lost.
 

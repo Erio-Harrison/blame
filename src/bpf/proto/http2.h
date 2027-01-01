@@ -64,7 +64,16 @@ enum {
 #define H2_WAKE_BYTES (64 * 1024)
 
 /* What happened to a stream in one call. */
-enum { H2_EV_OPEN = 1, H2_EV_END, H2_EV_RST };
+enum {
+	H2_EV_OPEN = 1,
+	H2_EV_END,
+	H2_EV_RST,
+	/* The server wrote a frame of the stream's response that does not end it: its headers; data. */
+	H2_EV_HEAD,
+	H2_EV_DATA,
+	/* As H2_EV_END, by a frame of data. */
+	H2_EV_END_DATA,
+};
 
 struct h2_event {
 	u32 sid;
@@ -86,13 +95,15 @@ struct h2_dir {
 	u32 cont_sid;
 	/* The payload being passed is a header block's: it goes to user space. */
 	u8 hb;
+	/* The frame that ends end_sid is one of data. */
+	u8 end_data;
 	/*
 	 * Bytes of this direction went by while it was not in step: it is not
 	 * followed from its first byte, even on a connection that is (kept
 	 * across getting in step: h2_sync).
 	 */
 	u8 missed;
-	u8 _pad[2];
+	u8 _pad;
 	/* Parts of header blocks seen in this direction so far. */
 	u32 hseq;
 	/* The frame being passed ends this stream, once all of it has gone by; 0 = none. */
@@ -140,6 +151,8 @@ struct h2_run {
 	u32 si;
 	/* The highest stream the client has opened (in and out). */
 	u32 max_sid;
+	/* The stream of the last frame of data written in this call that did not end it. */
+	u32 data_sid;
 	u32 nev;
 	/* Steps of the call's allowance used so far. */
 	u32 steps;
@@ -251,8 +264,9 @@ static __always_inline void h2_stream_end(struct h2_run *x, u32 sid)
 static __always_inline void h2_frame_done(struct h2_run *x)
 {
 	if (x->h.end_sid) {
-		h2_emit(x, H2_EV_END, x->h.end_sid);
+		h2_emit(x, x->h.end_data ? H2_EV_END_DATA : H2_EV_END, x->h.end_sid);
 		x->h.end_sid = 0;
+		x->h.end_data = 0;
 	}
 }
 
@@ -288,10 +302,18 @@ static __always_inline void h2_frame(struct h2_run *x, u8 type, u8 flags, u32 si
 		} else if (flags & H2_END_STREAM) {
 			h2_stream_end(x, sid);
 		}
+		if (x->is_tx && !(flags & H2_END_STREAM))
+			h2_emit(x, H2_EV_HEAD, sid);
 		break;
 	case H2_DATA:
-		if (flags & H2_END_STREAM)
+		if (flags & H2_END_STREAM) {
 			h2_stream_end(x, sid);
+			h->end_data = x->is_tx;
+		} else if (x->is_tx && sid != x->data_sid) {
+			/* Once for the frames of a stream that follow one another in a call. */
+			x->data_sid = sid;
+			h2_emit(x, H2_EV_DATA, sid);
+		}
 		break;
 	case H2_RST_STREAM:
 		h2_emit(x, H2_EV_RST, sid);

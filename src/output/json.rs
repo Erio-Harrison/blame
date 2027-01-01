@@ -117,7 +117,7 @@ impl Output for Json {
 }
 
 /// Bumped when a field changes meaning or goes away; adding fields does not.
-pub const FORMAT: u32 = 1;
+pub const FORMAT: u32 = 2;
 
 /// `2026-11-13T10:24:59.414123Z` for nanoseconds since the Unix epoch.
 pub fn rfc3339(unix_ns: i128) -> Option<String> {
@@ -195,6 +195,11 @@ pub fn process_cpu(window_s: Option<u64>, pid: u32, over_ns: u64, cpu: &ProcCpu)
     })
 }
 
+/// `at_ns` (boot time) as time since the request's start; `None` for 0.
+fn since_start(event: &RequestEvent, at_ns: u64) -> Option<u64> {
+    (at_ns != 0).then(|| at_ns.saturating_sub(event.hdr.ts_boot_ns))
+}
+
 /// A request that took at least the threshold.
 pub fn call(
     event: &RequestEvent,
@@ -240,6 +245,11 @@ pub fn call(
         "protocol": if http2 { "http2" } else { "http1" },
         "tls": event.flags & REQ_F_TLS != 0,
         "outcome": outcome,
+        "response": {
+            "first_byte_ns": since_start(event, event.resp_ns),
+            "first_body_byte_ns": since_start(event, event.resp_body_ns),
+            "last_write_ns": since_start(event, event.resp_last_ns),
+        },
         "service": service,
         "pid": event.hdr.pid,
         "server_port": event.lport,
@@ -568,7 +578,7 @@ fn fields_of_records() -> Value {
         "records": {
             "start": {
                 "about": "First record of a run.",
-                "format": "Version of this format; changes when a field changes meaning or goes away.",
+                "format": "Version of this format; changes when a field changes meaning or goes away. 2: `time.off_thread_by_why.network_ns` no longer holds the waits on the request's own connection and on connections the process called out on, which are `client_ns` and `downstream_ns`; `downstream` is no longer given from TLS ciphertext or on HTTP/2 connections; `response` is new.",
                 "blame": "Version of the agent.",
                 "threshold_ns": "Requests at least this slow are listed as `call` records (--above).",
                 "window_s": "Seconds between summaries; 0: only at the end (--interval).",
@@ -623,6 +633,7 @@ fn fields_of_records() -> Value {
                 "grpc_status": "http2, answered calls: the `grpc-status` the server sent. null: none was sent (not gRPC) or it is not known (on a connection older than the agent, only where the process's headers are read: see `trace_id`; with tonic, only for a call whose handler is followed: not for one whose handler task was spawned before the agent had found where such tasks keep their stream id, in its first calls, which has no `time` either). Absent for calls that were reset.",
                 "request": "http1: method and path, without the query string, up to 64 bytes.",
                 "http_status": "The response status. http1: null when not seen. http2: the `:status` of answered calls (of the response itself, not an interim 1xx); null: not known (on a connection older than the agent a status the server sent before may not be readable). Absent for http2 calls that were reset.",
+                "response": "The response as the server wrote it, each as time since `start`, in ns: {first_byte_ns (the first byte of its head: the status line, or an HTTP/2 stream's first HEADERS frame), first_body_byte_ns (the first byte of its body: of a stream of events, when the first one went out; null for a response with no body), last_write_ns (the last write of any of it so far: in `call_in_flight`, how long ago the stream last moved)}. When the write was made, not when the client had it. null: not yet, or not seen.",
                 "downstream": "http1, only if downstream calls were seen to be the request's: {calls, wait_ns (first write to last read), first_byte_ns, transfer_ns}. A call is a write on a connection this process opened and the reads that answer it, taken from bytes that can be read: not from a TLS connection's ciphertext (a handshake's turns look like calls, and what is inside is not known), whose calls are timed only where its plaintext is read (`--tls`, in a process whose library is known); and not on a connection that speaks HTTP/2 (told by its preface or its frames, or by the process's own HTTP/2 client where that is followed), which carries many calls at once. The time of either is in `time` alone. A call is the request's when its own thread, goroutine or task wrote it, or woke the one that did (net/http's and hyper's pooled clients, where the connection has a goroutine or task of its own; needs `why goroutines park` / `why tasks wait` followed, see `process.note`). With tokio, where a task is scheduled once however often it is woken before it runs, the one a call's answer is handed to says whose it was: the task that read the answer wakes the request's own. Not seen so: a tokio call whose answer is handed to a task that was not waiting (it had been woken already, or polls several calls at once: the count is then short), and a call whose connection carried another request's at the same time (`req_down_mixed` in `health`). The time itself is in `time` either way.",
                 "spawned": "Only if the request spawned goroutines or tasks (the units bound to it spawned them while they were; what those spawned counts too): {count, on_cpu_ns, on_cpu_reclaim_ns, interrupts_ns, runq_ns, blocked_downstream_ns, blocked_client_ns, blocked_disk_ns, blocked_memory_ns, blocked_file_service_ns, blocked_file_service_lock_ns, blocked_other_ns}, as in `time` but for them. Not part of `time`: they run side by side with the handler and with each other, so the sum can exceed `duration_ns`. Their time after the request ended is not counted. tokio's `spawn_blocking` closures (and so `tokio::fs` calls) count as spawned tasks.",
             },

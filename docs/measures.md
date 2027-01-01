@@ -57,6 +57,15 @@ the answer's data was there), a timer (`waker_sleep`: a task that waits out a ti
 to send (`waker_client`). Each is a lower bound. For Go this costs
 some 10-13% of throughput on light requests.
 
+## When the response began
+
+For each request, when the server wrote the first byte of its response, the
+first byte of the response's body, and the last of it so far (`response` in
+`--json`): HTTP/1.1 and HTTP/2, whatever the runtime, with TLS from the
+plaintext. A stream of events that took long to begin is told from one that
+began at once and went on long; a request in flight shows when its stream
+last moved. It is when the write was made, not when the client had it.
+
 ## A process's waits for a CPU
 
 With the summaries comes, per traced process, what all its threads waited
@@ -203,7 +212,9 @@ the thread.
 
 ## Not covered yet
 
-TLS other than the above, io_uring, a time breakdown for
+What goes over a connection after it is upgraded (WebSocket messages: the
+upgrade itself is a request, the messages after it are not followed), TLS
+other than the above, io_uring, a time breakdown for
 HTTP/2 servers other than grpc-go, Go's net/http and those on tokio (they get
 latency, method, status and trace id), and runtimes other than Go and tokio
 (they are seen thread by thread).

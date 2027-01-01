@@ -456,6 +456,13 @@ pub struct RequestEvent {
     pub parked_client_ns: u64,
     /// The same on a connection the process called out on (an answer).
     pub parked_down_ns: u64,
+    /// The response as the server wrote it (boot time): its first byte.
+    /// 0: not yet, or not seen.
+    pub resp_ns: u64,
+    /// The first byte of its body.
+    pub resp_body_ns: u64,
+    /// The last written so far.
+    pub resp_last_ns: u64,
 }
 
 /// [`RequestEvent::bits`]: [`RequestEvent::before_handler_runnable_ns`] is known.
@@ -1003,7 +1010,8 @@ const _: () = {
     assert!(offset_of!(ProcCfg, tokio_task_id) == 12);
     assert!(size_of::<UnitKey>() == 16);
     assert!(offset_of!(UnitKey, id) == 8);
-    assert!(size_of::<RequestEvent>() == 1048);
+    assert!(size_of::<RequestEvent>() == 1072);
+    assert!(offset_of!(RequestEvent, resp_ns) == 1048);
     assert!(offset_of!(RequestEvent, parked_client_ns) == 1032);
     assert!(offset_of!(RequestEvent, open_at) == 984);
     assert!(offset_of!(RequestEvent, before_handler_runnable_ns) == 976);

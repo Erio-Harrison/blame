@@ -377,6 +377,41 @@ PY
         # the last byte of its record is, and waker_cpu counts from then
         # as it does without TLS.
         AGENT_EXTRA=--tls h2_case h2-http-tls https2 net/http 1 16 "/c?cpu=300&d=500" 93 -- "$WORK/h2_front" backtls2
+        # When a response began: a server that sends the headers, logs
+        # when, and writes the body 2 ms later. The first byte of the
+        # response and the first byte of its body are told apart, each
+        # where the server's log has it, over HTTP/2 (through the front)
+        # and HTTP/1.1 (in chunks), each through a front that calls it so.
+        #
+        # resp_case NAME FRONT_MODE
+        resp_case() {
+            local name=$1 mode=$2 resp
+            spawn "$WORK/h2_front" back "$BACKEND_PORT" "$WORK/h_$name.back"
+            SERVER_PID="${_TRACKED[-1]}"
+            spawn "$WORK/h2_front" "$mode" "$PORT" "$BACKEND_PORT" "$WORK/h_$name.front"
+            sleep 0.5
+            if ! start_agent "$WORK/h_$name.log" --pid "$SERVER_PID"; then
+                stop_servers
+                return
+            fi
+            HTTP_LOAD_TRACE=1 load 8 "$DUR" 1000 "/c?d=300&hd=2000&size=200"
+            stop_agent
+            stop_servers
+            run_checker resp "$WORKLOADS/resp_check.py" "$WORK/h_$name.back" "$WORK/h_$name.log" 2000
+            note "$resp"
+            CHECK=$resp
+            (( $(val n) > 500 && $(val head_ok) * 100 >= $(val n) * 99 )) \
+                && ok "$name: the response's first byte is when the server sent its headers ($(val head_ok) of $(val n), median $(val head_us)us in)" \
+                || bad "$name: first byte: $(val head_ok) of $(val n) where the server sent its headers"
+            (( $(val n) > 500 && $(val body_ok) * 100 >= $(val n) * 99 )) \
+                && ok "$name: the first byte of its body is when the server wrote it, 2000us later ($(val body_ok) of $(val n), median $(val body_us)us after)" \
+                || bad "$name: first body byte: $(val body_ok) of $(val n) right, median $(val body_us)us after the first byte (2000us the server waited)"
+            (( $(val n) > 500 && $(val last_ok) == $(val n) )) \
+                && ok "$name: the last write is between the two and the request's end" \
+                || bad "$name: last write: $(val last_ok) of $(val n) between the body's first byte and the end"
+        }
+        resp_case resp-h2 http
+        resp_case resp-h1 http1
         # A backend called over TLS, HTTP/1.1, each call on a connection
         # of its own. The socket calls carry ciphertext, a handshake's
         # turns among it: no call is timed from that. With the library's

@@ -172,6 +172,8 @@ struct http_run {
 	u64 connect_new;
 	/* Responses finished (response side). */
 	u32 ndone;
+	/* Bit i: bytes of the body of the i-th response to finish went by (response side). */
+	u64 body_mask;
 	/* Bit i: the i-th response still to finish answers a HEAD; a CONNECT. */
 	u32 head_mask;
 	u32 connect_mask;
@@ -897,6 +899,8 @@ static long http_step(u32 i, void *ctx)
 	if (h->st == HS_BODY || h->st == HS_CHUNK_DATA || h->st == HS_PROXY_SKIP) {
 		u64 k = h->remain < left ? h->remain : left;
 
+		if (k && h->st != HS_PROXY_SKIP && x->ndone < 64)
+			x->body_mask |= 1ull << x->ndone;
 		x->so += k;
 		h->remain -= k;
 		if (h->remain == 0) {
@@ -912,6 +916,8 @@ static long http_step(u32 i, void *ctx)
 		return 0;
 	}
 	if (h->st == HS_BODY_EOF) {
+		if (left && x->ndone < 64)
+			x->body_mask |= 1ull << x->ndone;
 		x->so += left;
 		return 0;
 	}

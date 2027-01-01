@@ -212,6 +212,7 @@ static __always_inline void h2_run_begin(struct h2_run *x, const struct h2_dir *
 		x->sl[i] = d->len[i];
 	}
 	x->max_sid = max_sid;
+	x->data_sid = 0;
 	x->nev = 0;
 	x->steps = 0;
 	x->is_tx = !rx;
@@ -307,9 +308,27 @@ __noinline u64 h2_close(struct conn *c, struct carrier *cr, struct h2_run *x, u3
 	 * then, which is not nothing, and at worst a walk that finds none.
 	 */
 	__sync_fetch_and_sub(&c->h2_open, 1);
+	if (x->is_tx && x->ev[i].kind != H2_EV_RST)
+		resp_wrote(id, x->now, x->ev[i].kind == H2_EV_END_DATA);
 	/* Answered, or reset by the side whose bytes these are. */
-	flags = x->ev[i].kind == H2_EV_END ? 0 : x->is_tx ? REQ_F_RESET_SERVER : REQ_F_RESET_CLIENT;
+	flags = x->ev[i].kind == H2_EV_RST ? x->is_tx ? REQ_F_RESET_SERVER : REQ_F_RESET_CLIENT : 0;
 	return req_end_mark(id, x->now, 0, flags, &cr->unit, x->tid, !flags) ? id : 0;
+}
+
+/* The i-th event of the batch in `x`: the server wrote of a stream's response. */
+static __noinline int h2_wrote(struct h2_run *x, u32 i)
+{
+	struct stream_key key = {};
+	u64 *id;
+
+	if (!x || i >= H2_BATCH)
+		return 0;
+	key.sk = x->sk;
+	key.sid = x->ev[i].sid;
+	id = bpf_map_lookup_elem(&REQ_STREAMS, &key);
+	if (id)
+		resp_wrote(*id, x->now, x->ev[i].kind == H2_EV_DATA);
+	return 0;
 }
 
 /* Act on the stream events gathered so far, in order. */
@@ -322,6 +341,10 @@ static __always_inline void h2_apply(struct conn *c, struct carrier *cr, struct 
 			break;
 		if (x->ev[i].kind == H2_EV_OPEN) {
 			h2_open(c, cr, x, i);
+			continue;
+		}
+		if (x->ev[i].kind == H2_EV_HEAD || x->ev[i].kind == H2_EV_DATA) {
+			h2_wrote(x, i);
 			continue;
 		}
 		id = h2_close(c, cr, x, i);

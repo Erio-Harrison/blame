@@ -51,6 +51,7 @@ static __always_inline struct http_run *http_parse(struct conn *c, struct call_d
 	x->trace_mask = 0;
 	x->trace_prev_ok = 0;
 	x->ndone = 0;
+	x->body_mask = 0;
 	x->desync = 0;
 	x->upgraded = 0;
 	x->si = 0;
@@ -435,12 +436,20 @@ static __always_inline void on_client_write(struct conn *c, struct carrier *cr, 
 		if (c->popped != c->pushed && cr->req_id &&
 		    cr->req_id == c->queue[c->popped & (REQ_QUEUE - 1)])
 			unbind_once(cr);
+		if (c->popped != c->pushed)
+			resp_wrote(c->queue[c->popped & (REQ_QUEUE - 1)], now,
+				   (x->body_mask >> (i & 63)) & 1);
 		id = http_answered(c, cr, x, i, now);
 		if (id) {
 			req_handler_settle(id);
 			req_end_of(id);
 		}
 	}
+	/* The response that is not finished yet: this call wrote some of it. */
+	if (c->popped != c->pushed && c->tx.st != HS_START && c->tx.st != HS_UNSYNC &&
+	    c->tx.st != HS_OPAQUE && x->ndone < 64)
+		resp_wrote(c->queue[c->popped & (REQ_QUEUE - 1)], now,
+			   (x->body_mask >> (x->ndone & 63)) & 1);
 	eof_body_written(c, cr);
 	if (x->upgraded) {
 		/* Anything pipelined behind the upgrade is not HTTP after all. */

@@ -600,6 +600,9 @@ mod test_event {
             open_at: Default::default(),
             parked_client_ns: 0,
             parked_down_ns: 0,
+            resp_ns: 0,
+            resp_body_ns: 0,
+            resp_last_ns: 0,
         }
     }
 }

@@ -43,6 +43,7 @@ def req(r):
     s = r.get("spawned") or {}
     d = r.get("downstream") or {}
     why = t.get("off_thread_by_why") or {}
+    resp = r.get("response") or {}
     status = r.get("grpc_status")
     fields = [
         ("id", k["req_id"]), ("start_ns", k["start_boot_ns"]), ("end_ns", k["end_boot_ns"]),
@@ -76,6 +77,9 @@ def req(r):
     fields += [
         ("blocked_fsvc_lock_ns", t.get("blocked_file_service_lock_ns", 0)),
         ("helper_fsvc_lock_ns", s.get("blocked_file_service_lock_ns", 0)),
+        ("resp_first_ns", resp.get("first_byte_ns") or 0),
+        ("resp_body_ns", resp.get("first_body_byte_ns") or 0),
+        ("resp_last_ns", resp.get("last_write_ns") or 0),
         ("before_handler_ns", t.get("before_handler_ns", 0)),
         ("before_handler_runnable_ns", t.get("before_handler_runnable_ns", -1)),
         ("after_handler_ns", t.get("after_handler_ns", 0)),

@@ -289,6 +289,10 @@ struct conn {
 };
 
 struct req_state {
+	/* The response as written so far: its first byte, the first of its body, the last (0: none yet). */
+	u64 resp_ns;
+	u64 resp_body_ns;
+	u64 resp_last_ns;
 	u64 start_ns;
 	u64 ready_ns;
 	u64 cgroup_id;

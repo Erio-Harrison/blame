@@ -64,13 +64,14 @@ impl Output for Text {
         let event = request.event;
         let _ = write!(
             self.out,
-            "{}{}{}",
+            "{}{}{}{}",
             render_request(
                 event,
                 request.what,
                 request.service,
                 self.config.wall_offset
             ),
+            response_line(event),
             in_flight_line(event, request.open),
             places::render(
                 request.waited,
@@ -291,6 +292,25 @@ pub fn render_request(
         out += &format!("      {attribution}\n");
     }
     out
+}
+
+/// When the response was written, since the request's start, for one written
+/// in more than one go (a stream) or not over yet: its first byte, the first
+/// byte of its body, the last write so far.
+fn response_line(event: &RequestEvent) -> String {
+    let since = |at: u64| at.saturating_sub(event.hdr.ts_boot_ns);
+    if event.resp_ns == 0 || (event.resp_last_ns == event.resp_ns && !event.in_flight()) {
+        return String::new();
+    }
+    let body = match event.resp_body_ns {
+        0 => "-".to_string(),
+        at => fmt_ns(since(at)),
+    };
+    format!(
+        "      response first_byte={} first_body_byte={body} last_write={}\n",
+        fmt_ns(since(event.resp_ns)),
+        fmt_ns(since(event.resp_last_ns)),
+    )
 }
 
 /// For a request that has not ended: that it has not, and what its own
@@ -525,6 +545,32 @@ mod tests {
         assert_eq!(b.off_thread_ns, 100_000_000);
         assert_eq!(b.queued_ns, Some(15_000));
         assert_eq!(b.observed_pct, Some(75));
+    }
+
+    #[test]
+    fn a_response_written_in_more_than_one_go_says_when() {
+        let mut e = event("GET /a");
+        assert_eq!(response_line(&e), "");
+        let start = e.hdr.ts_boot_ns;
+        // One write: it says nothing the request's end does not.
+        e.resp_ns = start + 5_000_000;
+        e.resp_body_ns = e.resp_ns;
+        e.resp_last_ns = e.resp_ns;
+        assert_eq!(response_line(&e), "");
+        e.resp_body_ns = start + 700_000_000;
+        e.resp_last_ns = start + 1_100_000_000;
+        assert_eq!(
+            response_line(&e),
+            "      response first_byte=5.0ms first_body_byte=700.0ms last_write=1.1s\n"
+        );
+        // In flight with only its head out.
+        e.resp_body_ns = 0;
+        e.resp_last_ns = e.resp_ns;
+        e.bits = crate::wire::REQ_B_IN_FLIGHT;
+        assert_eq!(
+            response_line(&e),
+            "      response first_byte=5.0ms first_body_byte=- last_write=5.0ms\n"
+        );
     }
 
     #[test]
