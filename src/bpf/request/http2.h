@@ -483,6 +483,29 @@ static __always_inline bool h2_call(struct conn *c, u64 sk, struct carrier *cr, 
 	return true;
 }
 
+/*
+ * Whether the downstream connection `c` speaks HTTP/2, by this call's bytes:
+ * told as a client connection's is (proto/http2.h), with the sides the
+ * other way round, the preface being what this process writes. Its calls
+ * are streams then, not a write and the reads that answer it.
+ */
+static __always_inline int down_h2(struct conn *c, bool rx, struct call_data *d)
+{
+	/* h2rx: the direction the client's side speaks, which is written here. */
+	struct h2_dir *dir = rx ? &c->h2tx : &c->h2rx;
+
+	if (h2_sync(dir, !rx, c->fresh, d)) {
+		c->proto = PROTO_HTTP2;
+		/* What a write before opened is no call. */
+		c->sent_ns = 0;
+		c->owner_req = 0;
+		return 1;
+	}
+	if (d->total)
+		dir->missed = 1;
+	return 0;
+}
+
 /* A call on a client connection: HTTP/2's if that is what it speaks (h2_call), HTTP/1's if not. */
 static __always_inline void on_client_data(struct conn *c, u64 sk, struct carrier *cr, bool rx,
 					   struct call_data *d, u64 now)

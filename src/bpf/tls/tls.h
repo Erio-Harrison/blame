@@ -45,7 +45,7 @@ struct {
 	__type(value, u64);
 } TLS_SESSIONS SEC(".maps");
 
-/* A client connection on `sk` is a TLS one from now on. */
+/* The connection on `sk` is a TLS one from now on, its plaintext read from the library. */
 static __always_inline void tls_mark(struct sock *sk)
 {
 	u64 key = (u64)sk;
@@ -65,8 +65,19 @@ static __always_inline void tls_mark(struct sock *sk)
 			return;
 	}
 	/* 2: seen to begin with a handshake, not read yet (request/calls.h). */
-	if (c->cls != CONN_CLIENT || c->tls == 1)
+	if (c->tls == 1)
 		return;
+	if (c->cls != CONN_CLIENT) {
+		/*
+		 * One this process opened: its socket calls carry ciphertext,
+		 * and what their writes opened are no calls (request/calls.h:
+		 * on_down_data).
+		 */
+		c->tls = 1;
+		c->sent_ns = 0;
+		c->owner_req = 0;
+		return;
+	}
 	c->tls = 1;
 	bump(TLS_FOLLOWED);
 	/*
@@ -186,7 +197,7 @@ static __always_inline void tls_feed_here(struct carrier *cr, u64 sk, u64 buf, u
 	d->base[0] = buf;
 	d->len[0] = n;
 	d->total = n;
-	on_data((struct sock *)sk, cr, read, d, true);
+	on_data((struct sock *)sk, cr, read, d, true, false);
 	scratch_release(cr);
 }
 

@@ -404,8 +404,17 @@ static __always_inline void h2c_new(u64 sk, bool synced, u64 how)
 	h->synced = synced;
 	h->gen = bpf_get_prandom_u32();
 	h->conn = conn_id_at(sk);
-	if (!bpf_map_update_elem(&H2C_CONNS, &sk, h, how))
+	if (!bpf_map_update_elem(&H2C_CONNS, &sk, h, how)) {
+		/* Known to speak HTTP/2, where its bytes do not show it (TLS): request/http1.h, down_h2. */
+		struct conn *c = bpf_map_lookup_elem(&REQ_CONNS, &sk);
+
+		if (c && c->cls == CONN_DOWN) {
+			c->proto = PROTO_HTTP2;
+			c->sent_ns = 0;
+			c->owner_req = 0;
+		}
 		bump(H2C_FOLLOWED);
+	}
 }
 
 /*

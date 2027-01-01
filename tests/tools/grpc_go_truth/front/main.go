@@ -5,7 +5,10 @@
 //
 //	front grpc PORT BACKEND_PORT LOGFILE   unary /x.S/U of the grpc_go_truth server
 //	front http PORT BACKEND_PORT LOGFILE   GET over h2c, to `front back`
+//	front https PORT BACKEND_PORT LOGFILE  GET over HTTP/1.1 on TLS, to `front backtls`,
+//	                                       on a connection of its own for each call in flight
 //	front back PORT LOGFILE                an h2c server
+//	front backtls PORT LOGFILE             an HTTP/1.1 server on TLS, with a certificate it makes
 //
 // Query parameters of the front: cpu=US spin before the call, alloc=KB of
 // garbage made before it (in 1 KB pieces: work for the collector), d=US what
@@ -27,8 +30,14 @@ package main
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
 	"fmt"
 	"io"
+	"math/big"
 	"net"
 	"net/http"
 	"os"
@@ -119,16 +128,36 @@ func (raw) Unmarshal(d []byte, v any) error {
 }
 func (raw) Name() string { return "proto" }
 
+// A certificate for 127.0.0.1, signed by itself.
+func selfSigned() tls.Certificate {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		panic(err)
+	}
+	tmpl := &x509.Certificate{SerialNumber: big.NewInt(1), NotBefore: time.Now().Add(-time.Hour),
+		NotAfter: time.Now().Add(24 * time.Hour), IPAddresses: []net.IP{net.IPv4(127, 0, 0, 1)}}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		panic(err)
+	}
+	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
+}
+
 func main() {
 	if len(os.Args) < 4 {
-		fmt.Fprintln(os.Stderr, "usage: front grpc|http PORT BACKEND_PORT LOGFILE | front back PORT LOGFILE")
+		fmt.Fprintln(os.Stderr, "usage: front grpc|http|https PORT BACKEND_PORT LOGFILE | front back|backtls PORT LOGFILE")
 		os.Exit(2)
 	}
-	var h2c http.Protocols
+	var h2c, h1 http.Protocols
 	h2c.SetUnencryptedHTTP2(true)
-	if os.Args[1] == "back" {
+	h1.SetHTTP1(true)
+	if os.Args[1] == "back" || os.Args[1] == "backtls" {
 		logOnSignal(os.Args[3])
-		srv := &http.Server{Addr: "127.0.0.1:" + os.Args[2], Protocols: &h2c,
+		protos := &h2c
+		if os.Args[1] == "backtls" {
+			protos = &h1
+		}
+		srv := &http.Server{Addr: "127.0.0.1:" + os.Args[2], Protocols: protos,
 			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				t0 := boot()
 				time.Sleep(time.Duration(param(r, "d")) * time.Microsecond)
@@ -145,6 +174,11 @@ func main() {
 				}
 				record('T', traceOf(r.Header.Get("traceparent")), t0, boot())
 			})}
+		if os.Args[1] == "backtls" {
+			srv.TLSConfig = &tls.Config{Certificates: []tls.Certificate{selfSigned()}}
+			fmt.Fprintln(os.Stderr, srv.ListenAndServeTLS("", ""))
+			os.Exit(1)
+		}
 		fmt.Fprintln(os.Stderr, srv.ListenAndServe())
 		os.Exit(1)
 	}
@@ -167,10 +201,16 @@ func main() {
 			err := cc.Invoke(ctx, "/x.S/U", &msg, &rep, co)
 			return boot(), err
 		}
-	case "http":
+	case "http", "https":
 		cl := &http.Client{Transport: &http.Transport{Protocols: &h2c}}
+		scheme := "http"
+		if os.Args[1] == "https" {
+			scheme = "https"
+			cl.Transport = &http.Transport{Protocols: &h1, MaxIdleConnsPerHost: 256,
+				TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}
+		}
 		call = func(tp string, r *http.Request) (int64, error) {
-			req, _ := http.NewRequest("GET", "http://"+backend+"/b?"+r.URL.RawQuery, nil)
+			req, _ := http.NewRequest("GET", scheme+"://"+backend+"/b?"+r.URL.RawQuery, nil)
 			if tp != "" {
 				req.Header.Set("traceparent", tp)
 			}
@@ -183,7 +223,7 @@ func main() {
 			return h, resp.Body.Close()
 		}
 	default:
-		fmt.Fprintln(os.Stderr, "front: grpc, http or back")
+		fmt.Fprintln(os.Stderr, "front: grpc, http, https, back or backtls")
 		os.Exit(2)
 	}
 	logOnSignal(os.Args[4])

@@ -305,6 +305,11 @@ PY
         (( $(val n) > 500 && $(val early) == 0 )) \
             && ok "$name: no request starts before the client could send it" \
             || bad "$name: $(val early) of $(val n) requests started before the answer before them on their connection"
+        # The backend's connection speaks HTTP/2: its writes and reads are
+        # frames of many streams, and none of them is timed as a call.
+        (( $(val n) > 500 && $(val timed) == 0 )) \
+            && ok "$name: no write on the HTTP/2 connection is timed as a call and its answer" \
+            || bad "$name: $(val timed) of $(val n) requests have downstream calls timed on an HTTP/2 connection"
         # The connection followed from its preface, every read of it walked
         # to its end, every frame the client handled placed (a handful at
         # most). Counters that are not printed fail: they are not zero.
@@ -331,6 +336,45 @@ PY
         && GOTOOLCHAIN=local "$PK_GO" build -o "$WORK/h2_grpc_back" ./server) 2>"$WORK/h2_build.log"; then
         h2_case h2-grpc grpc grpc-go 1 16 "/c?cpu=300&d=500" 93 -- "$WORK/h2_grpc_back"
         h2_case h2-http http net/http 1 16 "/c?cpu=300&d=500" 93 -- "$WORK/h2_front" back
+        # One request at a time: every write on the backend's connection
+        # is one request's, and the reads after it look like its answer.
+        h2_case h2-http-one http net/http 1 1 "/c?cpu=300&d=500" "" -- "$WORK/h2_front" back
+        # A backend called over TLS, HTTP/1.1, each call on a connection
+        # of its own. The socket calls carry ciphertext, a handshake's
+        # turns among it: no call is timed from that. With the library's
+        # plaintext read (--tls) each request has its one call, from its
+        # write to the last of its answer.
+        #
+        # down_tls_case NAME none|calls [AGENT OPTION...]
+        down_tls_case() {
+            local name=$1 want=$2
+            shift 2
+            spawn "$WORK/h2_front" backtls "$BACKEND_PORT" "$WORK/h_$name.back"
+            spawn "$WORK/h2_front" https "$PORT" "$BACKEND_PORT" "$WORK/h_$name.front"
+            SERVER_PID="${_TRACKED[-1]}"
+            sleep 0.5
+            if ! start_agent "$WORK/h_$name.log" --pid "$SERVER_PID" "$@"; then
+                stop_servers
+                return
+            fi
+            HTTP_LOAD_TRACE=1 load 8 "$DUR" 0 "/c?cpu=100&d=2000"
+            stop_agent
+            stop_servers
+            run_checker CHECK "$WORKLOADS/h2_chain_check.py" "$WORK/h_$name.front" "$WORK/h_$name.back" "$WORK/h_$name.log"
+            [[ -n "$CHECK" ]] || return
+            note "$CHECK"
+            if [[ $want == none ]]; then
+                (( $(val n) > 500 && $(val timed) == 0 )) \
+                    && ok "$name: nothing of a TLS connection's ciphertext is timed as a call ($(val n) requests)" \
+                    || bad "$name: $(val timed) of $(val n) requests have calls timed from ciphertext"
+            else
+                (( $(val n) > 500 && $(val once) * 100 >= $(val n) * 99 && $(val wait_ok) * 100 >= $(val once) * 99 )) \
+                    && ok "$name: each request's call over TLS is timed once, from the plaintext ($(val once) of $(val n), $(val wait_ok) within the call)" \
+                    || bad "$name: $(val once) of $(val n) requests with one call, $(val wait_ok) within the call, $(val timed) timed"
+            fi
+        }
+        down_tls_case down-tls-unread none
+        down_tls_case down-tls-read calls --tls
         # 128 calls in flight, the headers of each answer sent 3 ms before
         # its body: a read of the connection brings the frames of a hundred
         # streams and more, the body of each in a later read than its headers.

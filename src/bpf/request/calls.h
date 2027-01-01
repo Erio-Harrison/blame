@@ -41,8 +41,74 @@ static __noinline bool tls_hello(struct sock *sk, struct conn *c, struct carrier
 	return true;
 }
 
+/* TLS records a write must chain through to its end to be taken for ciphertext. */
+#define TLS_CHAIN 8
+
+/*
+ * Whether the bytes of a write are TLS records, one after the other to
+ * exactly where the write ends: each a content type of TLS's (20 to 23),
+ * version 3.x and a length a record may have. A handshake's first message
+ * is one, and so is what a session sends later, so a connection's
+ * ciphertext is known also where its handshake is not its first bytes (a
+ * database asked for TLS first) or was not seen. A global function,
+ * checked once on its own.
+ */
+__noinline int tls_records(struct call_data *d)
+{
+	u64 off = 0;
+
+	if (!d || d->nseg != 1 || !d->base[0] || d->len[0] != d->total)
+		return 0;
+	for (int i = 0; i < TLS_CHAIN; i++) {
+		u8 h[5];
+
+		if (off + 5 > d->total ||
+		    bpf_probe_read_user(h, sizeof(h), (void *)(d->base[0] + off)))
+			return 0;
+		if (h[0] < 20 || h[0] > 23 || h[1] != 3 || h[2] > 4)
+			return 0;
+		/* A record's plaintext is at most 2^14 bytes; what protects it adds at most 2048. */
+		if (((u32)h[3] << 8 | h[4]) > 16384 + 2048)
+			return 0;
+		off += 5 + ((u32)h[3] << 8 | h[4]);
+		if (off == d->total)
+			return 1;
+	}
+	return 0;
+}
+
+/*
+ * A call on a connection this process opened. `tls`: its bytes are the
+ * plaintext of a TLS library's call. Only bytes that can be read say what
+ * the connection carries, and only they are timed as calls (request/http1.h):
+ * the socket calls' own, unless they were seen to be TLS records or a
+ * library's session is on the socket. Which request the unit works for,
+ * and what it is marked to wait for, is the socket calls' to say either
+ * way (`sock`: this is one, whatever its bytes). `start`: when a write began.
+ */
+static __always_inline void on_down_data(struct sock *sk, struct conn *c, struct carrier *cr,
+					 bool rx, struct call_data *d, bool tls, bool sock,
+					 u64 start, u64 now)
+{
+	bool clear;
+
+	if (!tls && !c->tls && !rx && tls_records(d)) {
+		/* Ciphertext, not read: what its writes opened before are no calls. */
+		c->tls = 2;
+		c->sent_ns = 0;
+		c->owner_req = 0;
+	}
+	clear = tls || !c->tls;
+	if (clear && c->proto != PROTO_HTTP2)
+		down_h2(c, rx, d);
+	if (rx)
+		on_down_read(c, cr, now, sock, clear);
+	else
+		on_down_write(sk, c, cr, start, sock, clear);
+}
+
 static __always_inline void on_data(struct sock *sk, struct carrier *cr, bool rx,
-				    struct call_data *d, bool tls)
+				    struct call_data *d, bool tls, bool in_call)
 {
 	u64 key = (u64)sk;
 	u64 now = bpf_ktime_get_boot_ns();
@@ -52,6 +118,17 @@ static __always_inline void on_data(struct sock *sk, struct carrier *cr, bool rx
 		c = conn_new(sk, 0, scratch_of(cr));
 		if (!c)
 			return;
+	}
+	if (c->cls == CONN_DOWN) {
+		/* The write this is of, or that a library's call made on this socket; else from here. */
+		u64 start = (in_call || cr->tls_sk == key) && cr->sc_ns && cr->sc_ns < now ?
+				    cr->sc_ns :
+				    now;
+
+		settle_cpu(cr, now);
+		unit_doing(cr, now, BIND_RUNNING);
+		on_down_data(sk, c, cr, rx, d, tls, in_call, start, now);
+		return;
 	}
 	if (!tls && rx && tls_hello(sk, c, cr, d)) {
 		ready_taken(c);
@@ -66,14 +143,7 @@ static __always_inline void on_data(struct sock *sk, struct carrier *cr, bool rx
 	settle_cpu(cr, now);
 	/* What was settled is the request's now: its unit's open stretch starts again here. */
 	unit_doing(cr, now, BIND_RUNNING);
-	if (c->cls == CONN_DOWN) {
-		if (rx)
-			on_down_read(c, cr, now);
-		else
-			on_down_write(sk, c, cr, cr->sc_ns && cr->sc_ns < now ? cr->sc_ns : now);
-	} else {
-		on_client_data(c, key, cr, rx, d, now);
-	}
+	on_client_data(c, key, cr, rx, d, now);
 }
 
 enum {
@@ -340,7 +410,7 @@ static __always_inline int call_exit(struct trace_event_raw_sys_exit *ctx, u8 nr
 		h2c_unread((u64)sk);
 	else if (!rd && (cr->rt.flags & PROC_F_H2C) && d->nseg && d->base[0])
 		h2c_wrote((u64)sk, d->base[0], d->len[0]);
-	on_data(sk, cr, rd, d, plain);
+	on_data(sk, cr, rd, d, plain, true);
 	return 0;
 }
 

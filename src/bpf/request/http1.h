@@ -452,19 +452,29 @@ static __always_inline void on_client_write(struct conn *c, struct carrier *cr, 
 }
 
 /*
- * A write on a downstream socket, entered at `start`. It opens a call unless
+ * A write on a downstream socket, entered at `start`; `sock`: a socket
+ * call, not a TLS library's plaintext; `clear`: bytes that can be read
+ * (request/calls.h: on_down_data). It opens a call unless
  * the answer to the one before is still outstanding: nothing of it read yet,
  * or bytes of it unread. Then it is more of the same call (a request sent in
  * pieces, or several pipelined), which is only timed if one request made all
  * of it.
  */
 static __always_inline void on_down_write(struct sock *sk, struct conn *c, struct carrier *cr,
-					  u64 start)
+					  u64 start, bool sock, bool clear)
 {
 	/* Whose call it is: the writer's request, or the one it writes for. */
 	u64 owner = works_for(cr);
 
-	call_mark(cr, (u64)sk, start);
+	if (sock)
+		call_mark(cr, (u64)sk, start);
+	/*
+	 * No write opens a call where the bytes are not read (ciphertext: a
+	 * handshake's turns look like calls, and what is inside is not known),
+	 * nor on HTTP/2: many calls at once, and frames of its own between them.
+	 */
+	if (!clear || c->proto == PROTO_HTTP2)
+		return;
 	if (c->sent_ns) {
 		struct tcp_sock *tp = (struct tcp_sock *)sk;
 		u32 unread = BPF_CORE_READ(tp, rcv_nxt) - BPF_CORE_READ(tp, copied_seq);
@@ -494,7 +504,8 @@ static __always_inline void down_charge(struct conn *c, struct req_state *req, u
  * A read on a downstream socket. The call it belongs to may not be over, so
  * its request is charged as far as this read: the next one adds the rest.
  */
-static __always_inline void on_down_read(struct conn *c, struct carrier *cr, u64 now)
+static __always_inline void on_down_read(struct conn *c, struct carrier *cr, u64 now, bool sock,
+					 bool clear)
 {
 	struct req_state *req;
 
@@ -504,10 +515,10 @@ static __always_inline void on_down_read(struct conn *c, struct carrier *cr, u64
 	 * task or goroutine whatever it reads, and one connection carries the
 	 * calls of many requests.
 	 */
-	if (cr->req_id && c->owner_req && c->owner_req != cr->req_id &&
+	if (sock && cr->req_id && c->owner_req && c->owner_req != cr->req_id &&
 	    !(unit_moves(&cr->unit) && switches_exact(cr)))
 		unbind(cr);
-	if (!c->sent_ns || now <= c->sent_ns)
+	if (!clear || c->proto == PROTO_HTTP2 || !c->sent_ns || now <= c->sent_ns)
 		return;
 	/*
 	 * A call no request was known to make (its thread was serving one begun
