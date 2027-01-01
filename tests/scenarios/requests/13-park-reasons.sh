@@ -396,6 +396,12 @@ PY
         # the last byte of its record is, and waker_cpu counts from then
         # as it does without TLS.
         AGENT_EXTRA=--tls h2_case h2-http-tls https2 net/http 1 16 "/c?cpu=300&d=500" 93 -- "$WORK/h2_front" backtls2
+        if [[ -s "$WORK/tls.crt" ]]; then
+            AGENT_EXTRA=--tls h2_case h2-grpc-tls grpcs grpc-go 1 16 "/c?cpu=300&d=500" 93 -- \
+                env TLS_CERT="$WORK/tls.crt" TLS_KEY="$WORK/tls.key" "$WORK/h2_grpc_back"
+        else
+            bad "h2-grpc-tls: no certificate was made"
+        fi
         # When a response began: a server that sends the headers, logs
         # when, and writes the body 2 ms later. The first byte of the
         # response and the first byte of its body are told apart, each

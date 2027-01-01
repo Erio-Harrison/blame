@@ -4,6 +4,7 @@
 // client, or net/http's.
 //
 //	front grpc PORT BACKEND_PORT LOGFILE   unary /x.S/U of the grpc_go_truth server
+//	front grpcs PORT BACKEND_PORT LOGFILE  the same over TLS (the server started with TLS_CERT and TLS_KEY)
 //	front http PORT BACKEND_PORT LOGFILE   GET over h2c, to `front back`
 //	front http1 PORT BACKEND_PORT LOGFILE  GET over HTTP/1.1, to `front back`, on a
 //	                                       connection of its own for each call in flight
@@ -54,6 +55,7 @@ import (
 	"unsafe"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
 )
@@ -149,7 +151,7 @@ func selfSigned() tls.Certificate {
 
 func main() {
 	if len(os.Args) < 4 {
-		fmt.Fprintln(os.Stderr, "usage: front grpc|http|http1|https|https2 PORT BACKEND_PORT LOGFILE | front back|backtls|backtls2 PORT LOGFILE")
+		fmt.Fprintln(os.Stderr, "usage: front grpc|grpcs|http|http1|https|https2 PORT BACKEND_PORT LOGFILE | front back|backtls|backtls2 PORT LOGFILE")
 		os.Exit(2)
 	}
 	var h2c, h1, h2, both http.Protocols
@@ -195,8 +197,12 @@ func main() {
 	// Returns when the response's headers were in.
 	var call func(tp string, r *http.Request) (int64, error)
 	switch os.Args[1] {
-	case "grpc":
-		cc, err := grpc.NewClient(backend, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	case "grpc", "grpcs":
+		creds := insecure.NewCredentials()
+		if os.Args[1] == "grpcs" {
+			creds = credentials.NewTLS(&tls.Config{InsecureSkipVerify: true})
+		}
+		cc, err := grpc.NewClient(backend, grpc.WithTransportCredentials(creds))
 		if err != nil {
 			panic(err)
 		}
@@ -238,7 +244,7 @@ func main() {
 			return h, resp.Body.Close()
 		}
 	default:
-		fmt.Fprintln(os.Stderr, "front: grpc, http, http1, https, https2, back, backtls or backtls2")
+		fmt.Fprintln(os.Stderr, "front: grpc, grpcs, http, http1, https, https2, back, backtls or backtls2")
 		os.Exit(2)
 	}
 	logOnSignal(os.Args[4])
