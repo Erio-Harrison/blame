@@ -97,6 +97,9 @@ pub enum ProbeAt {
     GoH2ClientData,
     /// A Go HTTP/2 client (grpc-go, net/http) handles a stream's headers.
     GoH2ClientHeaders,
+    /// Go: net/http's HTTP/2 client writes a request, in the goroutine
+    /// started for that call.
+    GoH2ClientWrite,
     /// Go: `runtime.goexit0`, where a goroutine that has returned leaves its thread.
     GoExit,
     /// Rust h2: `server::Peer::convert_poll_message`, with a request's

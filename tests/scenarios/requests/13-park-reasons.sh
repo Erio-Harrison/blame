@@ -324,10 +324,12 @@ PY
         spawn taskset -c "0-$(( first - 1 ))" "$@" "$BACKEND_PORT" "$WORK/h_$name.back"
         spawn env GOMAXPROCS="$procs" taskset -c "$first-$last" "$WORK/h2_front" "$mode" "$PORT" "$BACKEND_PORT" "$WORK/h_$name.front"
         SERVER_PID="${_TRACKED[-1]}"
-        for cpu in $(seq "$first" "$last"); do
-            spawn taskset -c "$cpu" sh -c 'while :; do :; done'
-            spawn taskset -c "$cpu" sh -c 'while :; do :; done'
-        done
+        if [[ -z "${H2_OWN_CALLS:-}" ]]; then
+            for cpu in $(seq "$first" "$last"); do
+                spawn taskset -c "$cpu" sh -c 'while :; do :; done'
+                spawn taskset -c "$cpu" sh -c 'while :; do :; done'
+            done
+        fi
         sleep 0.5
         local busy=
         if [[ -n "${H2_BUSY_ATTACH:-}" ]]; then
@@ -358,6 +360,16 @@ PY
             isnum "$late_unplaced" && (( $(val n) > 500 && late_unplaced * 100 <= $(val n) )) \
                 && ok "$name: frames handled while blame attached are not counted as lost (h2c_unplaced=$late_unplaced of $(val n) requests)" \
                 || bad "$name: h2c_unplaced=${late_unplaced:-none} of $(val n) requests, the connection in use while blame attached"
+            return
+        fi
+        if [[ -n "${H2_OWN_CALLS:-}" ]]; then
+            # Many calls at once on one connection, and CPUs to spare: the
+            # goroutine that writes a call is woken by those of other calls
+            # as the connection's locks pass on, and the call it writes is
+            # its own request's. Each request waited for its own answer.
+            (( $(val n) > 500 && $(val down_low) * 20 <= $(val n) )) \
+                && ok "$name: each request's wait for the backend is its own call's ($(val down_low) of $(val n) told under half of what the backend took)" \
+                || bad "$name: $(val down_low) of $(val n) requests told to have waited for the backend under half of what it took"
             return
         fi
         # Every call the front made is a request blame reported, by its trace id.
@@ -406,6 +418,7 @@ PY
         && GOTOOLCHAIN=local "$PK_GO" build -o "$WORK/h2_grpc_back" ./server) 2>"$WORK/h2_build.log"; then
         h2_case h2-grpc grpc grpc-go 1 16 "/c?cpu=300&d=500" 93 -- "$WORK/h2_grpc_back"
         h2_case h2-http http net/http 1 16 "/c?cpu=300&d=500" 93 -- "$WORK/h2_front" back
+        H2_OWN_CALLS=1 h2_case h2-http-own-calls http net/http 4 64 "/c?d=1000" "" -- "$WORK/h2_front" back
         H2_BUSY_ATTACH=1 h2_case h2-grpc-busy-attach grpc grpc-go 1 16 "/c?cpu=300&d=500" "" -- "$WORK/h2_grpc_back"
         # One request at a time: every write on the backend's connection
         # is one request's, and the reads after it look like its answer.

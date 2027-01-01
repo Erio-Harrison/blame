@@ -35,6 +35,9 @@ Prints key=value:
                 is no less than the backend's handler took and no more than
                 the front's call (50 us of slack).
 
+  down_low      requests told to have waited for the backend's answer
+                (waker_down) under half of what the backend took
+
 What `over` cannot see: time put in the wrong place while the total stays
 within those bounds. The backend stamps the headers' and the handler's end
 when its Flush and Write return, a little before its connection's goroutine
@@ -66,7 +69,7 @@ for line in open(back_log):
         # grpc_go_truth's server: T trace method status goroutine start end ...;
         # the h2c backend: T trace start end.
         back[f[1]] = (int(f[2]), int(f[3])) if len(f) == 4 else (int(f[5]), int(f[6]))
-n = after = waker = late = gc = over = early = timed = once = wait_ok = 0
+n = after = waker = late = gc = over = early = timed = once = wait_ok = down_low = 0
 for line in open(agent_log, errors="replace"):
     if not line.startswith("req "):
         continue
@@ -93,6 +96,8 @@ for line in open(agent_log, errors="replace"):
         allowed = (c1 - c0) - (b1 - b0)
     over += w + l + g > allowed + 50_000
     early += t in bound and d.get("start_ns", bound[t]) < bound[t]
+    # The wait it is told to have had for the backend's answer: under half of what the backend took.
+    down_low += 2 * d.get("parked_waker_down_ns", 0) < b1 - b0
     timed += d.get("down_calls", 0) > 0
     once += d.get("down_calls", 0) == 1
     # From the call's write to the last of its answer read: within the call as the front timed it.
@@ -100,4 +105,4 @@ for line in open(agent_log, errors="replace"):
 if not n:
     sys.exit("no request joined")
 print(f"calls={len(front)} n={n} after_us={after // n // 1000} waker_us={waker // n // 1000} late_us={late // n // 1000} "
-      f"gc_us={gc // n // 1000} explained_pct={100 * (waker + late + gc) / max(after, 1):.1f} over={over} early={early} timed={timed} once={once} wait_ok={wait_ok}")
+      f"gc_us={gc // n // 1000} explained_pct={100 * (waker + late + gc) / max(after, 1):.1f} over={over} early={early} timed={timed} once={once} wait_ok={wait_ok} down_low={down_low}")

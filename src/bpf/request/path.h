@@ -96,6 +96,12 @@ struct unit_path {
 	/* It has requests it works for (UNIT_FOR), or had. */
 	u8 has_for;
 	/*
+	 * It writes the call of the request that spawned it and no other, as
+	 * its library's probe said (runtime/go_grpc.h): whoever wakes it hands
+	 * it no work (path_woken_for).
+	 */
+	u8 own_call;
+	/*
 	 * Its data_clip is when the answer of a stream it hands on was there
 	 * (request/h2c.h), not merely when what it read had arrived: what it
 	 * waited for a CPU before was for other calls (path_cpu).
@@ -327,7 +333,8 @@ static __always_inline struct unit_path *path_of(const struct unit_key *unit, bo
  * connection's requests is woken by each handler in turn, as is the task of
  * hyper's client that owns the connection. A unit a request spawned is that
  * request's unless it was woken for another since (the transport's goroutines
- * were spawned by the request that dialled).
+ * were spawned by the request that dialled); one that writes only its own
+ * request's call is woken for none (unit_path.own_call).
  * Not a thread, by what woke it (carrier.relay_req): threads wake each other
  * for more than handing work on (a lock passed along, an interpreter's lock),
  * and one in twenty calls of a server that hands them to I/O threads went to
@@ -470,7 +477,7 @@ static __noinline int for_route(const struct unit_key *first, u64 id)
 	unit = *first;
 	for (u32 h = 0; h < FOR_HOPS; h++) {
 		p = bpf_map_lookup_elem(&UNIT_PATH, &unit);
-		if (!p)
+		if (!p || p->own_call)
 			break;
 		if (h) {
 			f = for_of(&unit, true);
@@ -507,7 +514,7 @@ static __noinline int path_woken_for(struct unit_path *p, struct carrier *cr,
 	u64 own, one = 0;
 	bool back = false;
 
-	if (!p || !cr || !wakee || p->gc_park)
+	if (!p || !cr || !wakee || p->gc_park || p->own_call)
 		return 0;
 	if (cr->req_id && cr->source != SRC_SPAWN) {
 		one = cr->req_id;

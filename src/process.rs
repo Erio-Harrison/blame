@@ -90,6 +90,7 @@ fn attach_probes(skel: &Skel, opt: &Opt, pid: u32, probes: &[Probe]) -> Result<V
             ProbeAt::GoInject => at(&progs.up_go_inject, false)?,
             ProbeAt::GoH2ClientData => at(&progs.up_go_h2c_data, false)?,
             ProbeAt::GoH2ClientHeaders => at(&progs.up_go_h2c_hdr, false)?,
+            ProbeAt::GoH2ClientWrite => at(&progs.up_go_h2c_write, false)?,
             ProbeAt::GoExit => at(&progs.up_go_exit, false)?,
             ProbeAt::GoSpawn => {
                 at(&progs.up_go_newproc, false)?;

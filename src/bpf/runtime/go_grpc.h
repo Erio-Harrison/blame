@@ -363,6 +363,38 @@ int up_go_h2c_hdr(struct pt_regs *ctx)
 	return go_grpc_client_frame(ctx, true);
 }
 
+/*
+ * net/http's HTTP/2 client writes a request: (*clientStream).writeRequest,
+ * in a goroutine the caller started for this one call. The goroutines of
+ * other calls wake it as they pass on the connection's locks, which hands it
+ * nothing: what it writes is its own request's.
+ */
+SEC("uprobe")
+int up_go_h2c_write(struct pt_regs *ctx)
+{
+	struct carrier *cr = carrier_of_current(false);
+	struct unit_key unit;
+	struct unit_path *p;
+	u64 goid;
+
+	if (!cr)
+		return 0;
+	carrier_cfg(cr);
+	if (cr->rt.runtime != RT_GO || !(cr->rt.flags & PROC_F_PARK))
+		return 0;
+	goid = go_current_goid(ctx, &cr->rt);
+	if (!goid)
+		return 0;
+	unit = goroutine(cr->unit.tgid, goid);
+	p = path_of(&unit, true);
+	if (!p)
+		return 0;
+	p->own_call = 1;
+	if (p->has_for)
+		bpf_map_delete_elem(&UNIT_FOR, &unit);
+	return 0;
+}
+
 SEC("uprobe")
 int up_go_grpc_conn(struct pt_regs *ctx)
 {

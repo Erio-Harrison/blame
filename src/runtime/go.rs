@@ -51,6 +51,13 @@ const H2_CLIENT_FRAMES: [(&str, &str, &str); 4] = [
         "golang.org/x/net/http2.(*clientConnReadLoop).processHeaders",
     ),
 ];
+/// Where net/http's HTTP/2 client writes a request, in a goroutine that
+/// makes that one call: in its own package, bundled, golang.org/x/net/http2.
+const H2_CLIENT_WRITES: [&str; 3] = [
+    "net/http/internal/http2.(*clientStream).writeRequest",
+    "net/http.(*http2clientStream).writeRequest",
+    "golang.org/x/net/http2.(*clientStream).writeRequest",
+];
 /// Go's own HTTP/2 server (`bpf/runtime/go_http2.h`), as (library, where a
 /// request's goroutine starts, the function of the goroutine that reads a
 /// connection, what that calls for every frame): bundled into net/http, in
@@ -675,6 +682,15 @@ fn follow_spawned(elf: &Elf, minor: u32, found: &mut Inspected, plain_cfg: ProcC
                             if !libs.contains(lib) {
                                 libs.push(lib);
                             }
+                        }
+                    }
+                    // Whose call such a client's goroutine writes.
+                    for addr in go_functions(elf, H2_CLIENT_WRITES).into_iter().flatten() {
+                        if let Some(offset) = go_probe_offset(elf, addr) {
+                            found.probes.push(Probe {
+                                at: ProbeAt::GoH2ClientWrite,
+                                offset,
+                            });
                         }
                     }
                     if !libs.is_empty() {
