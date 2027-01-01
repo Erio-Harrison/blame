@@ -9,7 +9,8 @@ import json
 import re
 import sys
 
-WHY = ["runnable", "channel", "sync", "sleep", "network", "gc", "other", "task", "blocking", "waker_cpu", "late", "waker_gc"]
+WHY = ["runnable", "channel", "sync", "sleep", "network", "gc", "other", "task", "blocking", "waker_cpu", "late",
+       "waker_gc", "waker_disk", "waker_down", "waker_sleep", "waker_client", "client", "downstream"]
 
 
 def load(dirname):
@@ -75,9 +76,15 @@ def breakdown(calls):
     cols = [("cpu", "CPU"), ("runq", "waiting for CPU"), ("down", "downstream"), ("disk", "disk"), ("fsvc", "NFS"),
             ("mem", "memory"), ("oblk", "other blocked"), ("hand", "library before/after handler"),
             ("channel", "waiting: channel"), ("sync", "waiting: lock"), ("sleep", "waiting: sleep"),
-            ("network", "waiting: network"), ("task", "waiting: another task"), ("blocking", "waiting: blocking pool"),
+            ("network", "waiting: network"), ("client", "waiting: its client"),
+            ("downstream", "waiting: a connection it called out on"),
+            ("task", "waiting: another task"), ("blocking", "waiting: blocking pool"),
             ("other", "waiting: other"), ("runnable", "waiting to be run"),
             ("waker_cpu", "waiting: what wakes it waited for CPU"), ("late", "waiting: its process got to it late"), ("waker_gc", "waiting: what wakes it was stopped for GC"),
+            ("waker_disk", "waiting: what wakes it waited for disk"),
+            ("waker_down", "waiting: what wakes it waited for a downstream answer"),
+            ("waker_sleep", "waiting: what wakes it slept"),
+            ("waker_client", "waiting: what wakes it waited for the client"),
             ("unknown", "waiting, reason not known"),
             ("spawned", "helpers"), ("sp_cpu", "helpers: CPU"), ("sp_runq", "helpers: waiting for CPU"),
             ("sp_disk", "helpers: disk")]
