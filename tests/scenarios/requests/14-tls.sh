@@ -30,7 +30,7 @@ else
     run_checker TLS "$WORKLOADS/tls_check.py" "$WORK/tls.json"
     tv() { echo "$TLS " | grep -oP "(?<=\b$1=)[0-9]+"; }
     note "$TLS"
-    grep -q '"note":"TLS read from OpenSSL' "$WORK/tls.json" \
+    grep -q '"note":"[^"]*TLS read from OpenSSL' "$WORK/tls.json" \
         && ok "tls: the process's libssl is followed" \
         || bad "tls: no TLS note for the server: $(grep '"type":"process"' "$WORK/tls.json" | head -1)"
     (( $(tv calls) > 100 && $(tv tls) == $(tv calls) )) \

@@ -121,7 +121,8 @@ pub struct Probe {
 #[derive(Debug, PartialEq, Eq)]
 pub struct Inspected {
     pub cfg: ProcCfg,
-    /// For the user: `None` for a plain threaded process.
+    /// For the user: what the process is attributed by, and why. `None`
+    /// where the user asked for threads (`--threads-only`).
     pub note: Option<String>,
     /// Probes `cfg` relies on. If they cannot all be attached, the process
     /// is attributed as [`Inspected::without_probes`] says.
@@ -213,13 +214,21 @@ impl Inspected {
 pub fn inspect(proc: &Path, pid: u32) -> Inspected {
     match std::fs::read(proc.join(pid.to_string()).join("exe")) {
         Ok(image) => inspect_image(&image),
-        Err(_) => Inspected::threads(None),
+        Err(err) => Inspected::threads(Some(format!(
+            "its binary could not be read ({err}): thread-level, {THREADS_HOLD}"
+        ))),
     }
 }
 
+/// Where attributing by thread is right, said of every process that is
+/// attributed so without the user having asked for it.
+const THREADS_HOLD: &str = "right only where a request stays on one thread";
+
 fn inspect_image(image: &[u8]) -> Inspected {
     let Some(elf) = Elf::parse(image) else {
-        return Inspected::threads(None);
+        return Inspected::threads(Some(format!(
+            "not a 64-bit little-endian ELF binary: thread-level, {THREADS_HOLD}"
+        )));
     };
     if let Some(found) = go::inspect(&elf) {
         return found;
@@ -227,7 +236,9 @@ fn inspect_image(image: &[u8]) -> Inspected {
     if let Some(found) = tokio::inspect(&elf) {
         return found;
     }
-    Inspected::threads(None)
+    Inspected::threads(Some(format!(
+        "neither Go nor tokio: thread-level, {THREADS_HOLD}"
+    )))
 }
 
 #[cfg(test)]
@@ -235,8 +246,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_file_that_is_not_elf_is_a_threaded_process() {
-        assert_eq!(inspect_image(b"#!/bin/sh\n"), Inspected::threads(None));
-        assert_eq!(inspect_image(b"\x7fELF"), Inspected::threads(None));
+    fn a_process_attributed_by_thread_is_told_why() {
+        let not_elf = "not a 64-bit little-endian ELF binary: thread-level, right only where a request stays on one thread";
+        for image in [&b"#!/bin/sh\n"[..], b"\x7fELF"] {
+            let found = inspect_image(image);
+            assert_eq!(found.cfg, ProcCfg::threads());
+            assert_eq!(found.note.as_deref(), Some(not_elf));
+        }
+        // An ELF header and nothing else: no Go build info, no sign of tokio.
+        let mut image = [0u8; 64];
+        image[..6].copy_from_slice(b"\x7fELF\x02\x01");
+        let found = inspect_image(&image);
+        assert_eq!(found.cfg, ProcCfg::threads());
+        assert_eq!(
+            found.note.as_deref(),
+            Some(
+                "neither Go nor tokio: thread-level, right only where a request stays on one thread"
+            )
+        );
+        let found = inspect(Path::new("/nowhere"), 1);
+        assert_eq!(found.cfg, ProcCfg::threads());
+        let note = found.note.unwrap();
+        assert!(note.starts_with("its binary could not be read ("), "{note}");
+        assert!(
+            note.ends_with("): thread-level, right only where a request stays on one thread"),
+            "{note}"
+        );
     }
 }

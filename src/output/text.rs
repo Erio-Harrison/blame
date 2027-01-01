@@ -52,7 +52,7 @@ impl Output for Text {
         let _ = self.out.flush();
     }
 
-    /// Plain threaded processes with nothing to say are not mentioned.
+    /// A process with nothing to say of it is not mentioned.
     fn process(&mut self, note: &ProcessNote) {
         if let Some(text) = &note.note {
             let _ = writeln!(self.out, "blame: pid {}: {text}", note.pid);
