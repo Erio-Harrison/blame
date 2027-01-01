@@ -80,6 +80,8 @@ def req(r):
         ("resp_first_ns", resp.get("first_byte_ns") or 0),
         ("resp_body_ns", resp.get("first_body_byte_ns") or 0),
         ("resp_last_ns", resp.get("last_write_ns") or 0),
+        ("resp_gap_ns", resp.get("longest_gap_ns") or 0),
+        ("resp_gap_at_ns", resp.get("longest_gap_at_ns") or 0),
         ("before_handler_ns", t.get("before_handler_ns", 0)),
         ("before_handler_runnable_ns", t.get("before_handler_runnable_ns", -1)),
         ("after_handler_ns", t.get("after_handler_ns", 0)),

@@ -64,7 +64,9 @@ first byte of the response's body, and the last of it so far (`response` in
 `--json`): HTTP/1.1 and HTTP/2, whatever the runtime, with TLS from the
 plaintext. A stream of events that took long to begin is told from one that
 began at once and went on long; a request in flight shows when its stream
-last moved. It is when the write was made, not when the client had it.
+last moved. With them, the longest time between two writes of the response
+that follow one another, and when it began: a stream that stalled once for
+long is told from one that was slow all along. It is when the write was made, not when the client had it.
 
 ## A process's waits for a CPU
 

@@ -306,8 +306,16 @@ fn response_line(event: &RequestEvent) -> String {
         0 => "-".to_string(),
         at => fmt_ns(since(at)),
     };
+    let gap = match event.resp_gap_ns {
+        0 => String::new(),
+        ns => format!(
+            " longest_gap={} (from {})",
+            fmt_ns(ns),
+            fmt_ns(since(event.resp_gap_at_ns))
+        ),
+    };
     format!(
-        "      response first_byte={} first_body_byte={body} last_write={}\n",
+        "      response first_byte={} first_body_byte={body} last_write={}{gap}\n",
         fmt_ns(since(event.resp_ns)),
         fmt_ns(since(event.resp_last_ns)),
     )
@@ -563,6 +571,13 @@ mod tests {
             response_line(&e),
             "      response first_byte=5.0ms first_body_byte=700.0ms last_write=1.1s\n"
         );
+        e.resp_gap_ns = 695_000_000;
+        e.resp_gap_at_ns = e.resp_ns;
+        assert_eq!(
+            response_line(&e),
+            "      response first_byte=5.0ms first_body_byte=700.0ms last_write=1.1s longest_gap=695.0ms (from 5.0ms)\n"
+        );
+        e.resp_gap_ns = 0;
         // In flight with only its head out.
         e.resp_body_ns = 0;
         e.resp_last_ns = e.resp_ns;

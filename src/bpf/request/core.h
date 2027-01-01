@@ -194,6 +194,11 @@ static __noinline int resp_wrote(u64 id, u64 now, u32 body)
 		req->resp_ns = now;
 	if (body && !req->resp_body_ns)
 		req->resp_body_ns = now;
+	if (req->resp_last_ns && now > req->resp_last_ns &&
+	    now - req->resp_last_ns > req->resp_gap_ns) {
+		req->resp_gap_ns = now - req->resp_last_ns;
+		req->resp_gap_at_ns = req->resp_last_ns;
+	}
 	req->resp_last_ns = now;
 	return 0;
 }
@@ -274,6 +279,8 @@ static __always_inline void req_event_fill(struct request_event *event, u64 id,
 	event->resp_ns = req->resp_ns;
 	event->resp_body_ns = req->resp_body_ns;
 	event->resp_last_ns = req->resp_last_ns;
+	event->resp_gap_ns = req->resp_gap_ns;
+	event->resp_gap_at_ns = req->resp_gap_at_ns;
 	event->irq_ns = req->acc.ns[SEG_IRQ];
 	event->helper_irq_ns = req->helper.ns[SEG_IRQ];
 	event->reclaim_ns = req->acc.reclaim_ns;

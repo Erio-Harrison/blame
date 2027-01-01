@@ -293,6 +293,9 @@ struct req_state {
 	u64 resp_ns;
 	u64 resp_body_ns;
 	u64 resp_last_ns;
+	/* The longest time between two writes of it that follow one another, and when the first of the two was. */
+	u64 resp_gap_ns;
+	u64 resp_gap_at_ns;
 	u64 start_ns;
 	u64 ready_ns;
 	u64 cgroup_id;

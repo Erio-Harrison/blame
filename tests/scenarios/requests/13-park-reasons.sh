@@ -409,6 +409,9 @@ PY
             (( $(val n) > 500 && $(val last_ok) == $(val n) )) \
                 && ok "$name: the last write is between the two and the request's end" \
                 || bad "$name: last write: $(val last_ok) of $(val n) between the body's first byte and the end"
+            (( $(val n) > 500 && $(val gap_ok) * 100 >= $(val n) * 99 )) \
+                && ok "$name: the longest time between two writes is the one from the headers to the body ($(val gap_ok) of $(val n))" \
+                || bad "$name: longest gap: $(val gap_ok) of $(val n) from the first byte to the body's first"
         }
         resp_case resp-h2 http
         resp_case resp-h1 http1

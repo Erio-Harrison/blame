@@ -603,6 +603,8 @@ mod test_event {
             resp_ns: 0,
             resp_body_ns: 0,
             resp_last_ns: 0,
+            resp_gap_ns: 0,
+            resp_gap_at_ns: 0,
         }
     }
 }

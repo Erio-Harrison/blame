@@ -463,6 +463,11 @@ pub struct RequestEvent {
     pub resp_body_ns: u64,
     /// The last written so far.
     pub resp_last_ns: u64,
+    /// The longest time between two writes of the response that follow one
+    /// another (ns; 0: fewer than two writes).
+    pub resp_gap_ns: u64,
+    /// When the first of those two writes was (boot time).
+    pub resp_gap_at_ns: u64,
 }
 
 /// [`RequestEvent::bits`]: [`RequestEvent::before_handler_runnable_ns`] is known.
@@ -1010,7 +1015,7 @@ const _: () = {
     assert!(offset_of!(ProcCfg, tokio_task_id) == 12);
     assert!(size_of::<UnitKey>() == 16);
     assert!(offset_of!(UnitKey, id) == 8);
-    assert!(size_of::<RequestEvent>() == 1072);
+    assert!(size_of::<RequestEvent>() == 1088);
     assert!(offset_of!(RequestEvent, resp_ns) == 1048);
     assert!(offset_of!(RequestEvent, parked_client_ns) == 1032);
     assert!(offset_of!(RequestEvent, open_at) == 984);

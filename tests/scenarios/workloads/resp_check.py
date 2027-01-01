@@ -16,6 +16,9 @@ id. Prints one line of key=value:
                more than a millisecond after the handler's end
     last_ok    with the last write no earlier than the body's first byte and
                no later than the request's end
+    gap_ok     with the longest time between two writes the one from the first
+               byte to the body's first, and no less than HD_US (less the
+               500 us the first byte may be after H)
     head_us    the median of the first byte, since the request's start
     body_us    the median of the body's first byte, since the first byte
 """
@@ -31,7 +34,7 @@ for line in open(back_log):
         sent[f[1]] = int(f[2])
     elif len(f) == 4 and f[0] == "T":
         ended[f[1]] = int(f[3])
-n = head_ok = body_ok = last_ok = 0
+n = head_ok = body_ok = last_ok = gap_ok = 0
 heads, bodies = [], []
 for line in open(agent_log, errors="replace"):
     if not line.startswith("req "):
@@ -46,7 +49,8 @@ for line in open(agent_log, errors="replace"):
     head_ok += first > 0 and abs(sent[t] - (d["start_ns"] + first)) <= 500_000
     body_ok += body > 0 and d["start_ns"] + body >= sent[t] + hd and d["start_ns"] + body <= ended[t] + 1_000_000
     last_ok += body <= last <= d["end_ns"] - d["start_ns"]
+    gap_ok += d["resp_gap_at_ns"] == first and hd - 500_000 <= d["resp_gap_ns"] == body - first
     heads.append(first)
     bodies.append(body - first)
 med = lambda v: int(statistics.median(v)) // 1000 if v else 0
-print(f"n={n} head_ok={head_ok} body_ok={body_ok} last_ok={last_ok} head_us={med(heads)} body_us={med(bodies)}")
+print(f"n={n} head_ok={head_ok} body_ok={body_ok} last_ok={last_ok} gap_ok={gap_ok} head_us={med(heads)} body_us={med(bodies)}")

@@ -482,6 +482,13 @@ struct request_event {
 	u64 resp_ns;
 	u64 resp_body_ns;
 	u64 resp_last_ns;
+	/*
+	 * The longest time between two writes of the response that follow one
+	 * another (ns; 0: fewer than two), and when the first of the two was
+	 * (boot time).
+	 */
+	u64 resp_gap_ns;
+	u64 resp_gap_at_ns;
 };
 
 /* request_event.bits: before_handler_runnable_ns is known. */
@@ -785,7 +792,7 @@ ASSERT_OFFSET(struct proc_cfg, grpc_id_off, 18);
 ASSERT_OFFSET(struct proc_cfg, rs_entries_ptr, 20);
 ASSERT_OFFSET(struct proc_cfg, rs_entries_len, 22);
 ASSERT_OFFSET(struct proc_cfg, go_bin, 24);
-ASSERT_LAYOUT(struct request_event, 1072);
+ASSERT_LAYOUT(struct request_event, 1088);
 ASSERT_OFFSET(struct request_event, req_id, 40);
 ASSERT_OFFSET(struct request_event, first_unit, 64);
 ASSERT_OFFSET(struct request_event, cpu_ns, 96);
