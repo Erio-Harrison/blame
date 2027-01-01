@@ -435,6 +435,12 @@ PY
         h2_case h2-http http net/http 1 16 "/c?cpu=300&d=500" 93 -- "$WORK/h2_front" back
         H2_OWN_CALLS=1 h2_case h2-http-own-calls http net/http 4 64 "/c?d=300,/c?d=3000" "" -- "$WORK/h2_front" back
         H2_OWN_CALLS=1 h2_case h2-grpc-own-calls grpc grpc-go 4 64 "/c?d=300,/c?d=3000" "" -- "$WORK/h2_grpc_back"
+        # An answer with no body (its headers end the stream), a gRPC status
+        # with no message, and streaming calls: each is one call all the same.
+        H2_OWN_CALLS=1 h2_case h2-http-no-body http net/http 4 16 "/c?d=300&nobody=1,/c?d=3000&nobody=1" "" -- "$WORK/h2_front" back
+        H2_OWN_CALLS=1 h2_case h2-grpc-status-only grpc grpc-go 4 16 "/c?d=300&code=5,/c?d=3000&code=5" "" -- "$WORK/h2_grpc_back"
+        H2_OWN_CALLS=1 h2_case h2-grpc-server-stream grpc grpc-go 4 16 "/c?d=300&kind=SS,/c?d=3000&kind=SS" "" -- "$WORK/h2_grpc_back"
+        H2_OWN_CALLS=1 h2_case h2-grpc-bidi-stream grpc grpc-go 4 16 "/c?d=300&kind=BI,/c?d=3000&kind=BI" "" -- "$WORK/h2_grpc_back"
         H2_BUSY_ATTACH=1 h2_case h2-grpc-busy-attach grpc grpc-go 1 16 "/c?cpu=300&d=500" "" -- "$WORK/h2_grpc_back"
         # One request at a time: every write on the backend's connection
         # is one request's, and the reads after it look like its answer.

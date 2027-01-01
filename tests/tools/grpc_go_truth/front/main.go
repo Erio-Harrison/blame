@@ -18,7 +18,9 @@
 // Query parameters of the front: cpu=US spin before the call, alloc=KB of
 // garbage made before it (in 1 KB pieces: work for the collector), d=US what
 // the backend sleeps; to `front back`, hd=US: send the response's headers first,
-// then sleep that long before the body, and size=N: the body's length. The
+// then sleep that long before the body, size=N: the body's length, and
+// nobody=1: answer 204 with no body; to the gRPC backend, code=N: the status
+// it answers with, and kind=SS or BI: a streaming call. The
 // request's traceparent is passed on. On SIGTERM or
 // SIGINT each role writes one line per request (CLOCK_BOOTTIME ns):
 //
@@ -172,6 +174,11 @@ func main() {
 			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				t0 := boot()
 				time.Sleep(time.Duration(param(r, "d")) * time.Microsecond)
+				if param(r, "nobody") > 0 {
+					w.WriteHeader(204)
+					record('T', traceOf(r.Header.Get("traceparent")), t0, boot())
+					return
+				}
 				if hd := param(r, "hd"); hd > 0 {
 					w.WriteHeader(200)
 					w.(http.Flusher).Flush()
@@ -212,8 +219,31 @@ func main() {
 			if tp != "" {
 				ctx = metadata.AppendToOutgoingContext(ctx, "traceparent", tp)
 			}
-			msg, rep := []byte("0,"+strconv.Itoa(param(r, "d"))+",0,0"), []byte(nil)
+			msg, rep := []byte("0,"+strconv.Itoa(param(r, "d"))+",0,"+strconv.Itoa(param(r, "code"))), []byte(nil)
+			if kind := r.URL.Query().Get("kind"); kind == "SS" || kind == "BI" {
+				// A streaming call: one message sent, the answers read to their end.
+				st, err := cc.NewStream(ctx, &grpc.StreamDesc{ServerStreams: true, ClientStreams: kind == "BI"},
+					"/x.S/"+kind, co)
+				if err != nil {
+					return boot(), err
+				}
+				if err := st.SendMsg(&msg); err != nil {
+					return boot(), err
+				}
+				st.CloseSend()
+				for err == nil {
+					err = st.RecvMsg(&rep)
+				}
+				if err == io.EOF {
+					err = nil
+				}
+				return boot(), err
+			}
 			err := cc.Invoke(ctx, "/x.S/U", &msg, &rep, co)
+			// A status asked for is the answer, not a failure of the call.
+			if param(r, "code") != 0 {
+				err = nil
+			}
 			return boot(), err
 		}
 	case "http", "http1", "https", "https2":
