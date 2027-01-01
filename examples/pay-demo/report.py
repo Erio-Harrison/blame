@@ -115,13 +115,14 @@ def follow(calls, q):
     pick = pct(orders, q)
     same = [d for d in calls if d.get("trace_id") == pick["trace_id"]]
     print(f"trace id {pick['trace_id']} (the Charge at p{q}):\n")
-    print("| service | request | took | CPU | waiting for CPU | downstream | disk | NFS | memory | other blocked | library before/after | waiting: channel | waiting: lock | waiting: sleep | waiting: network | waiting: another task | waiting: blocking pool | waiting to be run | waiting, reason not known | helpers | helpers: CPU | helpers: waiting for CPU | helpers: disk |")
-    print("|" + "---|" * 23)
+    print("| service | request | took | CPU | waiting for CPU | downstream | disk | NFS | memory | other blocked | library before/after | waiting: channel | waiting: lock | waiting: sleep | waiting: network | waiting: another task | waiting: blocking pool | waiting to be run | what wakes it: CPU | its process late | what wakes it: disk | what wakes it: downstream | what wakes it: other | waiting, reason not known | helpers | helpers: CPU | helpers: waiting for CPU | helpers: disk |")
+    print("|" + "---|" * 28)
     for d in sorted(same, key=lambda d: -d["duration_ns"]):
         p = parts(d)
         print(f"| {d['svc']} | {d['what']} | {us(p['lat'])} | {us(p['cpu'])} | {us(p['runq'])} | {us(p['down'])} | {us(p['disk'])} | {us(p['fsvc'])} | {us(p['mem'])} | "
               f"{us(p['oblk'])} | {us(p['hand'])} | {us(p['channel'])} | {us(p['sync'])} | {us(p['sleep'])} | "
-              f"{us(p['network'])} | {us(p['task'])} | {us(p['blocking'])} | {us(p['runnable'])} | {us(p['unknown'])} | "
+              f"{us(p['network'])} | {us(p['task'])} | {us(p['blocking'])} | {us(p['runnable'])} | {us(p['waker_cpu'])} | {us(p['late'])} | {us(p['waker_disk'])} | "
+              f"{us(p['waker_down'])} | {us(p['waker_gc'] + p['waker_sleep'] + p['waker_client'])} | {us(p['unknown'])} | "
               f"{p['spawned']} | {us(p['sp_cpu'])} | {us(p['sp_runq'])} | {us(p['sp_disk'])} |")
 
 
@@ -131,16 +132,17 @@ def compare(calls, truth):
         ("account", "Balance", "computing", lambda t: t["compute"], "CPU + waiting for CPU",
          lambda p: p["cpu"] + p["runq"]),
         ("account", "Debit", "waiting for the balances' lock", lambda t: t["lock"],
-         "waiting: lock", lambda p: p["sync"]),
+         "waiting: lock, what wakes it waiting for CPU, its process late",
+         lambda p: p["sync"] + p["waker_cpu"] + p["late"] + p["waker_gc"]),
         ("account", "Debit", "lock, computing and the statement", lambda t: t["lock"] + t["compute"] + t["statement"],
          "everything but the library before/after", lambda p: p["lat"] - p["hand"]),
         ("payment", "Charge", "the debit, then the entry", lambda t: t["debit"] + t["ledger"],
-         "waiting: channel (the gRPC client's), what woke it waited for CPU, then to be run",
-         lambda p: p["channel"] + p["waker_cpu"] + p["late"] + p["waker_gc"] + p["runnable"]),
+         "waiting: channel (the gRPC client's), what wakes it waiting in turn, then to be run",
+         lambda p: p["channel"] + p["late"] + p["runnable"] + sum(p[k] for k in WHY if k.startswith("waker_"))),
         ("ledger", "Append", "the database transaction", lambda t: t["db"],
          "everything but the library before/after", lambda p: p["lat"] - p["hand"]),
         ("gateway", "POST /pay", "the audit write (tokio::fs)", lambda t: t["audit"],
-         "waiting: blocking pool + waiting to be run", lambda p: p["blocking"] + p["runnable"]),
+         "waiting: blocking pool + what wakes it waited for disk", lambda p: p["blocking"] + p["waker_disk"]),
     ]
     print("| service | request | the service measured | blame | calls | service mean | blame mean | total diff | calls within 100 us or 10% |")
     print("|---|---|---|---|---|---|---|---|---|")
