@@ -190,3 +190,26 @@ start_agent "$WORK/dn.log" --pid "$SERVER_PID" && {
         || bad "shared downstream connection: req_down_mixed=$mixed, $(dval shared_ok) of $(dval shared) requests with a possible wait, $(dval shared_timed) timed"
     expect_no_loss downstream "$WORK/dn.log" req_parse_desync req_aborted req_response_unmatched
 }
+# What reads the output falls behind: it takes nothing for a second, every
+# three, with every call listed. The agent goes on emptying the kernel's
+# buffer meanwhile, and no call is lost to it.
+{
+    start_server tpc "$PORT" "$WORK/sr.bin"
+    { sudo -n "$BIN" --json --above 0 --interval 0 --pid "$SERVER_PID" 2>&1 \
+        | python3 "$WORKLOADS/stalled_reader.py" 1 3 \
+        | python3 -u "$WORKLOADS/blame_kv.py" >"$WORK/sr.log"; } &
+    AGENT_JOB=$!
+    for _ in $(seq 100); do
+        grep -q 'blame: attached' "$WORK/sr.log" 2>/dev/null && break
+        sleep 0.1
+    done
+    load 16 8 1500 "/n?size=200&cpu=50"
+    stop_agent
+    stop_servers
+    sr_calls=$(grep -c '^req ' "$WORK/sr.log")
+    sr_full=$(kernel_counter "$WORK/sr.log" ringbuf_full)
+    sr_done=$(kernel_counter "$WORK/sr.log" req_finished)
+    [[ "$sr_full" == 0 ]] && (( sr_calls > 30000 && sr_calls == sr_done )) \
+        && ok "a reader of the output that stalls loses no call ($sr_calls listed of $sr_done, ringbuf_full=0)" \
+        || bad "a stalled reader: $sr_calls calls listed of ${sr_done:-none} finished, ringbuf_full=${sr_full:-none}"
+}

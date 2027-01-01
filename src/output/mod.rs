@@ -186,12 +186,199 @@ pub fn new(mode: Mode, config: Config) -> anyhow::Result<Box<dyn Output>> {
     })
 }
 
-/// Where an output writes: the standard output, a batch in one write. Line
-/// by line, a server answering tens of thousands of calls a second fills
-/// the ring buffer faster than the agent empties it when every call is
-/// listed (`--above 0`).
-type Out = std::io::BufWriter<std::io::Stdout>;
+/// Where an output writes: the standard output, a batch in one write, by a
+/// thread of its own. Line by line, a server answering tens of thousands of
+/// calls a second fills the ring buffer faster than the agent empties it when
+/// every call is listed (`--above 0`); and a write that waits (a file on a
+/// busy disk, a pipe whose reader is behind) would keep the agent from
+/// emptying it at all. What is written waits in memory instead, up to
+/// [`OUT_WAITING`]; past that, the writer is waited for.
+pub struct Out {
+    batch: Vec<u8>,
+    queue: std::sync::Arc<OutQueue>,
+    writer: Option<std::thread::JoinHandle<()>>,
+}
+
+/// The most that waits in memory for the standard output to take it.
+const OUT_WAITING: usize = 64 << 20;
+const OUT_BATCH: usize = 256 * 1024;
+
+#[derive(Default)]
+struct OutQueue {
+    state: std::sync::Mutex<OutState>,
+    /// There is something to write, or nothing more will come.
+    some: std::sync::Condvar,
+    /// There is room for more.
+    room: std::sync::Condvar,
+}
+
+#[derive(Default)]
+struct OutState {
+    batches: std::collections::VecDeque<Vec<u8>>,
+    bytes: usize,
+    /// Nothing more will come (the output is dropped).
+    closed: bool,
+    /// The standard output takes no more (its reader is gone).
+    broken: bool,
+}
+
+impl OutQueue {
+    fn lock(&self) -> std::sync::MutexGuard<'_, OutState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Hand `batch` to the writer, waiting while more than [`OUT_WAITING`]
+    /// waits already.
+    fn push(&self, batch: Vec<u8>) {
+        let mut state = self.lock();
+        while state.bytes >= OUT_WAITING && !state.broken {
+            state = self.room.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+        if state.broken {
+            return;
+        }
+        state.bytes += batch.len();
+        state.batches.push_back(batch);
+        self.some.notify_one();
+    }
+
+    /// Write the batches to `to` as they come, until no more will.
+    fn drain(&self, mut to: impl std::io::Write) {
+        loop {
+            let mut state = self.lock();
+            while state.batches.is_empty() && !state.closed {
+                state = self.some.wait(state).unwrap_or_else(|e| e.into_inner());
+            }
+            let Some(batch) = state.batches.pop_front() else {
+                return;
+            };
+            drop(state);
+            let written = to.write_all(&batch).and_then(|()| to.flush());
+            let mut state = self.lock();
+            state.bytes -= batch.len();
+            if written.is_err() {
+                state.broken = true;
+                state.batches.clear();
+                state.bytes = 0;
+            }
+            self.room.notify_all();
+            if written.is_err() {
+                return;
+            }
+        }
+    }
+}
+
+impl std::io::Write for Out {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.batch.extend_from_slice(bytes);
+        if self.batch.len() >= OUT_BATCH {
+            self.flush()?;
+        }
+        Ok(bytes.len())
+    }
+
+    /// Hands what was written to the writer; it is out once the writer has
+    /// written it, at the latest when the output is dropped.
+    fn flush(&mut self) -> std::io::Result<()> {
+        if !self.batch.is_empty() {
+            self.queue.push(std::mem::replace(
+                &mut self.batch,
+                Vec::with_capacity(OUT_BATCH),
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Out {
+    fn drop(&mut self) {
+        let _ = std::io::Write::flush(self);
+        self.queue.lock().closed = true;
+        self.queue.some.notify_one();
+        if let Some(writer) = self.writer.take() {
+            let _ = writer.join();
+        }
+    }
+}
 
 fn out() -> Out {
-    std::io::BufWriter::with_capacity(256 * 1024, std::io::stdout())
+    out_to(std::io::stdout())
+}
+
+fn out_to(to: impl std::io::Write + Send + 'static) -> Out {
+    let queue = std::sync::Arc::new(OutQueue::default());
+    let theirs = queue.clone();
+    Out {
+        batch: Vec::with_capacity(OUT_BATCH),
+        queue,
+        writer: Some(std::thread::spawn(move || theirs.drain(to))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+    use std::sync::{Arc, Mutex};
+
+    /// Takes nothing while `held`, then everything.
+    struct Slow {
+        held: Arc<Mutex<()>>,
+        got: Arc<Mutex<Vec<u8>>>,
+    }
+
+    impl Write for Slow {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            let _wait = self.held.lock().unwrap();
+            self.got.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn what_is_written_does_not_wait_for_a_slow_reader_and_all_of_it_comes_out() {
+        let held = Arc::new(Mutex::new(()));
+        let got = Arc::new(Mutex::new(Vec::new()));
+        let mut out = super::out_to(Slow {
+            held: held.clone(),
+            got: got.clone(),
+        });
+        let stall = held.lock().unwrap();
+        // Returns with the reader taking nothing.
+        for i in 0..1000u32 {
+            writeln!(out, "line {i}").unwrap();
+            out.flush().unwrap();
+        }
+        assert!(got.lock().unwrap().is_empty());
+        drop(stall);
+        drop(out);
+        let text = String::from_utf8(got.lock().unwrap().clone()).unwrap();
+        assert_eq!(text.lines().count(), 1000);
+        assert_eq!(text.lines().last(), Some("line 999"));
+    }
+
+    struct Gone;
+
+    impl Write for Gone {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::ErrorKind::BrokenPipe.into())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_reader_that_is_gone_holds_nothing_up() {
+        let mut out = super::out_to(Gone);
+        let big = vec![b'x'; 1 << 20];
+        // Far more than may wait in memory: none of it waits for a writer that gave up.
+        for _ in 0..200 {
+            out.write_all(&big).unwrap();
+            out.flush().unwrap();
+        }
+    }
 }
