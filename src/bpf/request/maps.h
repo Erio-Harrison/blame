@@ -269,6 +269,16 @@ struct conn {
 	u8 h2_told;
 	/* HTTP/2: the highest stream ever opened. */
 	u32 h2_seen_sid;
+	/*
+	 * TLS taken apart by Go's crypto/tls (tls/go_tls.h): where the latest
+	 * read of the socket ended, in memory (0: not known) and in the byte
+	 * stream, and where in the byte stream the record last taken apart
+	 * ends (rec_known: whether that is known).
+	 */
+	u32 raw_seq;
+	u64 raw_end;
+	u32 rec_seq;
+	u8 rec_known;
 	char rx_line[REQ_LINE_LEN];
 	/*
 	 * Which connection this is: where its socket is, by which it is found

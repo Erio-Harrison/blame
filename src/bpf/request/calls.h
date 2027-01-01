@@ -99,6 +99,11 @@ static __always_inline void on_down_data(struct sock *sk, struct conn *c, struct
 		c->owner_req = 0;
 	}
 	clear = tls || !c->tls;
+	if (sock && rx && c->tls) {
+		/* Ciphertext taken in: where it ends (tls/go_tls.h). */
+		c->raw_end = d->nseg == 1 && d->base[0] ? d->base[0] + d->len[0] : 0;
+		c->raw_seq = BPF_CORE_READ((struct tcp_sock *)sk, copied_seq);
+	}
 	if (clear && c->proto != PROTO_HTTP2)
 		down_h2(c, rx, d);
 	if (rx)

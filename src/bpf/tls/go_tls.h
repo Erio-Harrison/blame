@@ -24,6 +24,14 @@
  *   Write makes one, and most Reads, and the handshake (probed as well for
  *   that); a session seen so is remembered (TLS_SESSIONS) for those that do
  *   not.
+ * - Where in the connection's byte stream the plaintext a Read gives out
+ *   was, for a client's HTTP/2 frames (request/h2c.h): every record is taken
+ *   apart by `(*halfConn).decrypt(record []byte)`, where it lies in the
+ *   buffer the socket is read into. That buffer is one piece of memory from
+ *   the record to the end of the latest read of the socket, so the record
+ *   ends as far before that read's end in the byte stream as in memory. A
+ *   Read gives out plaintext of the record taken apart last, in that call
+ *   or an earlier one.
  */
 #ifndef BLAME_TLS_GO_TLS_H
 #define BLAME_TLS_GO_TLS_H
@@ -104,6 +112,43 @@ static __always_inline void go_tls_enter(struct pt_regs *ctx, u8 fn)
 	bpf_map_update_elem(&GO_TLS_CALLS, &key, &call, BPF_ANY);
 }
 
+/*
+ * A Read or a Write of the current goroutine returns: on an HTTP/2 client's
+ * connection, the frames in its plaintext (request/h2c.h). Before the call
+ * is forgotten (go_tls_return).
+ */
+static __noinline int go_tls_h2c(struct pt_regs *ctx, u8 fn)
+{
+	struct carrier *cr = carrier_of_current(false);
+	struct go_tls_call *call;
+	struct tls_key key = {};
+	s64 n = (s64)go_arg(ctx, 0);
+	u64 sk, *skp;
+
+	if (!cr || !(cr->rt.flags & PROC_F_H2C) || n <= 0)
+		return 0;
+	key.tgid = cur_pid_tgid() >> 32;
+	key.ssl = go_g(ctx);
+	key._pad = fn;
+	call = key.ssl ? bpf_map_lookup_elem(&GO_TLS_CALLS, &key) : NULL;
+	if (!call)
+		return 0;
+	sk = call->sk;
+	if (!sk) {
+		key.ssl = call->conn;
+		key._pad = 0;
+		skp = bpf_map_lookup_elem(&TLS_SESSIONS, &key);
+		if (!skp)
+			return 0;
+		sk = *skp;
+	}
+	if (fn == GO_TLS_READ)
+		h2c_read_plain(sk, call->buf, (u32)n);
+	else
+		h2c_wrote(sk, call->buf, (u32)n);
+	return 0;
+}
+
 static __always_inline void go_tls_return(struct pt_regs *ctx, u8 fn)
 {
 	struct go_tls_call *found;
@@ -111,6 +156,8 @@ static __always_inline void go_tls_return(struct pt_regs *ctx, u8 fn)
 	struct carrier *cr;
 	u64 conn, buf, sk;
 
+	if (fn != GO_TLS_HANDSHAKE)
+		go_tls_h2c(ctx, fn);
 	key.tgid = cur_pid_tgid() >> 32;
 	key.ssl = go_g(ctx);
 	key._pad = fn;
@@ -140,6 +187,40 @@ static __always_inline void go_tls_return(struct pt_regs *ctx, u8 fn)
 	tls_deliver(cr, &key, buf, (s64)go_arg(ctx, 0), sk, fn == GO_TLS_READ);
 }
 
+/*
+ * (*halfConn).decrypt takes a record apart, inside a Read of the current
+ * goroutine: where the record ends in the connection's byte stream.
+ */
+static __always_inline void go_tls_record(struct pt_regs *ctx)
+{
+	struct go_tls_call *call;
+	struct tls_key key = {};
+	struct conn *c;
+	u64 sk, end, *skp;
+
+	key.tgid = cur_pid_tgid() >> 32;
+	key.ssl = go_g(ctx);
+	key._pad = GO_TLS_READ;
+	call = key.ssl ? bpf_map_lookup_elem(&GO_TLS_CALLS, &key) : NULL;
+	if (!call)
+		return;
+	sk = call->sk;
+	if (!sk) {
+		key.ssl = call->conn;
+		key._pad = 0;
+		skp = bpf_map_lookup_elem(&TLS_SESSIONS, &key);
+		if (!skp)
+			return;
+		sk = *skp;
+	}
+	c = bpf_map_lookup_elem(&REQ_CONNS, &sk);
+	if (!c)
+		return;
+	end = go_arg(ctx, 1) + go_arg(ctx, 2);
+	c->rec_known = c->raw_end && end <= c->raw_end && c->raw_end - end < (1 << 24);
+	c->rec_seq = c->raw_seq - (u32)(c->raw_end - end);
+}
+
 SEC("uprobe")
 int up_go_tls_read(struct pt_regs *ctx)
 {
@@ -166,6 +247,13 @@ SEC("uprobe")
 int up_go_tls_write_ret(struct pt_regs *ctx)
 {
 	go_tls_return(ctx, GO_TLS_WRITE);
+	return 0;
+}
+
+SEC("uprobe")
+int up_go_tls_decrypt(struct pt_regs *ctx)
+{
+	go_tls_record(ctx);
 	return 0;
 }
 

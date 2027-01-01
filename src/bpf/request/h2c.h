@@ -150,7 +150,15 @@ struct h2c_walk {
 	u8 ok;
 	/* Bytes of a frame header the read ends in (record only). */
 	u8 tail;
+	/* Every byte of the read is placed at `start` (plaintext of one TLS record, which ends there). */
+	u8 fixed;
 };
+
+/* Where in the byte stream the byte `off` into the read is placed. */
+static __always_inline u32 h2c_pos(const struct h2c_walk *w, u32 off)
+{
+	return w->fixed ? w->start : w->start + off;
+}
 
 static __always_inline void h2c_place(struct h2c_walk *w, u32 sid, u32 end)
 {
@@ -223,7 +231,7 @@ static long h2c_step(u32 i, void *ctx)
 	if (flen < 0)
 		return 1;
 	end = w->off + 9 + flen;
-	h2c_frame(w, hdr, w->start + w->off, w->start + end);
+	h2c_frame(w, hdr, h2c_pos(w, w->off), h2c_pos(w, end));
 	if (end >= w->len) {
 		/*
 		 * The frame goes on into the next read (or ends this one
@@ -280,7 +288,7 @@ static __always_inline bool h2c_header_rest(struct h2c_walk *w, const struct h2c
 	flen = h2c_flen(hdr);
 	if (flen < 0)
 		return false;
-	h2c_frame(w, hdr, w->start - n, w->start + need + flen);
+	h2c_frame(w, hdr, w->fixed ? w->start : w->start - n, h2c_pos(w, need + flen));
 	w->off = need + flen;
 	if (w->off <= w->len)
 		w->done = w->off;
@@ -288,23 +296,25 @@ static __always_inline bool h2c_header_rest(struct h2c_walk *w, const struct h2c
 }
 
 /*
- * The reader read `len` bytes at `base` from `sk`. Out of step (attached late,
- * a read not seen), a read is taken as starting with a frame only if its
- * frames chain to its very end.
+ * The reader of `sk` was given `len` bytes of the connection at `base`, which
+ * begin at `start` in the byte stream; `fixed`: or which are all placed at
+ * `start`. Out of step (attached late, a read not seen), a read is taken as
+ * starting with a frame only if its frames chain to its very end.
  */
-static __always_inline void h2c_read(u64 sk, u64 base, u32 len)
+static __always_inline void h2c_walk_read(struct h2c *h, u64 sk, u64 base, u32 len, u32 start,
+					  bool fixed)
 {
-	struct h2c *h = h2c_of(sk);
-	struct tcp_sock *tp = (struct tcp_sock *)sk;
 	struct h2c_walk w = {};
 
-	if (!h || !len)
-		return;
-	h->first_ns = 0;
 	w.sk = sk;
 	w.base = base;
 	w.len = len;
-	w.start = BPF_CORE_READ(tp, copied_seq) - len;
+	w.start = start;
+	w.fixed = fixed;
+	w.gen = h->gen;
+	/* A frame that goes on into this read ends no earlier than it does. */
+	if (fixed && h->synced && h->skip && h->last)
+		h2c_place(&w, h->last_sid, start);
 	if (h->synced && h->skip) {
 		if (h->skip >= len) {
 			h->skip -= len;
@@ -334,7 +344,7 @@ static __always_inline void h2c_read(u64 sk, u64 base, u32 len)
 	if (!w.ok)
 		goto unplaced;
 	if (w.last && w.gap)
-		h2c_place(&w, w.last_sid, w.start + w.done);
+		h2c_place(&w, w.last_sid, h2c_pos(&w, w.done));
 	h->part_n = 0;
 	if (w.tail) {
 		u64 end8, part;
@@ -364,14 +374,64 @@ unplaced:
 	bump(H2C_UNSYNCED);
 }
 
+/*
+ * A read of the socket `sk`. On a TLS connection it took in ciphertext:
+ * its frames are in what the TLS library gives out (h2c_read_plain).
+ */
+static __always_inline struct h2c *h2c_socket_read(u64 sk)
+{
+	struct h2c *h = h2c_of(sk);
+	struct conn *c;
+
+	if (!h)
+		return NULL;
+	h->first_ns = 0;
+	c = bpf_map_lookup_elem(&REQ_CONNS, &sk);
+	return c && c->tls ? NULL : h;
+}
+
+/* The reader read `len` bytes at `base` from `sk`. */
+static __always_inline void h2c_read(u64 sk, u64 base, u32 len)
+{
+	struct h2c *h = h2c_socket_read(sk);
+
+	if (h && len)
+		h2c_walk_read(h, sk, base, len,
+			      BPF_CORE_READ((struct tcp_sock *)sk, copied_seq) - len, false);
+}
+
+/*
+ * The reader of `sk` was given `len` bytes of plaintext at `base`, out of
+ * the TLS record the connection's library took apart last: its frames are
+ * there when the record's last byte is. Where that record ends is not
+ * known when the socket read that brought it was not seen: its frames are
+ * placed at the last byte read so far, which is no earlier, and counted.
+ */
+static __always_inline void h2c_read_plain(u64 sk, u64 base, u32 len)
+{
+	struct h2c *h = h2c_of(sk);
+	struct conn *c;
+	u32 seq;
+
+	if (!h || !len)
+		return;
+	c = bpf_map_lookup_elem(&REQ_CONNS, &sk);
+	if (c && c->rec_known) {
+		seq = c->rec_seq;
+	} else {
+		seq = BPF_CORE_READ((struct tcp_sock *)sk, copied_seq);
+		bump(H2C_UNPLACED);
+	}
+	h2c_walk_read(h, sk, base, len, seq, true);
+}
+
 /* A read of `sk` whose bytes are not walked (not one piece that is seen): as one out of step. */
 static __always_inline void h2c_unread(u64 sk)
 {
-	struct h2c *h = h2c_of(sk);
+	struct h2c *h = h2c_socket_read(sk);
 
 	if (!h)
 		return;
-	h->first_ns = 0;
 	h->synced = 0;
 	h->last = 0;
 	h->part_n = 0;

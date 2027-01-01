@@ -19,6 +19,9 @@ use crate::{
 
 const FN_READ: &str = "crypto/tls.(*Conn).Read";
 const FN_WRITE: &str = "crypto/tls.(*Conn).Write";
+/// Takes one record apart, given where it lies in the buffer the socket is
+/// read into.
+const FN_DECRYPT: &str = "crypto/tls.(*halfConn).decrypt";
 /// What Read, Write and Handshake call before the handshake is done; here
 /// only to tell Go 1.17 and later (whose internal ABI the probes read).
 const FN_HANDSHAKE_CONTEXT: &str = "crypto/tls.(*Conn).handshakeContext";
@@ -44,6 +47,8 @@ pub struct EntryAndReturns {
 pub struct GoTls {
     pub read: EntryAndReturns,
     pub write: EntryAndReturns,
+    /// The entry of `(*halfConn).decrypt`.
+    pub decrypt: u64,
     /// The server's and the client's handshake, those in the binary.
     pub handshakes: Vec<EntryAndReturns>,
 }
@@ -54,7 +59,7 @@ pub fn find(elf: &Elf) -> Result<Option<GoTls>, String> {
     let Some(table) = crate::runtime::go::pclntab(elf) else {
         return Ok(None);
     };
-    let [Some(read), Some(write), context, server, client] = go_function_ranges(
+    let [Some(read), Some(write), context, server, client, decrypt] = go_function_ranges(
         elf,
         [
             FN_READ,
@@ -62,6 +67,7 @@ pub fn find(elf: &Elf) -> Result<Option<GoTls>, String> {
             FN_HANDSHAKE_CONTEXT,
             FN_HANDSHAKES[0],
             FN_HANDSHAKES[1],
+            FN_DECRYPT,
         ],
     ) else {
         // The table holds the functions' names whatever its layout: crypto/tls
@@ -80,6 +86,9 @@ pub fn find(elf: &Elf) -> Result<Option<GoTls>, String> {
     if context.is_none() {
         return Err("crypto/tls without (*Conn).handshakeContext (Go older than 1.17)".into());
     }
+    let Some((decrypt, _)) = decrypt else {
+        return Err("crypto/tls without (*halfConn).decrypt".into());
+    };
     if server.is_none() && client.is_none() {
         return Err("crypto/tls without a handshake function".into());
     }
@@ -110,6 +119,8 @@ pub fn find(elf: &Elf) -> Result<Option<GoTls>, String> {
     Ok(Some(GoTls {
         read: probe(read)?,
         write: probe(write)?,
+        decrypt: go_probe_offset(elf, decrypt)
+            .ok_or_else(|| format!("crypto/tls: {decrypt:#x} not in the file"))?,
         handshakes: [server, client]
             .into_iter()
             .flatten()

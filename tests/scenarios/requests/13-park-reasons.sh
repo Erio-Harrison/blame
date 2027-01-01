@@ -372,6 +372,11 @@ PY
         # One request at a time: every write on the backend's connection
         # is one request's, and the reads after it look like its answer.
         h2_case h2-http-one http net/http 1 1 "/c?cpu=300&d=500" "" -- "$WORK/h2_front" back
+        # The shared HTTP/2 connection over TLS, its plaintext read (--tls):
+        # the socket's reads carry records, each frame's data is there when
+        # the last byte of its record is, and waker_cpu counts from then
+        # as it does without TLS.
+        AGENT_EXTRA=--tls h2_case h2-http-tls https2 net/http 1 16 "/c?cpu=300&d=500" 93 -- "$WORK/h2_front" backtls2
         # A backend called over TLS, HTTP/1.1, each call on a connection
         # of its own. The socket calls carry ciphertext, a handshake's
         # turns among it: no call is timed from that. With the library's

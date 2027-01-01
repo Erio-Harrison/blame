@@ -221,6 +221,13 @@ pub fn attach(skel: &Skel, pid: u32, found: &Found) -> Result<Option<Attached>> 
             }
             at(entry, false, &exe, fn_.entry, "crypto/tls")?;
         }
+        at(
+            &progs.up_go_tls_decrypt,
+            false,
+            &exe,
+            go.decrypt,
+            "crypto/tls",
+        )?;
     }
     if let Some(rustls) = &found.rustls {
         for offset in &rustls.received {
