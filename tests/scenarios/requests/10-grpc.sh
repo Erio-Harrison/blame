@@ -414,6 +414,31 @@ PY
                     || bad "tokio-front: $(val c_over) and $(val k_over) requests counted more than their call took"
             fi
         fi
+        # Every request writes a line through the blocking pool after its
+        # call: the task that owns the shared connection is woken by requests
+        # that have just waited for the disk, and the wait of another for its
+        # answer is not theirs. (Taken in the order of the kinds, the disk
+        # came first: one request in six was told it had waited for the disk
+        # for most of its call.)
+        spawn "$GT_TARGET/release/tonic_truth" "$BACKEND_PORT" "$WORK/audit.back"
+        spawn env AUDIT_FILE="$WORK/audit.lines" "$GT_TARGET/release/tonic_truth" front "$PORT" "$BACKEND_PORT" "$WORK/audit.front" 4
+        SERVER_PID="${_TRACKED[-1]}"
+        sleep 0.5
+        if start_agent "$WORK/audit.log" --pid "$SERVER_PID"; then
+            HTTP_LOAD_TRACE=1 load 16 "$DUR" 0 "/a?d=2000"
+            stop_agent
+            stop_servers
+            run_checker CHECK "$WORKLOADS/front_check.py" "$WORK/audit.front" "$WORK/audit.log"
+            if [[ -n "$CHECK" ]]; then
+                note "$CHECK"
+                (( $(val a_n) > 500 )) && ge "$(val a_down_pct)" 85 \
+                    && ok "tokio-front-audit: a call is a wait for its answer beside writes to the disk ($(val a_down_pct)% of $(val a_call_us)us, $(val a_n) requests)" \
+                    || bad "tokio-front-audit: waker_down $(val a_down_pct)% of the calls' $(val a_call_us)us, $(val a_n) requests (wanted 85%)"
+                (( $(val a_n) > 500 && $(val a_disk_over) * 50 <= $(val a_n) )) \
+                    && ok "tokio-front-audit: the disk is what its own write waited for ($(val a_disk_over) of $(val a_n) over the write's $(val a_audit_us)us)" \
+                    || bad "tokio-front-audit: $(val a_disk_over) of $(val a_n) requests were told they waited for the disk more than their write took ($(val a_audit_us)us)"
+            fi
+        fi
         # Over TLS, read from rustls (--tls): the same.
         if [[ -n "$HAVE_TLS" ]]; then
             tls_on
@@ -474,10 +499,12 @@ PY
                 || bad "tonic-late-notrace: reported=$(gval reported) named=$(gval named) wrong=$wrong"
         }
     else
-        note "the tonic server did not build (it needs its crates: network on the first build); skipped"
-        note "$(tail -2 "$WORK/grpc_build.log")"
+        bad "tonic: the test server did not build (it needs its crates: network on the first build): $(tail -2 "$WORK/grpc_build.log")"
     fi
 else
-    note "the gRPC servers need a Go toolchain and grpc-go (set GO; network on the first build); skipped"
-    [[ -s "$WORK/grpc_build.log" ]] && note "$(tail -2 "$WORK/grpc_build.log")"
+    if [[ -n "$GO_CMD" ]]; then
+        bad "grpc: the test servers did not build (they need grpc-go: network on the first build): $(tail -2 "$WORK/grpc_build.log")"
+    else
+        note "the gRPC servers need a Go toolchain (set GO or put go on PATH); skipped"
+    fi
 fi

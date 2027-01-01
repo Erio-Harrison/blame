@@ -1097,7 +1097,7 @@ static __noinline int path_takeover(struct unit_path *p, const struct unit_key *
 	struct carrier *self = bpf_task_storage_get(&REQ_CARRIER, bpf_get_current_task_btf(), 0, 0);
 	struct unit_path *w = waker && waker->kind ? path_of(waker, false) : NULL;
 	struct tl_ask ask = {};
-	u64 t0, left, answer = 0, afrom = 0;
+	u64 t0, left, held, answer = 0, afrom = 0;
 
 	if (!p || !wakee)
 		return 0;
@@ -1156,6 +1156,12 @@ static __noinline int path_takeover(struct unit_path *p, const struct unit_key *
 		if (answer)
 			p->answer_at = at;
 	}
+	/*
+	 * The wait for the answer is the answer's first: what the timelines
+	 * have of other kinds in that time (the waker took them over from
+	 * whoever else it worked for meanwhile) gets what is left of the wait.
+	 */
+	held = answer < left ? answer : left;
 #pragma unroll
 	for (int k = 0; k < TL_KINDS; k++) {
 		bool thr = self && self->self_tid && self->tl_last[k] > t0;
@@ -1174,12 +1180,15 @@ static __noinline int path_takeover(struct unit_path *p, const struct unit_key *
 			ask.has_unit = unit;
 			d = tl_ask_window(&ask, t0, now, &from);
 		}
-		if (k == TL_DOWN && answer > d) {
-			d = answer;
-			from = afrom;
+		if (k == TL_DOWN) {
+			if (answer > d) {
+				d = answer;
+				from = afrom;
+			}
+			held = 0;
 		}
-		if (d > left)
-			d = left;
+		if (d > left - held)
+			d = left - held;
 		if (!d)
 			continue;
 		left -= d;

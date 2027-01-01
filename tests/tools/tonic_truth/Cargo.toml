@@ -12,7 +12,7 @@ prost = "0.14"
 # The streaming calls of service x.S (src/streams.rs), with messages of raw bytes.
 bytes = "1"
 futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
-tokio = { version = "1.49", features = ["rt-multi-thread", "net", "time", "signal", "macros", "io-util"] }
+tokio = { version = "1.49", features = ["rt-multi-thread", "net", "time", "signal", "macros", "io-util", "fs"] }
 
 [profile.release]
 # The agent finds tokio's functions by their symbols.

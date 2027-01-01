@@ -13,6 +13,10 @@
 //! that long) over a connection of its own, which that very task reads and
 //! keeps until it has woken the handler; the handler waits on a channel.
 //!
+//! GET /a?d=US the call of /c, then a line appended to the file AUDIT_FILE
+//! names (the environment) and flushed with `tokio::fs`, every step on the
+//! blocking pool; `pre` is how long that took.
+//!
 //! One line per request when it is over, the trace id from its traceparent:
 //!
 //!     F <trace id> <path> <call ns> <pre ns>
@@ -76,6 +80,7 @@ async fn answer_late(mut stream: TcpStream) {
 }
 
 async fn connection(mut stream: TcpStream, channel: Channel, other: Channel, port: u16) {
+    let audit_file = std::env::var("AUDIT_FILE").unwrap_or_default();
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
     loop {
@@ -116,6 +121,12 @@ async fn connection(mut stream: TcpStream, channel: Channel, other: Channel, por
         let (call, pre) = match path {
             "/c" => (call_backend(&channel, arg("d")).await, 0),
             "/c2" => (call_backend(&other, arg("d")).await, 0),
+            "/a" => {
+                let call = call_backend(&channel, arg("d")).await;
+                let start = Instant::now();
+                let _ = audit(&audit_file, &trace).await;
+                (call, start.elapsed().as_nanos() as u64)
+            }
             "/k" => helper(arg("pre"), arg("d"), port).await,
             _ => (0, 0),
         };
@@ -127,6 +138,17 @@ async fn connection(mut stream: TcpStream, channel: Channel, other: Channel, por
             return;
         }
     }
+}
+
+/// A line appended to `file` and flushed.
+async fn audit(file: &str, line: &str) -> std::io::Result<()> {
+    let mut f = tokio::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(file)
+        .await?;
+    f.write_all(line.as_bytes()).await?;
+    f.sync_data().await
 }
 
 /// One call of the backend, answered after `us`; how long it took.
