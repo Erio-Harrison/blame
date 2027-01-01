@@ -337,9 +337,14 @@ static __always_inline int go_grpc_client_frame(struct pt_regs *ctx, bool header
 		return 0;
 	reader = goroutine(cr->unit.tgid, goid);
 	p = path_of(&reader, false);
-	/* Not seen to read since it was followed: nothing of its is cut short either. */
+	/*
+	 * Not seen to read since it was followed: nothing of its is cut short
+	 * either. Counted once the programs that see its reads are all on: a
+	 * frame handled while they are being attached was read before them.
+	 */
 	if (!p || !p->rd_sk) {
-		bump(H2C_UNPLACED);
+		if (!req_attaching)
+			bump(H2C_UNPLACED);
 		return 0;
 	}
 	h2c_handle(&reader, p->rd_sk, (u32)user_u64(f + 8) & 0x7fffffff);

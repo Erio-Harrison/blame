@@ -329,11 +329,18 @@ PY
             spawn taskset -c "$cpu" sh -c 'while :; do :; done'
         done
         sleep 0.5
+        local busy=
+        if [[ -n "${H2_BUSY_ATTACH:-}" ]]; then
+            "$WORK/http_load" "$PORT" "$conns" 4 0 "$query" >/dev/null 2>&1 &
+            busy=$!
+            sleep 0.5
+        fi
         if ! start_agent "$WORK/h_$name.log" --pid "$SERVER_PID"; then
             stop_servers
             return
         fi
         HTTP_LOAD_TRACE=1 load "$conns" "$DUR" 0 "$query"
+        [[ -n "$busy" ]] && wait "$busy"
         stop_agent
         stop_servers
         grep -q "^blame: pid $SERVER_PID: .*why goroutines park followed (and [^)]*$lib[^)]*HTTP/2 client streams)" "$WORK/h_$name.log" \
@@ -342,6 +349,17 @@ PY
         run_checker CHECK "$WORKLOADS/h2_chain_check.py" "$WORK/h_$name.front" "$WORK/h_$name.back" "$WORK/h_$name.log"
         [[ -n "$CHECK" ]] || return
         note "$CHECK"
+        if [[ -n "$busy" ]]; then
+            # The connection was in use while blame attached: the frames
+            # handled before its reads were seen are not counted as frames
+            # whose arrival was lost.
+            local late_unplaced
+            late_unplaced=$(kernel_counter "$WORK/h_$name.log" h2c_unplaced)
+            isnum "$late_unplaced" && (( $(val n) > 500 && late_unplaced * 100 <= $(val n) )) \
+                && ok "$name: frames handled while blame attached are not counted as lost (h2c_unplaced=$late_unplaced of $(val n) requests)" \
+                || bad "$name: h2c_unplaced=${late_unplaced:-none} of $(val n) requests, the connection in use while blame attached"
+            return
+        fi
         # Every call the front made is a request blame reported, by its trace id.
         (( $(val calls) > 500 && $(val n) * 100 >= $(val calls) * 99 )) \
             && ok "$name: the calls are its requests ($(val n) of $(val calls) joined)" \
@@ -388,6 +406,7 @@ PY
         && GOTOOLCHAIN=local "$PK_GO" build -o "$WORK/h2_grpc_back" ./server) 2>"$WORK/h2_build.log"; then
         h2_case h2-grpc grpc grpc-go 1 16 "/c?cpu=300&d=500" 93 -- "$WORK/h2_grpc_back"
         h2_case h2-http http net/http 1 16 "/c?cpu=300&d=500" 93 -- "$WORK/h2_front" back
+        H2_BUSY_ATTACH=1 h2_case h2-grpc-busy-attach grpc grpc-go 1 16 "/c?cpu=300&d=500" "" -- "$WORK/h2_grpc_back"
         # One request at a time: every write on the backend's connection
         # is one request's, and the reads after it look like its answer.
         h2_case h2-http-one http net/http 1 1 "/c?cpu=300&d=500" "" -- "$WORK/h2_front" back
