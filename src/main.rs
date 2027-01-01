@@ -71,8 +71,9 @@ pub struct Opt {
     #[clap(long, default_value_t = 100.0, value_name = "MS")]
     above: f64,
 
-    /// Trace only this process; may be given more than once. Default: every
-    /// process that listens for or accepts TCP connections.
+    /// Trace only this process, whatever its runtime; may be given more
+    /// than once. Default: the Go and tokio processes that listen for or
+    /// accept TCP connections.
     #[clap(long = "pid", value_name = "PID")]
     pids: Vec<u32>,
 
@@ -116,7 +117,9 @@ pub struct Opt {
     max_requests: Option<u32>,
 
     /// Attribute by thread in every process, also where a Go or tokio
-    /// runtime was recognised: no probes in the processes' own code. By
+    /// runtime was recognised: no probes in the processes' own code.
+    /// Without `--pid`, every server is followed so, not only the Go and
+    /// tokio ones. By
     /// default blame follows goroutines and tokio
     /// tasks, the ones a request spawns too, and why they wait.
     #[clap(long)]

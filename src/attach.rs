@@ -46,6 +46,18 @@ impl Attached {
     /// stay in flight. Called before the run is summed up, so that the
     /// records still in the buffer are the last and the counts read after
     /// them are of the same requests.
+    /// Tell the scheduler hook that threads of `pid` are a traced process's.
+    pub(super) fn mark_process(&self, pid: u32) {
+        let (bits, words) = self.proc_bits;
+        let bit = pid as usize % (words * 64);
+        // SAFETY: inside the object's mapped data (see `rt_gen`); the kernel
+        // side only ever sets bits in it.
+        unsafe {
+            let word = bits.add(bit / 64);
+            word.write_volatile(word.read_volatile() | 1 << (bit % 64));
+        }
+    }
+
     pub(super) fn stop_requests(&self) {
         // SAFETY: points into the object's mapped data (see `rt_gen`).
         unsafe { self.req_running.write_volatile(0) };
@@ -66,6 +78,8 @@ pub(super) struct Attached {
     pub(super) rt_gen: *mut u32,
     /// The kernel side's `req_running`, likewise.
     req_running: *mut u32,
+    /// The kernel side's `proc_bits` and how many words it has, likewise.
+    proc_bits: (*mut u64, usize),
     /// What was found in the processes traced from the start.
     pub(super) notes: Vec<ProcessNote>,
     pub(super) table_bytes: u64,
@@ -314,11 +328,23 @@ pub(super) fn attach(opt: &Opt) -> Result<Attached> {
             listening.ports.len()
         );
     }
-    let traced = if opt.pids.is_empty() {
-        &listening.pids
+    // Without --pid: the listening processes followed by goroutine or task.
+    let (traced, passed_over): (Vec<u32>, Vec<u32>) = if opt.pids.is_empty() {
+        listening
+            .pids
+            .iter()
+            .partition(|pid| crate::process::taken_up(opt, **pid))
     } else {
-        &opt.pids
+        (opt.pids.clone(), Vec::new())
     };
+    for pid in &passed_over {
+        let _ = skel
+            .maps
+            .REQ_CANDIDATES
+            .update(&pid.to_ne_bytes(), &[1], MapFlags::ANY);
+    }
+    crate::process::say_passed_over(&passed_over);
+    let traced = &traced;
     let mut procs_left_out = 0usize;
     let mut found_in = Vec::new();
     let mut probes = Probes::default();
@@ -403,6 +429,12 @@ pub(super) fn attach(opt: &Opt) -> Result<Attached> {
     // being put on, after the look above and before the one that sees new
     // threads was there, is asleep unknown to them like the ones before it.
     follow_sleepers(&skel);
+    let proc_bits = skel
+        .maps
+        .bss_data
+        .as_deref_mut()
+        .map(|bits| (bits.proc_bits.as_mut_ptr(), bits.proc_bits.len()))
+        .context("the eBPF object has no zero-initialised data")?;
     let (rt_gen, req_attaching, req_running) = skel
         .maps
         .data_data
@@ -424,6 +456,7 @@ pub(super) fn attach(opt: &Opt) -> Result<Attached> {
     // SAFETY: `rt_gen` points into the object's mapped data (see `Attached`).
     unsafe { rt_gen.write_volatile(rt_gen.read_volatile().wrapping_add(1)) };
     Ok(Attached {
+        proc_bits,
         rt_gen,
         req_running,
         notes,

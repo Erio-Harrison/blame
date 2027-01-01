@@ -26,15 +26,17 @@ static __always_inline bool traced(u32 tgid)
 	return bpf_map_lookup_elem(&REQ_PROCS, &tgid) != NULL;
 }
 
-/* A process found by what it does; user space looks at its binary later. */
-static __always_inline bool trace_proc(u32 tgid)
+/*
+ * A process that is not traced accepted a connection: user space is told of
+ * it once, to look at what it is.
+ */
+static __always_inline void proc_seen(u32 tgid)
 {
-	struct proc_cfg cfg = {};
-	long err = bpf_map_update_elem(&REQ_PROCS, &tgid, &cfg, BPF_NOEXIST);
+	u8 fresh = 0;
+	long err = bpf_map_update_elem(&REQ_CANDIDATES, &tgid, &fresh, BPF_NOEXIST);
 
-	if (!err)
-		__sync_fetch_and_or(&proc_bits[(tgid % PROC_BITS) / 64], 1ULL << (tgid % 64));
-	return !err || err == -EEXIST;
+	if (err && err != -EEXIST)
+		bump(REQ_PROC_INSERT_FAILED);
 }
 
 /* The file behind an fd of the current process, by walking its fd table. */

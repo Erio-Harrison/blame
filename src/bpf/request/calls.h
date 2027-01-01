@@ -519,7 +519,8 @@ int req_exit_splice(struct trace_event_raw_sys_exit *ctx)
 /*
  * Only the return value is needed, so an accept that was already blocked
  * when the agent attached is still seen. A process that accepts a TCP
- * connection is a server: it is traced from here on.
+ * connection is a server: without --pid, one that is not traced is told to
+ * user space, which takes it up or not by what it is.
  */
 static __always_inline int accepted(struct trace_event_raw_sys_exit *ctx)
 {
@@ -530,15 +531,14 @@ static __always_inline int accepted(struct trace_event_raw_sys_exit *ctx)
 	/* tgid 0: a process outside the agent's PID namespace. */
 	if (fd < 0 || !tgid)
 		return 0;
-	if (req_only_listed && !traced(tgid))
+	if (!traced(tgid)) {
+		if (!req_only_listed)
+			proc_seen(tgid);
 		return 0;
+	}
 	sk = fd_to_sk(fd);
 	if (!sk)
 		return 0;
-	if (!req_only_listed && !trace_proc(tgid)) {
-		bump(REQ_PROC_INSERT_FAILED);
-		return 0;
-	}
 	conn_new(sk, CONN_CLIENT, 0);
 	return 0;
 }

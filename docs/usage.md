@@ -25,15 +25,21 @@ sudo blame --json --duration 30    # JSON, one record a line: the slowest reques
 blame --json-fields                # what the JSON fields mean
 ```
 
-Without `--pid`, blame follows every process that listens for or accepts TCP
-connections.
+Without `--pid`, blame follows the Go and tokio processes that listen for or
+accept TCP connections, and says which servers it found and does not
+follow. One started later is followed from when blame has looked at it,
+within a second of its first connection; its requests before that are not
+reported. A process named with `--pid` is followed whatever
+it is: one that is neither Go nor tokio by thread, which is right only where
+a request stays on one thread. `--threads-only` without `--pid` follows
+every server by thread.
 
 ## Options
 
 | Option | What it does |
 | --- | --- |
 | `--above MS` | Show requests that took at least this many milliseconds. Default: 100. |
-| `--pid PID` | Trace only this process; may be given more than once. |
+| `--pid PID` | Trace only this process, whatever its runtime; may be given more than once. |
 | `--duration SECS` | Stop after this many seconds. Default: run until interrupted. |
 | `--interval SECS` | Seconds between summaries; 0 prints one only on exit. Default: 10, or 2 with `--tui`. |
 | `--rows N` | Services to show per summary; the rest are left out. Default: 20. |

@@ -9,7 +9,8 @@ options are in [usage.md](usage.md); what the JSON fields mean is printed by
 blame needs Linux 5.17 or newer (6.4 on arm64).
 Processes built with Go 1.18–1.27, or with tokio 1.48–1.54 and a symbol table,
 are attributed by goroutine or task instead of by thread; `--threads-only`
-turns that off. gRPC calls (plaintext HTTP/2) are shown by method, status and
+turns that off. Those are the processes blame follows when none is named;
+any other is followed by thread when it is named with `--pid`. gRPC calls (plaintext HTTP/2) are shown by method, status and
 trace id; their time is broken down for servers on grpc-go 1.40–1.85 and on
 tokio (tonic), which get probes in the process; on connections older than
 blame those probes also read the method, trace id and status the process has

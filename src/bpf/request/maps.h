@@ -859,6 +859,18 @@ struct {
 	__type(value, u64);
 } REQ_STREAMS SEC(".maps");
 
+/*
+ * Without --pid: processes that accepted a connection and are not traced,
+ * by tgid, for user space to look at (0), which takes up those it follows
+ * by goroutine or task and leaves the rest here (1).
+ */
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 4096);
+	__type(key, u32);
+	__type(value, u8);
+} REQ_CANDIDATES SEC(".maps");
+
 /* Traced processes, keyed by tgid. */
 struct {
 	__uint(type, BPF_MAP_TYPE_HASH);

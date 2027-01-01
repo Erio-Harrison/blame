@@ -557,40 +557,89 @@ fn inspect(opt: &Opt, pid: u32) -> Inspected {
     }
 }
 
-/// Processes the kernel side started tracing on its own (they accepted a
-/// connection) have not been looked at: do that, and tell the kernel side.
-/// What was found out about each, for the user.
+/// Without `--pid`, whether a server that was found is followed: one whose
+/// requests are attributed by goroutine or task, or any with
+/// `--threads-only`. With `--pid`, the named ones whatever they are.
+pub(super) fn taken_up(opt: &Opt, pid: u32) -> bool {
+    !opt.pids.is_empty()
+        || opt.threads_only
+        || matches!(
+            runtime::inspect(Path::new("/proc"), pid).cfg.runtime,
+            crate::wire::RT_GO | crate::wire::RT_TOKIO
+        )
+}
+
+/// Say which servers were found and are not followed, and how to have them.
+pub(super) fn say_passed_over(pids: &[u32]) {
+    if pids.is_empty() {
+        return;
+    }
+    let list: Vec<String> = pids.iter().map(u32::to_string).collect();
+    eprintln!(
+        "blame: not followed, neither Go nor tokio: pid {} (named with --pid, one is followed \
+         by thread)",
+        list.join(", ")
+    );
+}
+
+/// Processes the kernel side saw accept a connection and that are not
+/// traced have not been looked at: do that, take up those that are
+/// followed ([`taken_up`]) and tell the kernel side. What was found out
+/// about each of those, for the user.
 pub(super) fn inspect_new_processes(attached: &Attached, opt: &Opt) -> Vec<ProcessNote> {
     let procs = &attached.skel.maps.REQ_PROCS;
+    let seen = &attached.skel.maps.REQ_CANDIDATES;
     let mut notes = Vec::new();
     let mut changed = false;
+    let mut passed_over = Vec::new();
     let mut probes = attached.probes.borrow_mut();
     probes.release_gone(&attached.skel);
-    for key in procs.keys() {
-        let Ok(Some(value)) = procs.lookup(&key, MapFlags::ANY) else {
-            continue;
-        };
-        // Byte 0 is the runtime; 0 = not looked at.
-        if value.first() != Some(&0) {
+    for key in seen.keys() {
+        // 0 = not looked at.
+        if !matches!(seen.lookup(&key, MapFlags::ANY), Ok(Some(value)) if value.first() == Some(&0))
+        {
             continue;
         }
         let Ok(pid) = key.as_slice().try_into().map(u32::from_ne_bytes) else {
             continue;
         };
+        if !taken_up(opt, pid) {
+            // Only if the process is still there: it may have exited meanwhile.
+            if seen.update(&key, &[1], MapFlags::EXIST).is_ok() {
+                passed_over.push(pid);
+            }
+            continue;
+        }
+        // Connections it took before it is traced are its clients' where
+        // their port listens, as at the start: known before its first bytes
+        // are looked at.
+        for (netns, port) in &crate::procfs::listeners(Path::new("/proc")).ports {
+            let mut key = [0u8; 8];
+            key[..4].copy_from_slice(&netns.to_ne_bytes());
+            key[4..6].copy_from_slice(&port.to_ne_bytes());
+            let _ = attached
+                .skel
+                .maps
+                .REQ_LISTEN
+                .update(&key, &[1], MapFlags::ANY);
+        }
         // The request programs are on by now: the TLS probes can go on with the rest.
         // A process before it that had this number went unnoticed.
         probes.release(&attached.skel, pid);
         let (mut found, tls) = inspect_and_attach(&attached.skel, opt, pid, &mut probes);
         follow_tls(&attached.skel, pid, tls, &mut found, &mut probes);
         // Only if the process is still there: it may have exited meanwhile.
-        if procs
-            .update(&key, &found.cfg.to_bytes(), MapFlags::EXIST)
-            .is_ok()
+        if seen.delete(&key).is_ok()
+            && procs
+                .update(&key, &found.cfg.to_bytes(), MapFlags::ANY)
+                .is_ok()
         {
+            attached.mark_process(pid);
             changed = true;
             notes.push(ProcessNote::of(pid, &found));
         }
     }
+    say_passed_over(&passed_over);
     if changed {
         // The threads such a process had already: as at the start.
         follow_sleepers(&attached.skel);

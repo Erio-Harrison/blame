@@ -802,8 +802,10 @@ int BPF_PROG(req_process_exit, struct task_struct *p)
 {
 	u32 tgid = cur_pid_tgid() >> 32;
 
-	if (tgid && !BPF_CORE_READ(p, signal, live.counter))
+	if (tgid && !BPF_CORE_READ(p, signal, live.counter)) {
 		bpf_map_delete_elem(&REQ_PROCS, &tgid);
+		bpf_map_delete_elem(&REQ_CANDIDATES, &tgid);
+	}
 	return 0;
 }
 

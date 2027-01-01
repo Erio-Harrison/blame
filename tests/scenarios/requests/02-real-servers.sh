@@ -33,8 +33,9 @@ http {
 EOF
     spawn nginx -c "$WORK/nginx.conf"
     sleep 0.7
-    # No --pid: the workers are found because they listen.
-    start_agent "$WORK/ng_slow.log" && {
+    # No --pid: the workers are found because they listen, and followed by
+    # thread because that is asked for (nginx is neither Go nor tokio).
+    start_agent "$WORK/ng_slow.log" --threads-only && {
         load 8 "$DUR" 1000 /index.html,/missing
         stop_agent
         stop_servers
@@ -54,7 +55,7 @@ EOF
     : >"$WORK/nginx.access"
     spawn nginx -c "$WORK/nginx.conf"
     sleep 0.7
-    start_agent "$WORK/ng_gzip.log" && {
+    start_agent "$WORK/ng_gzip.log" --threads-only && {
         cookie="Cookie: $(head -c 12000 /dev/zero | tr '\0' c)"
         curl -s --compressed -H "$cookie" -o /dev/null "http://127.0.0.1:$PORT/big.txt?[1-150]"
         curl -s --compressed -o /dev/null "http://127.0.0.1:$PORT/index.html?q=$(head -c 6000 /dev/zero | tr '\0' q)&n=[1-50]"
@@ -83,7 +84,7 @@ EOF
         sed -i "s|server {|server { listen 127.0.0.1:$((PORT + 1)) http2; |" "$WORK/nginx.conf"
         spawn nginx -c "$WORK/nginx.conf"
         sleep 0.7
-        start_agent "$WORK/ng_h2.log" && {
+        start_agent "$WORK/ng_h2.log" --threads-only && {
             h2="http://127.0.0.1:$((PORT + 1))"
             curl -s --http2-prior-knowledge -o /dev/null "$h2/index.html?[1-40]"
             curl -s --http2-prior-knowledge -o /dev/null "$h2/big.txt?[1-20]"
@@ -109,7 +110,7 @@ EOF
     sed -i "s|server {|server { listen 127.0.0.1:$((PORT + 2)) proxy_protocol; |" "$WORK/nginx.conf"
     spawn nginx -c "$WORK/nginx.conf"
     sleep 0.7
-    start_agent "$WORK/ng_pp.log" && {
+    start_agent "$WORK/ng_pp.log" --threads-only && {
         pp="http://127.0.0.1:$((PORT + 2))"
         for i in $(seq 40); do
             curl -s --haproxy-protocol -o /dev/null "$pp/index.html?v1=$i"
