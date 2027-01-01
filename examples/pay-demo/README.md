@@ -55,7 +55,7 @@ sudo mount -t nfs4 -o vers=4.2 127.0.0.1:/srv/pay-nfs /mnt/pay-statements
 Then, with blame built (`cargo build --release`):
 
 ```sh
-for s in normal cpu-payment cpu-gateway docker docker-cpu downstream lock nfs disk; do examples/pay-demo/run.sh $s /mnt/pay-statements /dev/shm/pay; done
+for s in normal cpu-payment cpu-gateway downstream lock nfs disk docker docker-cpu; do examples/pay-demo/run.sh $s /mnt/pay-statements /dev/shm/pay; done
 examples/pay-demo/report.py /dev/shm/pay normal cpu-payment cpu-gateway docker docker-cpu downstream lock nfs disk
 ```
 
@@ -70,6 +70,78 @@ meanwhile are lost (`ringbuf_full` in `lost`).
 went (mean per call), the Charge at p50 and at p99 followed through the
 services by its trace id, blame's figures next to the services' own, and what each process's threads
 waited for a CPU.
+
+## What it showed (2027-01-01, an arm64 VM with 6 CPUs, Linux 6.8)
+
+Every request of the four processes had its name, status and trace id (21,000
+to 76,000 a run); none was lost.
+
+### One payment followed
+
+The Charge at p50 in `nfs`, by its trace id, in us:
+
+| service | request | took | what blame says of it |
+|---|---|---|---|
+| gateway | POST /pay | 13,061 | what wakes it waited for a downstream answer 12,562 (the call to payment); blocking pool 53, and what wakes it waited for the disk 241 (the audit line) |
+| payment | Charge | 12,540 | CPU 321; what wakes it waited for a downstream answer 9,354, on a channel 2,793 (the gRPC client: the debit, then the entry) |
+| account | Debit | 11,000 | CPU 164; **file service 10,755** |
+| ledger | Append | 1,065 | CPU 136; waiting for a CPU 223; disk 667 |
+
+The gateway and payment say that they wait for an answer. Which answer is
+late is found by the trace id: account's Debit took 11.0 ms of the 12.5, and
+it says why.
+
+### What each scenario moved
+
+Mean per call, in us (process lines: ms per second); the figure the scenario
+is about, against `normal`:
+
+| scenario | where | figure | `normal` | scenario |
+|---|---|---|---|---|
+| `downstream` | ledger, Append | waiting: sleep, its own and what wakes it | 0 | 10,309 |
+| | | waiting: channel (for the connection) | 287 | 12,952 |
+| | payment, Charge | what wakes it waited for a downstream answer | 3,072 | 26,267 |
+| `lock` | account, Debit | waiting: lock | 3 | 337 |
+| | | CPU | 152 | 959 |
+| `nfs` | account, Debit | file service | 836 | 11,774 |
+| `disk` | ledger, Append | disk | 744 | 4,319 |
+| | | what wakes it waited for the disk | 364 | 8,746 |
+| | gateway, POST /pay | blocking pool's tasks: disk | 267 | 1,633 |
+| | account, Debit | file service | 836 | 4,577 |
+| `cpu-payment` | payment, Charge | what wakes it waited for a CPU | 22 | 4,525 |
+| | payment's line | its threads waited for a CPU others had | 5 | 998 |
+| `cpu-gateway` | account, Debit | waiting for a CPU | 103 | 445 |
+| | ledger, Append | waiting for a CPU | 171 | 727 |
+| | account's, ledger's, the gateway's lines | waited for a CPU others had | 195, 221, 197 | 648, 496, 366 |
+| `docker-cpu` | payment's line | a CPU limit kept its threads off | 0 | 179 |
+| | payment, Charge | what wakes it waited for a CPU | 22 | 995 |
+
+In `disk` the file service is slower too: the NFS server writes to the same
+disk. In `docker`, what blame says of payment's own part of a Charge is what
+it says in `normal` (CPU 323 against 322, its process late 119 against 161).
+
+The disk of this VM stalls now and then, for 70 to 190 ms, whatever runs: in
+the runs of `docker` and `docker-cpu` the ledger's wait for the disk was 3.7 ms
+a call against 0.7, and POST /pay at p99 took 200 ms and more. blame puts that
+time on the disk, at the ledger, and on the answer that waits for it, at
+payment and the gateway.
+
+### Against the services' own figures
+
+Joined by trace id; the range over the nine scenarios:
+
+| service | the service measured | blame | total diff | calls within 100 us or 10% |
+|---|---|---|---|---|
+| account | Debit: waiting for the lock (3 to 388 us) | waiting: lock, with what was taken out of it (what wakes it waiting for a CPU, its process late) | −3.4% to +1.7% (and +34%: 6 us against 5) | 99.9% to 100% |
+| account | Debit: lock, computing and the statement | all but the library before and after the handler | +0.1% to +1.6% | 99.1% to 100% |
+| account | Balance: computing | CPU + waiting for a CPU | +6.6% to +10.9% | 99.5% to 100% |
+| payment | Charge: the debit, then the entry | waiting: channel, what wakes it waiting in turn, its process late, waiting to be run | −0.0% to +0.4% | 96.7% to 100% |
+| ledger | Append: the transaction | all but the library before and after the handler | +0.0% to +0.7% | 99.8% to 100% |
+| gateway | POST /pay: the audit write | blocking pool + what wakes it waited for the disk | −17.1% to −3.2% | 59% to 94% |
+
+The last row is short by design: what the request waited to be run again
+after each step of the write is in `waiting to be run`, with its other waits
+to be run.
 
 ## What is not seen
 
