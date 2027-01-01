@@ -50,6 +50,8 @@ enum { CONN_CLIENT = 1, CONN_DOWN = 2 };
 
 /* What a client-facing connection speaks, once that is known. */
 enum { PROTO_UNKNOWN = 0, PROTO_HTTP1, PROTO_HTTP2 };
+/* carrier.would_block. */
+enum { WB_READ = 1, WB_WRITE };
 
 /* What a thread's time is spent on, as far as the kernel can tell. */
 enum seg {
@@ -150,13 +152,23 @@ enum park {
 	 * to send (the goroutine or task that reads the connection).
 	 */
 	PARK_WAKER_CLIENT,
+	/*
+	 * Waiting on a socket, its last call on it having found nothing to read
+	 * or no room to write, where the socket is known: its request's own
+	 * connection (the client to send more, or to take what was written),
+	 * or one the process called out on (an answer). PARK_NET is what is
+	 * left: any other socket, and a tokio task's where the socket is not
+	 * known for sure.
+	 */
+	PARK_CLIENT,
+	PARK_DOWN,
 	PARK_MAX,
 };
 /* The first seven are request_event.parked_ns, the rest come after it. */
-_Static_assert(PARK_MAX == 16,
+_Static_assert(PARK_MAX == 18,
 	       "request_event.parked_ns, parked_task_ns, parked_blocking_ns, parked_waker_ns, "
 	       "parked_busy_ns, parked_waker_gc_ns, parked_waker_disk_ns, parked_waker_down_ns, "
-	       "parked_waker_sleep_ns, parked_waker_client_ns");
+	       "parked_waker_sleep_ns, parked_waker_client_ns, parked_client_ns, parked_down_ns");
 
 /*
  * What a thread or a unit waited for, kept over time so that what it wakes
@@ -446,7 +458,11 @@ struct carrier {
 	u8 source;
 	/* What the kernel said the current sleep is for: a SEG_BLK_*, or 0. */
 	u8 off_seg;
-	/* The unit's last socket call found nothing to do: it is about to park. */
+	/*
+	 * The unit's last socket call found nothing to do, and it is about to
+	 * park: WB_READ, nothing to read; WB_WRITE, no room to write (or a
+	 * connection not made yet).
+	 */
 	u8 would_block;
 	/*
 	 * Depth of flush-to-disk calls (fsync and the like) on a filesystem

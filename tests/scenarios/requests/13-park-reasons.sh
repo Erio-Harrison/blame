@@ -21,7 +21,7 @@ pk_run() {
 # pk_expect CASE [KINDS]: every kind of wait matches what the server logged,
 # and next to nothing is put under a kind the server did not wait on.
 pk_expect() {
-    local name=$1 kinds=${2:-"channel sync sleep network"} kind
+    local name=$1 kinds=${2:-"channel sync sleep downstream"} kind
     for kind in $kinds; do
         ge "$(val "why_${kind}_ok_pct")" "$ATTR_OK_PCT_MIN" && le "$(abs "$(val "why_${kind}_err_pct")")" "$ATTR_ERR_PCT_MAX" \
             && (( $(val "why_${kind}_n") > 100 )) \
@@ -59,8 +59,8 @@ bh_expect() {
 # A server short of CPU: two processes spin on the one CPU it runs on.
 # Its handler calls a backend that takes 500 us itself; once the answer
 # is there, the thread that wakes the goroutine or task waits for that CPU.
-# That is its process's lack of CPU (waker_cpu), not the network's: the
-# network's part stays near what the backend took, and what goes to
+# That is its process's lack of CPU (waker_cpu), not the backend's: the
+# backend's part stays near what it took, and what goes to
 # waker_cpu is never more than the server waited past it.
 hog_case() {
     local name=$1 server=$2 hog_cpu=$(( $(nproc) - 1 ))
@@ -75,17 +75,48 @@ hog_case() {
         stop_agent
         stop_servers
         NET_FLOOR_US=500 check "$WORK/p_$name.bin" "$WORK/p_$name.log" && {
-            pk_expect "$name" network
-            # What stays the network's past the backend's 500 us: the wake-up
-            # and, once woken, the wait to be run (as for every reason),
-            # not what the waker waited for a CPU.
+            pk_expect "$name" downstream
+            # What stays the backend's past its 500 us: the wake-up and, once
+            # woken, the wait to be run (as for every reason), not what the
+            # waker waited for a CPU.
             (( $(val chain_n) > 100 && ($(val chain_net_us) - 500) * 3 <= $(val chain_truth_us) - 500 )) \
-                && ok "$name: the network's part is near what the backend took ($(val chain_net_us)us of $(val chain_truth_us)us waited, 500us the backend's)" \
-                || bad "$name: network $(val chain_net_us)us of $(val chain_truth_us)us waited (backend 500us), $(val chain_n) calls"
+                && ok "$name: the wait for the backend is near what it took ($(val chain_net_us)us of $(val chain_truth_us)us waited, 500us the backend's)" \
+                || bad "$name: downstream $(val chain_net_us)us of $(val chain_truth_us)us waited (backend 500us), $(val chain_n) calls"
             (( $(val chain_waker_us) * 2 >= $(val chain_truth_us) - 800 && $(val chain_over) * 1000 <= $(val chain_n) )) \
                 && ok "$name: the rest is what woke it waiting for a CPU ($(val chain_waker_us)us), never more than was waited ($(val chain_over) of $(val chain_n) over)" \
                 || bad "$name: waker_cpu $(val chain_waker_us)us of $(val chain_truth_us)us waited; over the wait: $(val chain_over) of $(val chain_n)"
         }
+    else
+        stop_servers
+    fi
+}
+# A client that does not read: the handler calls a backend that takes 1.5 ms,
+# then writes a megabyte its client leaves unread for 30 ms. The two waits
+# on a socket are told apart: for the backend's answer (downstream), for the
+# client to take the response (client); none of either is the network's or
+# a wake-up that came late.
+slow_case() {
+    local name=$1 server=$2 slow
+    start_server tpc "$BACKEND_PORT" "$WORK/be.bin"
+    spawn "$server" "$PORT" "$WORK/p_$name.bin" -b "$BACKEND_PORT" -p 2
+    SERVER_PID="${_TRACKED[-1]}"
+    sleep 0.5
+    if start_agent "$WORK/p_$name.log" --pid "$SERVER_PID"; then
+        python3 "$WORKLOADS/http_slow_reader.py" "$PORT" 4 30 "/d?size=1048576&d=1500" 30000 >/dev/null 2>&1
+        stop_agent
+        stop_servers
+        run_checker slow "$WORKLOADS/slow_reader_check.py" "$WORK/p_$name.log" "$PORT" 30000 1500
+        note "$slow"
+        CHECK=$slow
+        (( $(val requests) == 120 && $(val client_ok) == 120 )) \
+            && ok "$name: a write the client does not read is a wait for the client ($(val client_ok) of $(val requests), median $(val client_us)us of a 30000us pause)" \
+            || bad "$name: client: $(val client_ok) of $(val requests) right, median $(val client_us)us of a 30000us pause"
+        (( $(val requests) == 120 && $(val down_ok) >= 114 )) \
+            && ok "$name: the wait for the backend's answer is apart from it ($(val down_ok) of $(val requests), median $(val down_us)us of 1500us)" \
+            || bad "$name: downstream: $(val down_ok) of $(val requests) right, median $(val down_us)us of 1500us"
+        (( $(val else_us) <= 1000 )) \
+            && ok "$name: neither is put under the network or a late wake-up ($(val else_us)us at most)" \
+            || bad "$name: $(val else_us)us of a request under network or late"
     else
         stop_servers
     fi
@@ -128,18 +159,19 @@ if { tk_build --offline 2>/dev/null || tk_build; }; then
         grep -q "^blame: pid $SERVER_PID: .*; why tasks wait followed" "$WORK/p_tokio.log" \
             && ok "tokio: says it follows why tasks wait" \
             || bad "tokio: $(grep '^blame: pid' "$WORK/p_tokio.log")"
-        pk_expect tokio "task blocking sleep network"
+        pk_expect tokio "task blocking sleep downstream"
     }
-    pk_run tokio-busy "$TK_TT/release/tokio_truth" 2 32 0 "$TK_PATHS" && pk_expect tokio-busy "task blocking sleep network"
+    pk_run tokio-busy "$TK_TT/release/tokio_truth" 2 32 0 "$TK_PATHS" && pk_expect tokio-busy "task blocking sleep downstream"
     # The current-thread runtime puts woken tasks back through another
     # function; every task runs on one thread.
     pk_run tokio-ct "$TK_TT/release/tokio_truth" 0 8 2000 "$TK_PATHS" && {
         grep -q "^blame: pid $SERVER_PID: .*; why tasks wait followed (by what woke them, on multi-thread and current-thread runtimes)" "$WORK/p_tokio-ct.log" \
             && ok "tokio-ct: says it follows why tasks wait on current-thread runtimes too" \
             || bad "tokio-ct: $(grep '^blame: pid' "$WORK/p_tokio-ct.log")"
-        pk_expect tokio-ct "task blocking sleep network"
+        pk_expect tokio-ct "task blocking sleep downstream"
     }
     hog_case tokio-hogs "$TK_TT/release/tokio_truth"
+    slow_case tokio-slow-client "$TK_TT/release/tokio_truth"
     pk_run tokio-behind "$TK_TT/release/tokio_truth" 2 8 2000 "$BH_PATHS" && bh_expect tokio-behind task
     reuse_case
 else
@@ -158,7 +190,7 @@ if { tk_lto_build --offline 2>/dev/null || tk_lto_build; }; then
         grep -q "^blame: pid $SERVER_PID: .*; why tasks wait followed" "$WORK/p_tokio-lto.log" \
             && ok "tokio-lto: says it follows why tasks wait" \
             || bad "tokio-lto: $(grep '^blame: pid' "$WORK/p_tokio-lto.log")"
-        pk_expect tokio-lto "task blocking sleep network"
+        pk_expect tokio-lto "task blocking sleep downstream"
         (( $(val spawn_n) > 100 )) && ge "$(val spawn_count_exact_pct)" 99 \
             && ok "tokio-lto: the tasks each request spawned are all found ($(val spawn_count_exact_pct)% of $(val spawn_n))" \
             || bad "tokio-lto: spawned: exact $(val spawn_count_exact_pct)% of $(val spawn_n)"
@@ -190,10 +222,10 @@ if [[ -n "$PK_GO" ]]; then
         python3 "$WORKLOADS/http_body_load.py" "$PORT" 8 "$DUR" "/b?size=200&cpu=300&rbody=1" 6000 1500 >/dev/null 2>&1
         stop_agent
         stop_servers
-        check "$WORK/p_go-body.bin" "$WORK/p_go-body.log" && {
-            ge "$(val why_network_ok_pct)" "$ATTR_OK_PCT_MIN" && (( $(val why_network_n) > 100 )) \
-                && ok "go-body: a request whose body another goroutine reads waits for the client ($(val why_network_ok_pct)% of $(val why_network_n), total $(val why_network_err_pct)%)" \
-                || bad "go-body: network: ok $(val why_network_ok_pct)% of $(val why_network_n), total $(val why_network_err_pct)%"
+        NET_KIND=client check "$WORK/p_go-body.bin" "$WORK/p_go-body.log" && {
+            ge "$(val why_client_ok_pct)" "$ATTR_OK_PCT_MIN" && (( $(val why_client_n) > 100 )) \
+                && ok "go-body: a request whose body another goroutine reads waits for the client ($(val why_client_ok_pct)% of $(val why_client_n), total $(val why_client_err_pct)%)" \
+                || bad "go-body: client: ok $(val why_client_ok_pct)% of $(val why_client_n), total $(val why_client_err_pct)%"
             (( $(val park_sum_n) > 100 && $(val park_sum_over) == 0 )) \
                 && ok "go-body: the waits of the two goroutines are not both counted ($(val park_sum_n) requests)" \
                 || bad "go-body: the reasons add up to more than the time off thread on $(val park_sum_over) of $(val park_sum_n)"
@@ -245,6 +277,7 @@ PY
     }
     gc_case go-gc "$WORK/go_truth"
     hog_case go-hogs "$WORK/go_truth"
+    slow_case go-slow-client "$WORK/go_truth"
     # The same short of CPU, the backend called over one HTTP/2 connection
     # all requests share (grpc-go's client, then net/http's): one goroutine
     # reads the answers of many calls at once, some of which came earlier.

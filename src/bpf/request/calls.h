@@ -195,13 +195,13 @@ static __always_inline int call_enter(struct trace_event_raw_sys_enter *ctx, u8 
  * A socket call found nothing to read, or no room to write. A unit of a
  * runtime parks on that, and the thread moves on without telling the kernel.
  */
-static __always_inline void call_would_block(struct carrier *cr)
+static __always_inline void call_would_block(struct carrier *cr, bool wr)
 {
 	struct binding *b;
 
 	if (!unit_moves(&cr->unit))
 		return;
-	cr->would_block = 1;
+	cr->would_block = wr ? WB_WRITE : WB_READ;
 	cr->wb_sk = (u64)fd_to_sk((int)cr->sc_fd);
 	b = cr->req_id ? bpf_map_lookup_elem(&UNIT_BINDING, &cr->unit) : NULL;
 	if (b)
@@ -331,7 +331,7 @@ static __always_inline int call_exit(struct trace_event_raw_sys_exit *ctx, u8 nr
 	cr->sc_nr = 0;
 	rd = nr <= NR_RECVMSG || (nr == NR_SPLICE && cr->sc_a3);
 	if (ret == -EAGAIN)
-		call_would_block(cr);
+		call_would_block(cr, !rd);
 	if (ret <= 0) {
 		/* A write the socket did not take: what rustls handed over waits, or is not seen. */
 		if (cr->rs_tx && nr_is_write(nr))
@@ -342,6 +342,12 @@ static __always_inline int call_exit(struct trace_event_raw_sys_exit *ctx, u8 nr
 	if (!sk)
 		return 0;
 	cr->last_sk = (u64)sk;
+	/* A call that got through on the socket the last one could not: the unit waits there no more. */
+	if (cr->would_block && cr->wb_sk == (u64)sk)
+		cr->would_block = 0;
+	/* A write that took part of what it was given: no room for the rest. */
+	if ((nr == NR_WRITE || nr == NR_SENDTO) && (u64)ret < cr->sc_a2)
+		call_would_block(cr, true);
 	/* Inside a TLS library's call: the socket its session is on (tls/tls.h). */
 	if (cr->tls_fn)
 		cr->tls_sk = (u64)sk;
@@ -563,7 +569,7 @@ int req_exit_connect(struct trace_event_raw_sys_exit *ctx)
 	if (ctx->ret != 0 && ctx->ret != -EINPROGRESS)
 		return 0;
 	if (ctx->ret)
-		call_would_block(cr);
+		call_would_block(cr, true);
 	sk = fd_to_sk((int)cr->sc_fd);
 	if (sk)
 		conn_new(sk, CONN_DOWN, 0);

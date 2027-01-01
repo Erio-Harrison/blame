@@ -161,6 +161,24 @@ static __always_inline u64 off_since(struct binding *b)
 }
 
 /* Of a unit's wait of `gone` ns that ends now, what no other unit of its request accounted for. */
+/*
+ * Why a unit bound to a request waits, parked on `sk` (its last call there
+ * found nothing to read or no room to write): for its client, on the
+ * request's own connection `req_sk`; for an answer, on a connection the
+ * process called out on; any other socket, PARK_NET.
+ */
+static __always_inline u8 park_on_socket(u64 sk, u64 req_sk)
+{
+	struct conn *c;
+
+	if (!sk)
+		return PARK_NET;
+	if (sk == req_sk)
+		return PARK_CLIENT;
+	c = bpf_map_lookup_elem(&REQ_CONNS, &sk);
+	return c && c->cls == CONN_DOWN ? PARK_DOWN : PARK_NET;
+}
+
 static __always_inline u64 park_own(const struct req_state *req, const struct binding *b, u64 gone)
 {
 	u64 cov = req_cov(req);

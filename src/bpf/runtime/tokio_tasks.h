@@ -199,8 +199,8 @@ static __always_inline void tokio_task_waits(struct carrier *cr, u64 now)
 {
 	if (!(cr->rt.flags & PROC_F_PARK) || cr->unit.kind != UNIT_TOKIO_TASK || !cr->unit.id)
 		return;
-	path_park(&cr->unit, now, cr->would_block ? cr->wb_sk : cr->last_sk, !cr->would_block,
-		  false, 0);
+	path_park(&cr->unit, now, cr->would_block ? cr->wb_sk : cr->last_sk,
+		  cr->would_block == WB_WRITE, !cr->would_block, false, 0);
 	if (cr->deferred) {
 		struct unit_path *p = path_of(&cr->unit, false);
 
@@ -740,6 +740,28 @@ int up_tokio_defer(struct pt_regs *ctx)
  * from, whose reader wakes whoever listens), nor one that more than one
  * request wrote of.
  */
+/*
+ * Why a request's task the I/O driver wakes waited: for the socket its last
+ * call found nothing on, by whose it is (units.h: park_on_socket). Where
+ * that is only the socket it used last, it counts if data arrived on it
+ * since the task left; otherwise what it waited for is not known, and
+ * stays PARK_NET.
+ */
+static __always_inline u8 tokio_io_why(const struct unit_path *p, u64 req_sk)
+{
+	u64 sk = p ? p->parked_sk : 0;
+
+	if (!sk)
+		return PARK_NET;
+	if (p->sk_guess) {
+		struct conn *c = bpf_map_lookup_elem(&REQ_CONNS, &sk);
+
+		if (!c || c->rx_ns <= p->park_ns)
+			return PARK_NET;
+	}
+	return park_on_socket(sk, req_sk);
+}
+
 static __always_inline void down_handed_back(struct carrier *cr, const struct unit_key *wakee)
 {
 	struct req_state *req, *was;
@@ -849,7 +871,7 @@ int up_tokio_wake(struct pt_regs *ctx)
 	else if (!cr)
 		why = PARK_OTHER;
 	else if (cr->drv == DRV_IO)
-		why = PARK_NET;
+		why = tokio_io_why(p, b->req_sk);
 	else if (cr->drv == DRV_TIME)
 		why = PARK_SLEEP;
 	else if (cr->unit.kind == UNIT_TOKIO_TASK)
@@ -902,9 +924,10 @@ int up_tokio_wake(struct pt_regs *ctx)
 			__sync_fetch_and_add(&req->at_run_ns, own - late);
 		} else if (req_where && own > late) {
 			bool polls = cr && cr->unit.kind == UNIT_TOKIO_TASK && cr->unit.id;
-			u8 by = why == PARK_QUEUE		    ? WOKEN_ITSELF :
-				why == PARK_SLEEP		    ? WOKEN_TIMER :
-				why == PARK_NET			    ? WOKEN_NET :
+			u8 by = why == PARK_QUEUE ? WOKEN_ITSELF :
+				why == PARK_SLEEP ? WOKEN_TIMER :
+				why == PARK_NET || why == PARK_CLIENT || why == PARK_DOWN ?
+						    WOKEN_NET :
 				cr && !polls && cr->left_task == id ? WOKEN_ITSELF :
 				why == PARK_TASK		    ? WOKEN_TASK :
 				why == PARK_BLOCKING		    ? WOKEN_BLOCKING :

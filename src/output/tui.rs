@@ -82,7 +82,7 @@ const OTHER: usize = 8;
 
 /// The kind each reason a goroutine or task was off its thread
 /// (`wire::PARKED`) is shown as.
-const PARKED_KIND: [usize; 16] = [
+const PARKED_KIND: [usize; 18] = [
     WAIT_CPU, // runnable
     2,        // channel
     2,        // sync
@@ -99,6 +99,8 @@ const PARKED_KIND: [usize; 16] = [
     NETWORK,  // waker_down
     7,        // waker_sleep
     CLIENT,   // waker_client
+    CLIENT,   // client
+    NETWORK,  // downstream
 ];
 
 /// Time by kind.

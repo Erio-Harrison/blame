@@ -468,6 +468,12 @@ struct request_event {
 	 * for OPEN_OFF, the place the unit waits at (stack, also, caller).
 	 */
 	struct wait_at open_at;
+	/*
+	 * Off every thread waiting on a socket: its own client's connection
+	 * (PARK_CLIENT), one the process called out on (PARK_DOWN).
+	 */
+	u64 parked_client_ns;
+	u64 parked_down_ns;
 };
 
 /* request_event.bits: before_handler_runnable_ns is known. */
@@ -771,7 +777,7 @@ ASSERT_OFFSET(struct proc_cfg, grpc_id_off, 18);
 ASSERT_OFFSET(struct proc_cfg, rs_entries_ptr, 20);
 ASSERT_OFFSET(struct proc_cfg, rs_entries_len, 22);
 ASSERT_OFFSET(struct proc_cfg, go_bin, 24);
-ASSERT_LAYOUT(struct request_event, 1032);
+ASSERT_LAYOUT(struct request_event, 1048);
 ASSERT_OFFSET(struct request_event, req_id, 40);
 ASSERT_OFFSET(struct request_event, first_unit, 64);
 ASSERT_OFFSET(struct request_event, cpu_ns, 96);
@@ -801,6 +807,7 @@ ASSERT_OFFSET(struct request_event, waited_at, 576);
 ASSERT_OFFSET(struct request_event, waited_elsewhere_ns, 960);
 ASSERT_OFFSET(struct request_event, waited_to_run_ns, 968);
 ASSERT_OFFSET(struct request_event, before_handler_runnable_ns, 976);
+ASSERT_OFFSET(struct request_event, parked_client_ns, 1032);
 ASSERT_LAYOUT(struct h2_headers_event, 320);
 ASSERT_OFFSET(struct h2_headers_event, data, 64);
 ASSERT_LAYOUT(struct conn_closed_event, 48);

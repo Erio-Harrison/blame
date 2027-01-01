@@ -75,8 +75,9 @@ are within PAIR_TOL of the server's. Prints one `check key=value ...` line:
                       response, and the CPU and disk time the agent gave
                       them anyway
   why_<kind>_n, why_<kind>_ok_pct, why_<kind>_err_pct
-                      for channel, sync, sleep and network (Go, type 4
-                      records) and task, blocking, sleep and network (tokio,
+                      for channel, sync, sleep and downstream (Go, type 4
+                      records) and task, blocking, sleep and downstream (tokio;
+                      client in place of downstream with NET_KIND=client,
                       type 5): pairs where the server's goroutine or task
                       waited on that, and how the agent's parked_<kind>_ns
                       compares (as for CPU), with parked_waker_cpu_ns added
@@ -107,7 +108,7 @@ are within PAIR_TOL of the server's. Prints one `check key=value ...` line:
   chain_n, chain_net_us, chain_truth_us, chain_waker_us, chain_over
                       with NET_FLOOR_US (a backend that takes that long
                       itself): pairs whose only wait was the call; the
-                      agent's mean parked_network_ns, the server's wait, the
+                      agent's mean parked_downstream_ns, the server's wait, the
                       agent's parked_waker_cpu_ns; pairs where that is more
                       than the wait less the floor (+50 us); Go and tokio
   spawn_plain_n, spawn_plain_exact_pct
@@ -139,9 +140,15 @@ F_DOWN = 8
 PAIR_TOL = 300_000  # ns
 
 # What the goroutine waited on (the server's park record) -> its field there.
-WHY = {"channel": "cpu", "sync": "blk", "sleep": "tdeq", "network": "tdown"}
+# A wait on a socket is told by whose it is: the backend's (downstream),
+# or, with NET_KIND=client, the request's own connection (a server whose
+# wait there is for the rest of the request's body).
+NET_KIND = os.environ.get("NET_KIND", "downstream")
+WHY = {"channel": "cpu", "sync": "blk", "sleep": "tdeq", NET_KIND: "tdown"}
 # tokio's server says what its task waited on by what it awaited (type 5).
-WHY_TOKIO = {"task": "cpu", "blocking": "blk", "sleep": "tdeq", "network": "tdown"}
+WHY_TOKIO = {"task": "cpu", "blocking": "blk", "sleep": "tdeq", NET_KIND: "tdown"}
+# Waits on a socket under another name than the one the server's was for.
+NOT_NET = [f"parked_{n}_ns" for n in ("network", "client", "downstream") if n != NET_KIND]
 # What the goroutine or task a handler waited for was itself waiting for
 # (type 7) -> its field there; the agent's parked_waker_<kind>_ns.
 BEHIND = {"disk": "cpu", "sleep": "blk", "down": "tdeq"}
@@ -282,6 +289,7 @@ def main():
             # whole wait: with one kind waited on, the two are added.
             # (Waits of a few us, as for an uncontended lock, are not kinds.)
             kinds = [name for name, field in WHY.items() if w[field] > 20_000]
+            why_wrong += sum(k.get(n, 0) for n in NOT_NET)
             after = sum(k.get(name, 0) for name in TAKEN_OUT)
             for name, field in WHY.items():
                 truth_ns = w[field]
@@ -295,7 +303,7 @@ def main():
             # after the answer was there goes to waker_cpu and no more.
             if net_floor and w["tdown"] and len(kinds) == 1:
                 chain_n += 1
-                chain_net += k.get("parked_network_ns", 0)
+                chain_net += k.get(f"parked_{NET_KIND}_ns", 0)
                 chain_truth += w["tdown"]
                 chain_waker += k.get("parked_waker_cpu_ns", 0)
                 chain_over += k.get("parked_waker_cpu_ns", 0) > w["tdown"] - net_floor + 50_000
@@ -304,6 +312,7 @@ def main():
             # tokio's kinds end at the wake; the server's await, at its next
             # poll: with one kind waited on, add the wait to be polled.
             kinds = [name for name, field in WHY_TOKIO.items() if w[field]]
+            why_wrong += sum(k.get(n, 0) for n in NOT_NET)
             for name, field in WHY_TOKIO.items():
                 truth_ns = w[field]
                 kernel_ns = k.get(f"parked_{name}_ns", 0)
@@ -313,7 +322,7 @@ def main():
                     why_wrong += kernel_ns
             if net_floor and w["tdown"] and len(kinds) == 1:
                 chain_n += 1
-                chain_net += k.get("parked_network_ns", 0)
+                chain_net += k.get(f"parked_{NET_KIND}_ns", 0)
                 chain_truth += w["tdown"]
                 chain_waker += k.get("parked_waker_cpu_ns", 0)
                 chain_over += k.get("parked_waker_cpu_ns", 0) > w["tdown"] - net_floor + 50_000

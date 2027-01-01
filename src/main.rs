@@ -598,6 +598,8 @@ mod test_event {
             waited_to_run_ns: 0,
             before_handler_runnable_ns: 0,
             open_at: Default::default(),
+            parked_client_ns: 0,
+            parked_down_ns: 0,
         }
     }
 }

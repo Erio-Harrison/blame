@@ -106,7 +106,7 @@ if [[ -n "$FL_GO" ]]; then
     if (cd "$SCN_DIR/../tools/go_truth" && GOTOOLCHAIN=local "$FL_GO" build -o "$WORK/go_truth" .); then
         fl_run go "$WORK/go_truth" sleep=sleep mutex=pmu chan=pch down=d spin=cpu \
             && fl_expect go 5 sleep=off_thread:sleep mutex=off_thread:sync chan=off_thread:channel \
-                down=off_thread:network spin=running
+                down=off_thread:downstream spin=running
         fl_fresh go-fresh "$WORK/go_truth"
     else
         bad "go: the test server did not build"

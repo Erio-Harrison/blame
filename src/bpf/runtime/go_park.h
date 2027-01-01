@@ -127,6 +127,9 @@ int up_go_park(struct pt_regs *ctx)
 		why = go_sema_kind(ctx, key.bin);
 	else
 		why = kind && *kind < PARK_MAX ? *kind : PARK_OTHER;
+	/* In the poller for a socket it just found nothing on: which one says what it waits for. */
+	if (why == PARK_NET && cr->would_block && cr->req_id)
+		why = park_on_socket(cr->wb_sk, cr->req_sk);
 	unit_off(cr, now, why);
 	/* A request's own goroutine, and this park is the one its binding noted: where (request/waits.h). */
 	if (req_where && cr->req_id) {
@@ -135,7 +138,8 @@ int up_go_park(struct pt_regs *ctx)
 		if (b && b->off_ns == now)
 			wait_note(ctx, &cr->unit, false, 0);
 	}
-	path_park(&cr->unit, now, cr->would_block ? cr->wb_sk : 0, false, why == PARK_GC, why);
+	path_park(&cr->unit, now, cr->would_block ? cr->wb_sk : 0, cr->would_block == WB_WRITE,
+		  false, why == PARK_GC, why);
 	unit = cr->unit;
 	unit.kind = UNIT_RUNTIME;
 	unit.id = 0;

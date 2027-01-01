@@ -74,6 +74,11 @@ struct unit_path {
 	 */
 	u8 sk_guess;
 	/*
+	 * It waits on parked_sk for room to write, not for data: when there
+	 * was room is not known, and no arrival on the socket says.
+	 */
+	u8 parked_wr;
+	/*
 	 * Parked for the garbage collector, in the middle of what it was
 	 * doing: its path so far stands for what it does next too.
 	 */
@@ -677,7 +682,7 @@ static __always_inline u64 sk_arrived(u64 sk)
  * last wait for a CPU counts from when that data was there. If it was the
  * arrival on that socket that woke the thread, from its wake-up; otherwise
  * from the socket's latest arrival. Nothing if the socket or its arrival is
- * not known.
+ * not known, nor for a unit that waited for room to write.
  */
 static __always_inline void path_from_thread(struct unit_path *dst, const struct carrier *cr,
 					     u64 clip, u64 now)
@@ -691,7 +696,7 @@ static __always_inline void path_from_thread(struct unit_path *dst, const struct
 #pragma unroll
 	for (int i = 0; i < PATH_GCS; i++)
 		dst->gfrom[i] = dst->gto[i] = 0;
-	if (!dst->parked_sk)
+	if (!dst->parked_sk || dst->parked_wr)
 		return;
 	if (dst->parked_sk == cr->wake_sk) {
 		arrived = cr->rq_from;
@@ -752,10 +757,10 @@ static __noinline int for_turn(const struct unit_key *unit)
  * collector that stops it (`gc`), in the middle of what it was doing: then
  * its path stands, and the stop is added to it when it ends (path_wake).
  * `why`: what its runtime said it parked for (enum park; 0 where it says
- * nothing).
+ * nothing). `wr`: its last call on `sk` found no room to write.
  */
-static __always_inline void path_park(const struct unit_key *unit, u64 now, u64 sk, bool guess,
-				      bool gc, u8 why)
+static __always_inline void path_park(const struct unit_key *unit, u64 now, u64 sk, bool wr,
+				      bool guess, bool gc, u8 why)
 {
 	struct unit_path *p = path_of(unit, true);
 
@@ -790,8 +795,10 @@ static __always_inline void path_park(const struct unit_key *unit, u64 now, u64 
 	 * connection's data when it leaves again. A guess as before: taken only
 	 * if data arrived on it after this wait began.
 	 */
-	if (sk || !guess || !p->sk_guess)
+	if (sk || !guess || !p->sk_guess) {
 		p->parked_sk = sk;
+		p->parked_wr = wr;
+	}
 	p->sk_guess = guess;
 	p->data_clip = 0;
 	p->clip_answer = 0;

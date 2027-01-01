@@ -254,6 +254,8 @@ static __always_inline void req_event_fill(struct request_event *event, u64 id,
 	event->parked_waker_down_ns = req->park[PARK_WAKER_DOWN];
 	event->parked_waker_sleep_ns = req->park[PARK_WAKER_SLEEP];
 	event->parked_waker_client_ns = req->park[PARK_WAKER_CLIENT];
+	event->parked_client_ns = req->park[PARK_CLIENT];
+	event->parked_down_ns = req->park[PARK_DOWN];
 	event->irq_ns = req->acc.ns[SEG_IRQ];
 	event->helper_irq_ns = req->helper.ns[SEG_IRQ];
 	event->reclaim_ns = req->acc.reclaim_ns;

@@ -210,7 +210,7 @@ pub struct Stats {
     pub spawned_other_ns: u64,
     /// Go, following why goroutines park: the handlers' time on no thread,
     /// by why (`crate::wire::PARKED`).
-    pub parked_ns: [u64; 16],
+    pub parked_ns: [u64; 18],
     /// The latencies of the requests that were answered, without those
     /// reset, and the longest of them: what a service's latency is of.
     pub answered: Fine,

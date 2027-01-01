@@ -26,7 +26,7 @@ import sys
 # Names of `time.off_thread_by_why` as the scripts know them.
 PARKED = ["runnable", "channel", "sync", "sleep", "network", "gc", "other", "task",
           "blocking", "waker_cpu", "late", "waker_gc", "waker_disk", "waker_down",
-          "waker_sleep", "waker_client"]
+          "waker_sleep", "waker_client", "client", "downstream"]
 
 
 def text(value):

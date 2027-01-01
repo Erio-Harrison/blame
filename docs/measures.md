@@ -26,7 +26,12 @@ spawns (tokio's `spawn_blocking` too) and shows their time apart, and why the
 request's goroutine or task was on no thread: for Go, why it parked (a
 channel, a lock, a timer, the network, the garbage collector, or waiting to
 be run); for tokio's multi-thread and current-thread runtimes, what woke it (the network, a
-timer, another task, the blocking pool, or waiting to be polled). Of such a
+timer, another task, the blocking pool, or waiting to be polled). A wait on
+the network is told by the connection it was on: the request's own
+(`client`: for the client to send more of it, or to take a response the
+server could not write on, as with a client that reads slowly), one the
+process called out on (`downstream`: for a backend's answer, or for room to
+write to it), any other or none known (`network`). Of such a
 wait, once what it waited for was there, what the goroutines, tasks and
 threads that had to wake it waited for a CPU is shown apart (`waker_cpu`): the
 answer had arrived, and the process was short of CPU to pass it on (the

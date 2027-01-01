@@ -189,8 +189,10 @@ pub const PROC_F_H2C: u8 = 128;
 /// had not looked for it yet. `waker_disk`, `waker_down`, `waker_sleep`, Go's
 /// and tokio's: what had to wake the unit waited meanwhile for the disk, for
 /// an answer on a connection the process called out on, for a timer, for
-/// the client to send.
-pub const PARKED: [&str; 16] = [
+/// the client to send. `client` and `downstream`, Go's and tokio's: waiting
+/// on a socket that is known, the request's own connection or one the
+/// process called out on; `network` is any other.
+pub const PARKED: [&str; 18] = [
     "runnable",
     "channel",
     "sync",
@@ -207,6 +209,8 @@ pub const PARKED: [&str; 16] = [
     "waker_down",
     "waker_sleep",
     "waker_client",
+    "client",
+    "downstream",
 ];
 
 pub const GRPC_ID_NONE: u8 = 0;
@@ -446,6 +450,12 @@ pub struct RequestEvent {
     /// With [`REQ_B_IN_FLIGHT`]: how long [`Self::open`] has lasted (`ns`),
     /// and with `--where`, for [`Open::Off`], the place it waits at.
     pub open_at: WaitAt,
+    /// Off every thread waiting on a socket the unit's last call found
+    /// nothing to read on, or no room to write: the request's own
+    /// connection (its client).
+    pub parked_client_ns: u64,
+    /// The same on a connection the process called out on (an answer).
+    pub parked_down_ns: u64,
 }
 
 /// [`RequestEvent::bits`]: [`RequestEvent::before_handler_runnable_ns`] is known.
@@ -993,7 +1003,8 @@ const _: () = {
     assert!(offset_of!(ProcCfg, tokio_task_id) == 12);
     assert!(size_of::<UnitKey>() == 16);
     assert!(offset_of!(UnitKey, id) == 8);
-    assert!(size_of::<RequestEvent>() == 1032);
+    assert!(size_of::<RequestEvent>() == 1048);
+    assert!(offset_of!(RequestEvent, parked_client_ns) == 1032);
     assert!(offset_of!(RequestEvent, open_at) == 984);
     assert!(offset_of!(RequestEvent, before_handler_runnable_ns) == 976);
     assert!(offset_of!(RequestEvent, waited_at) == 576);
@@ -1135,7 +1146,7 @@ impl RequestEvent {
 
     /// Why the request's own goroutine or task was on no thread, by
     /// [`PARKED`].
-    pub fn parked(&self) -> [u64; 16] {
+    pub fn parked(&self) -> [u64; 18] {
         let p = self.parked_ns;
         [
             p[0],
@@ -1154,6 +1165,8 @@ impl RequestEvent {
             self.parked_waker_down_ns,
             self.parked_waker_sleep_ns,
             self.parked_waker_client_ns,
+            self.parked_client_ns,
+            self.parked_down_ns,
         ]
     }
 
