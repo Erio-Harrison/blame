@@ -13,8 +13,13 @@ for PAUSE_US. Prints one line of key=value:
                  the backend took and no more than a millisecond over
     client_us    the median wait for the client
     down_us      the median wait for the backend
+    client_sum_us  all the waits for the client together
+    short_us     all that was put under late and waker_cpu together (the
+                 server short of CPU once what it waited for was there)
+    over         requests whose client, downstream, late and waker_cpu waits
+                 add up to more than they took
     else_us      the most, over all requests, put under the socket waits
-                 that are neither (network, late)
+                 that are neither (network)
 """
 import statistics
 import sys
@@ -31,8 +36,12 @@ def main():
     # Before the write: the backend's time and the handler's own, a millisecond at most.
     client_ok = sum(pause - backend - 1000 <= c <= t for c, t in zip(client, took))
     down_ok = sum(backend <= d <= backend + 1000 for d in down)
-    other = max((r["parked_network_ns"] + r["parked_late_ns"] for r in reqs), default=0) // 1000
-    print(f"requests={len(reqs)} client_ok={client_ok} down_ok={down_ok} "
+    other = max((r["parked_network_ns"] for r in reqs), default=0) // 1000
+    short = sum(r["parked_late_ns"] + r["parked_waker_cpu_ns"] for r in reqs) // 1000
+    over = sum(c + d + (r["parked_late_ns"] + r["parked_waker_cpu_ns"]) // 1000 > t + 1
+               for c, d, t, r in zip(client, down, took, reqs))
+    print(f"client_sum_us={sum(client)} short_us={short} over={over} "
+          f"requests={len(reqs)} client_ok={client_ok} down_ok={down_ok} "
           f"client_us={int(statistics.median(client)) if client else 0} "
           f"down_us={int(statistics.median(down)) if down else 0} else_us={other}")
 

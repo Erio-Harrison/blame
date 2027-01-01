@@ -668,6 +668,14 @@ static __always_inline void path_inherit(struct unit_path *dst, const struct uni
 	}
 }
 
+/* When room to write on `sk` last came back for a writer that had found none (0: not known). */
+static __always_inline u64 sk_room(u64 sk)
+{
+	struct conn *c = sk ? bpf_map_lookup_elem(&REQ_CONNS, &sk) : NULL;
+
+	return c ? c->tx_room_ns : 0;
+}
+
 /* When the latest data on `sk` arrived, as far as is known (0: not known). */
 static __always_inline u64 sk_arrived(u64 sk)
 {
@@ -681,8 +689,9 @@ static __always_inline u64 sk_arrived(u64 sk)
  * tokio's I/O driver), for the data on the socket it waited on: the thread's
  * last wait for a CPU counts from when that data was there. If it was the
  * arrival on that socket that woke the thread, from its wake-up; otherwise
- * from the socket's latest arrival. Nothing if the socket or its arrival is
- * not known, nor for a unit that waited for room to write.
+ * from the socket's latest arrival. A unit that waited for room to write:
+ * from when the room came, if it came after the unit began to wait. Nothing
+ * if the socket, its arrival or that moment is not known.
  */
 static __always_inline void path_from_thread(struct unit_path *dst, const struct carrier *cr,
 					     u64 clip, u64 now)
@@ -696,9 +705,13 @@ static __always_inline void path_from_thread(struct unit_path *dst, const struct
 #pragma unroll
 	for (int i = 0; i < PATH_GCS; i++)
 		dst->gfrom[i] = dst->gto[i] = 0;
-	if (!dst->parked_sk || dst->parked_wr)
+	if (!dst->parked_sk)
 		return;
-	if (dst->parked_sk == cr->wake_sk) {
+	if (dst->parked_wr) {
+		arrived = sk_room(dst->parked_sk);
+		if (arrived <= clip)
+			arrived = 0;
+	} else if (dst->parked_sk == cr->wake_sk) {
 		arrived = cr->rq_from;
 	} else {
 		/*

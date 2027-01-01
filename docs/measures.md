@@ -32,7 +32,8 @@ the network is told by the connection it was on: the request's own
 server could not write on, as with a client that reads slowly), one the
 process called out on (`downstream`: for a backend's answer, or for room to
 write to it), any other or none known (`network`). Of such a
-wait, once what it waited for was there, what the goroutines, tasks and
+wait, once what it waited for was there (for a wait to write, once the
+peer had made room), what the goroutines, tasks and
 threads that had to wake it waited for a CPU is shown apart (`waker_cpu`): the
 answer had arrived, and the process was short of CPU to pass it on (the
 goroutine or task that reads the connection waiting to run, Go's netpoll or

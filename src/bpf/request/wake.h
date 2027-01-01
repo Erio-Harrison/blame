@@ -51,6 +51,28 @@ int BPF_PROG(req_readable, struct sock *sk)
 	return 0;
 }
 
+/*
+ * Room to write on a socket whose writer had found none: the peer took in
+ * enough of what was queued. When, for the unit that waits for it
+ * (request/path.h).
+ */
+SEC("fentry/sk_stream_write_space")
+int BPF_PROG(req_writable, struct sock *sk)
+{
+	u64 key = (u64)sk;
+	struct conn *c = bpf_map_lookup_elem(&REQ_CONNS, &key);
+	int queued, room;
+
+	if (!c)
+		return 0;
+	/* As the kernel decides whether to wake the writer: room for half of what is queued. */
+	queued = sk->sk_wmem_queued;
+	room = sk->sk_sndbuf - queued;
+	if (room >= queued >> 1)
+		c->tx_room_ns = bpf_ktime_get_boot_ns();
+	return 0;
+}
+
 SEC("fexit/sock_def_readable")
 int BPF_PROG(req_readable_done, struct sock *sk)
 {

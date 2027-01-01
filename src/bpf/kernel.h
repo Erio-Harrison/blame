@@ -150,6 +150,8 @@ enum sock_flags {
 struct sock {
 	struct sock_common __sk_common;
 	u16 sk_protocol;
+	int sk_wmem_queued;
+	int sk_sndbuf;
 };
 
 struct socket {

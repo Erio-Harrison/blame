@@ -238,6 +238,8 @@ struct conn {
 	u64 arrived_ns;
 	/* Any socket: the latest bytes arrived at, whatever they were (0: none seen). */
 	u64 rx_ns;
+	/* Any socket: room to write came back at, for a writer that had found none (0: never seen). */
+	u64 tx_room_ns;
 	/* The request has been charged up to this read; 0 = nothing read yet. */
 	u64 read_ns;
 	/* ... and up to this arrival. */

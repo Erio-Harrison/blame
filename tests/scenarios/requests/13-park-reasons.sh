@@ -93,13 +93,24 @@ hog_case() {
 # A client that does not read: the handler calls a backend that takes 1.5 ms,
 # then writes a megabyte its client leaves unread for 30 ms. The two waits
 # on a socket are told apart: for the backend's answer (downstream), for the
-# client to take the response (client); none of either is the network's or
-# a wake-up that came late.
+# client to take the response (client); none of either is the network's.
+#
+# slow_case NAME SERVER [hogs]: with hogs, the server on one CPU two processes
+# spin on. Once the client has made room, the server waits for that CPU to
+# go on writing: that part of the wait is its process's lack of CPU (late,
+# waker_cpu), not the client's.
 slow_case() {
-    local name=$1 server=$2 slow
+    local name=$1 server=$2 hogs=${3:-} slow cpu=$(( $(nproc) - 1 ))
     start_server tpc "$BACKEND_PORT" "$WORK/be.bin"
-    spawn "$server" "$PORT" "$WORK/p_$name.bin" -b "$BACKEND_PORT" -p 2
-    SERVER_PID="${_TRACKED[-1]}"
+    if [[ -n $hogs ]]; then
+        spawn taskset -c "$cpu" "$server" "$PORT" "$WORK/p_$name.bin" -b "$BACKEND_PORT" -p 1
+        SERVER_PID="${_TRACKED[-1]}"
+        spawn taskset -c "$cpu" sh -c 'while :; do :; done'
+        spawn taskset -c "$cpu" sh -c 'while :; do :; done'
+    else
+        spawn "$server" "$PORT" "$WORK/p_$name.bin" -b "$BACKEND_PORT" -p 2
+        SERVER_PID="${_TRACKED[-1]}"
+    fi
     sleep 0.5
     if start_agent "$WORK/p_$name.log" --pid "$SERVER_PID"; then
         python3 "$WORKLOADS/http_slow_reader.py" "$PORT" 4 30 "/d?size=1048576&d=1500" 30000 >/dev/null 2>&1
@@ -108,6 +119,12 @@ slow_case() {
         run_checker slow "$WORKLOADS/slow_reader_check.py" "$WORK/p_$name.log" "$PORT" 30000 1500
         note "$slow"
         CHECK=$slow
+        if [[ -n $hogs ]]; then
+            (( $(val requests) == 120 && $(val short_us) * 20 >= $(val client_sum_us) && $(val over) == 0 )) \
+                && ok "$name: what the server waited for a CPU once there was room is told apart ($(val short_us)us, $(val client_sum_us)us the client's), never more than the request took" \
+                || bad "$name: late + waker_cpu $(val short_us)us next to $(val client_sum_us)us for the client; $(val over) requests with more waits than they took"
+            return
+        fi
         (( $(val requests) == 120 && $(val client_ok) == 120 )) \
             && ok "$name: a write the client does not read is a wait for the client ($(val client_ok) of $(val requests), median $(val client_us)us of a 30000us pause)" \
             || bad "$name: client: $(val client_ok) of $(val requests) right, median $(val client_us)us of a 30000us pause"
@@ -115,8 +132,8 @@ slow_case() {
             && ok "$name: the wait for the backend's answer is apart from it ($(val down_ok) of $(val requests), median $(val down_us)us of 1500us)" \
             || bad "$name: downstream: $(val down_ok) of $(val requests) right, median $(val down_us)us of 1500us"
         (( $(val else_us) <= 1000 )) \
-            && ok "$name: neither is put under the network or a late wake-up ($(val else_us)us at most)" \
-            || bad "$name: $(val else_us)us of a request under network or late"
+            && ok "$name: neither is put under the network ($(val else_us)us at most)" \
+            || bad "$name: $(val else_us)us of a request under network"
     else
         stop_servers
     fi
@@ -172,6 +189,7 @@ if { tk_build --offline 2>/dev/null || tk_build; }; then
     }
     hog_case tokio-hogs "$TK_TT/release/tokio_truth"
     slow_case tokio-slow-client "$TK_TT/release/tokio_truth"
+    slow_case tokio-slow-client-hogs "$TK_TT/release/tokio_truth" hogs
     pk_run tokio-behind "$TK_TT/release/tokio_truth" 2 8 2000 "$BH_PATHS" && bh_expect tokio-behind task
     reuse_case
 else
@@ -278,6 +296,7 @@ PY
     gc_case go-gc "$WORK/go_truth"
     hog_case go-hogs "$WORK/go_truth"
     slow_case go-slow-client "$WORK/go_truth"
+    slow_case go-slow-client-hogs "$WORK/go_truth" hogs
     # The same short of CPU, the backend called over one HTTP/2 connection
     # all requests share (grpc-go's client, then net/http's): one goroutine
     # reads the answers of many calls at once, some of which came earlier.
