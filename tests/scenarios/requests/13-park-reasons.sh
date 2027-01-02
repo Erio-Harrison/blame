@@ -402,6 +402,15 @@ PY
         (( $(val n) > 500 && $(val once) * 1000 >= $(val n) * 999 && $(val wait_ok) * 100 >= $(val n) * 99 )) \
             && ok "$name: each request's call on the HTTP/2 connection is timed, as long as it took ($(val once) of $(val n) one call, $(val wait_ok) within the backend's and the front's times)" \
             || bad "$name: $(val once) of $(val n) requests with one call timed on the HTTP/2 connection, $(val wait_ok) within the backend's and the front's times"
+        if [[ "${AGENT_EXTRA:-}" == *--tls* ]]; then
+            # crypto/tls says what a Write wrote when it returns, and this
+            # front, short of CPU, returns long after its bytes left: a call
+            # is timed from the socket call that sent it. Timed from the
+            # return, a few in a thousand waited less than their backend took.
+            (( $(val once) > 500 && ($(val once) - $(val wait_ok)) * 1000 <= $(val once) )) \
+                && ok "$name: a call is timed from when its bytes left, not from when the library's write returned ($(val wait_ok) of $(val once))" \
+                || bad "$name: $(val wait_ok) of $(val once) calls timed within the backend's and the front's times"
+        fi
         if (( $(val first_n) > 0 )); then
             (( $(val first_n) > 500 && $(val first_ok) * 100 >= $(val first_n) * 99 )) \
                 && ok "$name: the first of its answer is when the backend's headers came ($(val first_ok) of $(val first_n))" \

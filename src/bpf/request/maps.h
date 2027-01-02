@@ -689,6 +689,12 @@ struct carrier {
 	u64 tls_buf;
 	u64 tls_outp;
 	u64 tls_sk;
+	/*
+	 * When the socket call began that sent what a library's call is said
+	 * to have written, where the library's return says so on another
+	 * thread's time than the socket call's (tls/go_tls.h); 0: not known.
+	 */
+	u64 tls_began;
 	u64 tls_sp;
 	u8 tls_fn;
 	/*

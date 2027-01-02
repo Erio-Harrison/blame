@@ -54,6 +54,13 @@ struct go_tls_call {
 	u64 buf;
 	/* The socket a socket call made inside it went to; 0 = none yet. */
 	u64 sk;
+	/*
+	 * When the first socket call that wrote for it began. A Write returns
+	 * after its bytes are on their way, and on a process short of CPU long
+	 * after: a call it opened was timed from the return, and its wait came
+	 * out shorter than the answer took to come.
+	 */
+	u64 began;
 	u8 fn;
 	u8 _pad[7];
 };
@@ -66,8 +73,11 @@ struct {
 	__type(value, struct go_tls_call);
 } GO_TLS_CALLS SEC(".maps");
 
-/* A socket call of the current thread: the crypto/tls call of its goroutine, if one is in flight, is on that socket. */
-static __always_inline void go_tls_saw_socket(u64 sk)
+/*
+ * A socket call of the current thread: the crypto/tls call of its goroutine,
+ * if one is in flight, is on that socket. `began`: when, if it wrote.
+ */
+static __always_inline void go_tls_saw_socket(u64 sk, u64 began)
 {
 	struct tls_key key = {};
 	struct go_tls_call *call;
@@ -80,8 +90,11 @@ static __always_inline void go_tls_saw_socket(u64 sk)
 	for (u32 fn = GO_TLS_READ; fn <= GO_TLS_HANDSHAKE; fn++) {
 		key._pad = fn;
 		call = bpf_map_lookup_elem(&GO_TLS_CALLS, &key);
-		if (call)
+		if (call) {
 			call->sk = sk;
+			if (began && !call->began)
+				call->began = began;
+		}
 	}
 }
 
@@ -154,7 +167,7 @@ static __always_inline void go_tls_return(struct pt_regs *ctx, u8 fn)
 	struct go_tls_call *found;
 	struct tls_key key = {};
 	struct carrier *cr;
-	u64 conn, buf, sk;
+	u64 conn, buf, sk, began;
 
 	if (fn != GO_TLS_HANDSHAKE)
 		go_tls_h2c(ctx, fn);
@@ -169,6 +182,7 @@ static __always_inline void go_tls_return(struct pt_regs *ctx, u8 fn)
 	conn = found->conn;
 	buf = found->buf;
 	sk = found->sk;
+	began = found->began;
 	bpf_map_delete_elem(&GO_TLS_CALLS, &key);
 	/* The same key, for the session now: one on the stack. */
 	key._pad = 0;
@@ -184,7 +198,9 @@ static __always_inline void go_tls_return(struct pt_regs *ctx, u8 fn)
 	cr = carrier_of_current(true);
 	if (!cr)
 		return;
+	cr->tls_began = fn == GO_TLS_WRITE ? began : 0;
 	tls_deliver(cr, &key, buf, (s64)go_arg(ctx, 0), sk, fn == GO_TLS_READ);
+	cr->tls_began = 0;
 }
 
 /*

@@ -133,6 +133,9 @@ static __always_inline void on_data(struct sock *sk, struct carrier *cr, bool rx
 				    cr->sc_ns :
 				    now;
 
+		if (tls && cr->tls_began && cr->tls_began < now)
+			start = cr->tls_began;
+
 		settle_cpu(cr, now);
 		unit_doing(cr, now, BIND_RUNNING);
 		on_down_data(sk, c, cr, rx, d, tls, in_call, start, now);
@@ -247,7 +250,7 @@ static __always_inline void path_read(const struct carrier *cr, u64 sk)
 }
 
 /* What the socket calls tell the probes of TLS libraries (tls/). */
-static __always_inline void go_tls_saw_socket(u64 sk);
+static __always_inline void go_tls_saw_socket(u64 sk, u64 began);
 static __always_inline void tls_mark(struct sock *sk);
 static __noinline int rs_tx_park(struct carrier *cr);
 static __noinline int rs_tx_unpark(struct carrier *cr, u64 sk);
@@ -360,7 +363,7 @@ static __always_inline int call_exit(struct trace_event_raw_sys_exit *ctx, u8 nr
 	if (cr->tls_fn)
 		cr->tls_sk = (u64)sk;
 	else if (cr->rt.flags & PROC_F_GO_TLS)
-		go_tls_saw_socket((u64)sk);
+		go_tls_saw_socket((u64)sk, rd ? 0 : cr->sc_ns);
 	if (rd) {
 		cr->rs_rd_sk = (u64)sk;
 		cr->rs_rd_unit = cr->unit;
