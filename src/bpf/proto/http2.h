@@ -220,6 +220,14 @@ struct h2_run {
 	/* The stream an event is of and what is kept of it, while it is acted on: not on the stack. */
 	struct down_stream_key dkey;
 	struct down_stream dval;
+	/*
+	 * The unit that makes a call on a downstream connection, and the
+	 * connection (a unit_key and a conn_ref, each 16 bytes): a map's key and
+	 * value there (request/http2.h: h2d_call), which memory a global
+	 * function is given is not to verifiers before 6.2, and not on the stack.
+	 */
+	u64 okey[2];
+	u64 oval[2];
 	/* Where the bytes of a frame header are read to: not on the stack. */
 	u8 part[16];
 	struct h2_event ev[H2_BATCH];

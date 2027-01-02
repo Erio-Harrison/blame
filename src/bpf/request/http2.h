@@ -698,8 +698,17 @@ __noinline int h2d_call(struct conn *c, struct carrier *cr, struct call_data *d,
 	x->start = start;
 	x->arrived = c->rx_ns && c->rx_ns < x->now ? c->rx_ns : x->now;
 	x->owner = 0;
+	/*
+	 * Copies, of what is a map's key or value below: memory a global
+	 * function is given is neither to verifiers before 6.2, and with the
+	 * carrier's and the connection's own nothing loaded on 5.17 and 6.1.
+	 */
+	_Static_assert(sizeof(cr->unit) == sizeof(x->okey), "a unit_key fits h2_run.okey");
+	_Static_assert(sizeof(c->ref) == sizeof(x->oval), "a conn_ref fits h2_run.oval");
+	__builtin_memcpy(x->okey, &cr->unit, sizeof(x->okey));
+	__builtin_memcpy(x->oval, &c->ref, sizeof(x->oval));
 	if (!rx && unit_moves(&cr->unit)) {
-		struct unit_path *p = bpf_map_lookup_elem(&UNIT_PATH, &cr->unit);
+		struct unit_path *p = bpf_map_lookup_elem(&UNIT_PATH, x->okey);
 
 		/* A unit that writes its own request's call and no other. */
 		if (p && p->own_call)
@@ -724,10 +733,10 @@ __noinline int h2d_call(struct conn *c, struct carrier *cr, struct call_data *d,
 	c->h2_max_sid = x->max_sid;
 	/* A task that opened a stream here owns the connection (runtime/rust_h2.h). */
 	if (x->opened && cr->unit.kind == UNIT_TOKIO_TASK) {
-		struct conn_ref *known = bpf_map_lookup_elem(&DOWN_OPENER, &cr->unit);
+		struct conn_ref *known = bpf_map_lookup_elem(&DOWN_OPENER, x->okey);
 
 		if (!known || known->id != c->ref.id)
-			bpf_map_update_elem(&DOWN_OPENER, &cr->unit, &c->ref, BPF_ANY);
+			bpf_map_update_elem(&DOWN_OPENER, x->okey, x->oval, BPF_ANY);
 	}
 	return 0;
 }
