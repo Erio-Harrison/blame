@@ -302,10 +302,16 @@ static __always_inline void h2_emit(struct h2_run *x, u32 kind, u32 sid)
  * and what it carries (the trailers, with the status) belongs to the
  * request.
  */
-static __always_inline void h2_stream_end(struct h2_run *x, u32 sid)
+static __always_inline void h2_stream_end(struct h2_run *x, u32 sid, bool data)
 {
-	if (x->is_tx)
+	if (x->is_tx) {
 		x->h.end_sid = sid;
+		/*
+		 * Set with the stream, each time: an end of stream 0 is told
+		 * to nobody, and what it was by was left for the next to end.
+		 */
+		x->h.end_data = data;
+	}
 }
 
 /* The frame that was being passed has gone by. */
@@ -331,7 +337,7 @@ static __always_inline void h2_frame(struct h2_run *x, u8 type, u8 flags, u32 si
 		}
 		if (flags & H2_END_HEADERS) {
 			if (h->cont_end)
-				h2_stream_end(x, sid);
+				h2_stream_end(x, sid, false);
 			h->cont_sid = 0;
 		}
 		return;
@@ -348,7 +354,7 @@ static __always_inline void h2_frame(struct h2_run *x, u8 type, u8 flags, u32 si
 			h->cont_sid = sid;
 			h->cont_end = flags & H2_END_STREAM;
 		} else if (flags & H2_END_STREAM) {
-			h2_stream_end(x, sid);
+			h2_stream_end(x, sid, false);
 		}
 		if (x->is_tx && !(flags & H2_END_STREAM))
 			h2_emit(x, H2_EV_HEAD, sid);
@@ -361,8 +367,7 @@ static __always_inline void h2_frame(struct h2_run *x, u8 type, u8 flags, u32 si
 		 * was told to have a body that began when it ended.
 		 */
 		if (flags & H2_END_STREAM) {
-			h2_stream_end(x, sid);
-			h->end_data = x->is_tx && h->skip;
+			h2_stream_end(x, sid, h->skip);
 		} else if (x->is_tx && h->skip && sid != x->data_sid) {
 			/* Once for the frames of a stream that follow one another in a call. */
 			x->data_sid = sid;
