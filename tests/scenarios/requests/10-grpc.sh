@@ -126,12 +126,41 @@ grpc_late() {
     note "$GRPC"
 }
 
+# A gRPC server whose handlers call a gRPC backend over one connection all
+# of them share, short calls and long side by side: each call of the server
+# has its one call of the backend, timed no shorter than the backend's
+# handler ran and no longer than the server's own call took (a call given
+# another's would be one or the other), as a request over HTTP/1 has.
+#
+# down_case NAME SERVER
+down_case() {
+    local name=$1 server=$2
+    spawn "$server" "$BACKEND_PORT" "$WORK/d_$name.back"
+    spawn env BACKEND="$BACKEND_PORT" "$server" "$PORT" "$WORK/d_$name.srv" 4
+    SERVER_PID="${_TRACKED[-1]}"
+    sleep 0.5
+    if ! start_agent "$WORK/d_$name.log" --pid "$SERVER_PID"; then
+        stop_servers
+        return
+    fi
+    "$WORK/grpc_client" "$PORT" 8 8 "$DUR" U "0,0,0,0,0,300;0,0,0,0,0,3000" >"$WORK/d_$name.cli"
+    stop_agent
+    stop_servers
+    run_checker CHECK "$WORKLOADS/down_check.py" "$WORK/d_$name.srv" "$WORK/d_$name.back" "$WORK/d_$name.log"
+    [[ -n "$CHECK" ]] || return
+    note "$CHECK"
+    (( $(val n) > 2000 && $(val n) * 100 >= $(val made) * 99 && $(val once) * 1000 >= $(val n) * 999 && $(val ok) * 1000 >= $(val once) * 999 )) \
+        && ok "$name: each gRPC call has its one call of the backend, between the backend's time and its own ($(val ok) of $(val n))" \
+        || bad "$name: $(val n) of $(val made) calls joined, $(val once) with one call of the backend, $(val ok) of them between the backend's time and the server's"
+}
+
 if [[ -n "${GO_CMD:=${GO:-$(command -v go || true)}}" ]] \
     && (cd "$SCN_DIR/../tools/grpc_go_truth" \
         && GOTOOLCHAIN=local "$GO_CMD" build -o "$WORK/grpc_go" ./server \
         && GOTOOLCHAIN=local "$GO_CMD" build -trimpath -ldflags="-s -w" -o "$WORK/grpc_go_stripped" ./server \
         && GOTOOLCHAIN=local "$GO_CMD" build -o "$WORK/grpc_client" ./client) 2>"$WORK/grpc_build.log"; then
     grpc_case go "U,SS,CS,BI,T" "$GRPC_PARAMS" -- "$WORK/grpc_go"
+    down_case go-down "$WORK/grpc_go"
     # Without symbols the functions are found in Go's own table.
     grpc_case go-stripped "U,SS,CS,BI,T" "$GRPC_PARAMS" -- "$WORK/grpc_go_stripped"
     # Handlers run on a fixed set of goroutines instead of one each.
@@ -473,6 +502,7 @@ PY
                 && ok "$name: each request has its one call, its wait between its own backend's time and its own front's ($(val own_ok) of $(val own_n))" \
                 || bad "$name: $(val own_once) of $(val own_n) requests with one call, $(val own_ok) of them between the backend's time and the front's"
         }
+        down_case tonic-down "$GT_TARGET/release/tonic_truth"
         own_case tonic-own-calls "/c?d=300,/c2?d=3000,/h?d=300,/c?d=3000,/h?d=3000"
         own_case tonic-own-status-only "/c?d=300&code=5,/c?d=3000&code=5,/h?d=300&code=5"
         if [[ -n "$HAVE_TLS" ]]; then

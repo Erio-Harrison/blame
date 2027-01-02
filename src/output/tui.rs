@@ -1554,9 +1554,7 @@ fn request_figures(event: &RequestEvent) -> Vec<Group> {
         ]);
         groups.push(Group::new("what it spawned", spawned));
     }
-    // Calls on HTTP/1 connections, of an HTTP/1 request: as the other
-    // outputs, which say nothing of them for an HTTP/2 one.
-    if event.down_calls > 0 && event.flags & REQ_F_HTTP2 == 0 {
+    if event.down_calls > 0 {
         groups.push(Group::new(
             "downstream calls",
             vec![

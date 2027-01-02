@@ -8,6 +8,13 @@
 // (three answers), CS (answers when the client is done), BI (one answer per
 // message).
 //
+// With BACKEND set (a port) and a sixth number in a unary call's message,
+// "cpu_us,sleep_us,cpu2_us,code,0,down_us", the handler then calls U of the
+// server there, which answers after down_us, over one connection all calls
+// share, the trace id passed on; how long that took is one more line:
+//
+//	D <trace id> <call ns>
+//
 // On SIGTERM it writes one line per call:
 //
 //	T <trace id> <method path> <status> <goroutine> <start> <end> <cpu ns> <client port> <stream>
@@ -43,6 +50,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/encoding"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/peer"
@@ -153,6 +161,30 @@ func work(msg []byte) (int64, codes.Code) {
 	return cpu + spin(n(2)), codes.Code(n(3))
 }
 
+// backend is the server BACKEND names, if any.
+var backend *grpc.ClientConn
+
+// down makes the call a message's sixth number asks for.
+func down(ctx context.Context, msg []byte) {
+	p := strings.Split(string(msg), ",")
+	if backend == nil || len(p) < 6 {
+		return
+	}
+	us, _ := strconv.Atoi(p[5])
+	if us <= 0 {
+		return
+	}
+	id := trace(ctx)
+	in, out2 := []byte(fmt.Sprintf("0,%d,0,0", us)), []byte{}
+	t0 := time.Now()
+	backend.Invoke(metadata.AppendToOutgoingContext(context.Background(), "traceparent", "00-"+id+"-0000000000000001-01"),
+		"/x.S/U", &in, &out2)
+	took := time.Since(t0)
+	mu.Lock()
+	fmt.Fprintf(&out, "D %s %d\n", id, took.Nanoseconds())
+	mu.Unlock()
+}
+
 func record(ctx context.Context, kind string, code codes.Code, g uint64, t0, cpu int64) error {
 	t1 := now()
 	mu.Lock()
@@ -172,6 +204,7 @@ func unary(srv interface{}, ctx context.Context, dec func(interface{}) error, _ 
 	}
 	g, t0 := goid(), now()
 	cpu, code := work(in)
+	down(ctx, in)
 	if err := record(ctx, "U", code, g, t0, cpu); err != nil {
 		return nil, err
 	}
@@ -258,6 +291,9 @@ func main() {
 		runtime.GOMAXPROCS(p)
 	}
 	encoding.RegisterCodec(raw{})
+	if port := os.Getenv("BACKEND"); port != "" {
+		backend, _ = grpc.NewClient("127.0.0.1:"+port, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	}
 	lis, err := net.Listen("tcp", "127.0.0.1:"+os.Args[1])
 	if err != nil {
 		panic(err)

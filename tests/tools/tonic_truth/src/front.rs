@@ -254,7 +254,7 @@ impl Plain {
 
 /// One call of the backend, answered after `us` with the status `code`, the
 /// request's trace id passed on; how long it took.
-async fn call_backend(channel: &Channel, us: u64, code: u64, trace: &str) -> u64 {
+pub(crate) async fn call_backend(channel: &Channel, us: u64, code: u64, trace: &str) -> u64 {
     let mut grpc = Grpc::new(channel.clone());
     let start = Instant::now();
     if grpc.ready().await.is_ok() {

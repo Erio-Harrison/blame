@@ -13,6 +13,12 @@
 //! task spawned for the call reads the messages and sends the answers
 //! through a channel, and the handler returns at once.
 //!
+//! With BACKEND set (a port) and a sixth number in a message,
+//! "cpu_us,sleep_us,cpu2_us,code,bytes,down_us", the handler then calls U of
+//! the server there, which answers after down_us, over one channel all calls
+//! share, the trace id passed on; how long that took is one more line,
+//! `D <trace id> <call ns>`.
+//!
 //! One `T` line per call when it is over, as for SayHello: start is when
 //! the handler was called, end when the call's last message was dealt with.
 use std::{
@@ -37,6 +43,8 @@ use tonic::{
 };
 
 use crate::{now, spin, trace_of, LOG};
+use std::sync::OnceLock;
+use tonic::transport::Channel;
 
 type Bytes = Vec<u8>;
 type Fut<T> = Pin<Box<dyn Future<Output = Result<Response<T>, Status>> + Send>>;
@@ -83,6 +91,21 @@ impl Decoder for Raw {
 }
 
 /// A call under way: what its `T` line will say.
+/// A channel to the server BACKEND names (the environment), if any.
+fn backend() -> Option<&'static Channel> {
+    static BACKEND: OnceLock<Option<Channel>> = OnceLock::new();
+    BACKEND
+        .get_or_init(|| {
+            let port = std::env::var("BACKEND").ok()?;
+            Some(
+                Channel::from_shared(format!("http://127.0.0.1:{port}"))
+                    .ok()?
+                    .connect_lazy(),
+            )
+        })
+        .as_ref()
+}
+
 struct Call {
     kind: &'static str,
     trace: String,
@@ -125,6 +148,10 @@ impl Call {
             self.code = at(3) as i32;
         }
         self.bytes = at(4) as usize;
+        if let (Some(backend), true) = (backend(), at(5) > 0) {
+            let took = crate::front::call_backend(backend, at(5), 0, &self.trace).await;
+            LOG.lock().unwrap().push(format!("D {} {took}", self.trace));
+        }
     }
 
     /// The call is over: its line, and the status it ends with.

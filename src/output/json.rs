@@ -361,17 +361,17 @@ pub fn call(
             "http_status".into(),
             json!((event.status != 0).then_some(event.status)),
         );
-        if event.down_calls > 0 {
-            fields.insert(
-                "downstream".into(),
-                json!({
-                    "calls": event.down_calls,
-                    "wait_ns": event.down_wait_ns,
-                    "first_byte_ns": event.down_service_ns,
-                    "transfer_ns": event.down_transfer_ns,
-                }),
-            );
-        }
+    }
+    if event.down_calls > 0 {
+        fields.insert(
+            "downstream".into(),
+            json!({
+                "calls": event.down_calls,
+                "wait_ns": event.down_wait_ns,
+                "first_byte_ns": event.down_service_ns,
+                "transfer_ns": event.down_transfer_ns,
+            }),
+        );
     }
     out
 }
@@ -636,7 +636,7 @@ fn fields_of_records() -> Value {
                 "request": "http1: method and path, without the query string, up to 64 bytes.",
                 "http_status": "The response status. http1: null when not seen. http2: the `:status` of answered calls (of the response itself, not an interim 1xx); null: not known (on a connection older than the agent a status the server sent before may not be readable). Absent for http2 calls that were reset.",
                 "response": "The response as the server wrote it, each as time since `start`, in ns: {first_byte_ns (the first byte of its head: the status line, or an HTTP/2 stream's first HEADERS frame), first_body_byte_ns (the first byte of its body: of a stream of events, when the first one went out; null for a response with no body), last_write_ns (the last write of any of it so far: in `call_in_flight`, how long ago the stream last moved), longest_gap_ns (the longest time between two writes of it that follow one another: a stream that stalled once for long is told from one that was slow all along; not since `start`, a length) and longest_gap_at_ns (when the first of those two writes was); both null with fewer than two writes}. When the write was made, not when the client had it. null: not yet, or not seen.",
-                "downstream": "http1, only if downstream calls were seen to be the request's: {calls, wait_ns (first write to last read), first_byte_ns, transfer_ns}. A call is a write on a connection this process opened and the reads that answer it, taken from bytes that can be read: not from a TLS connection's ciphertext (a handshake's turns look like calls, and what is inside is not known), whose calls are timed only where its plaintext is read (`--tls`, in a process whose library is known); the time of one that is not timed is in `time` alone. On a connection that speaks HTTP/2 (told by its preface or its frames), which carries many calls at once, a call is a stream the process opened: wait_ns from the write of its HEADERS to the read that took the end of its answer, first_byte_ns to the arrival before the read that took the first frame of its answer, transfer_ns from there to the arrival before the read that took its last. Such a call is timed only where whose it is is known from the library that made it: Go's net/http (and golang.org/x/net/http2), where the goroutine that writes a call is the request's own, grpc-go (1.40 to 1.85), where the goroutine that writes a call's messages says so, and hyper's HTTP/2 client (h2; tonic's channel too), where the task that holds a call's answer and lets it go, read or not, is the request's own; another client's calls are in `time` alone. A call made on a connection that was open before blame attached is timed once the connection's frames can be followed, which a burst of calls may delay. One reset before any of its answer was read is not counted. A call is the request's when its own thread, goroutine or task wrote it, or woke the one that did (net/http's and hyper's pooled clients, where the connection has a goroutine or task of its own; needs `why goroutines park` / `why tasks wait` followed, see `process.note`). With tokio, where a task is scheduled once however often it is woken before it runs, the one a call's answer is handed to says whose it was: the task that read the answer wakes the request's own. Not seen so: a tokio call whose answer is handed to a task that was not waiting (it had been woken already, or polls several calls at once: the count is then short), and a call whose connection carried another request's at the same time (`req_down_mixed` in `health`). The time itself is in `time` either way.",
+                "downstream": "only if downstream calls were seen to be the request's: {calls, wait_ns (first write to last read), first_byte_ns, transfer_ns}. A call is a write on a connection this process opened and the reads that answer it, taken from bytes that can be read: not from a TLS connection's ciphertext (a handshake's turns look like calls, and what is inside is not known), whose calls are timed only where its plaintext is read (`--tls`, in a process whose library is known); the time of one that is not timed is in `time` alone. On a connection that speaks HTTP/2 (told by its preface or its frames), which carries many calls at once, a call is a stream the process opened: wait_ns from the write of its HEADERS to the read that took the end of its answer, first_byte_ns to the arrival before the read that took the first frame of its answer, transfer_ns from there to the arrival before the read that took its last. Such a call is timed only where whose it is is known from the library that made it: Go's net/http (and golang.org/x/net/http2), where the goroutine that writes a call is the request's own, grpc-go (1.40 to 1.85), where the goroutine that writes a call's messages says so, and hyper's HTTP/2 client (h2; tonic's channel too), where the task that holds a call's answer and lets it go, read or not, is the request's own; another client's calls are in `time` alone. A call made on a connection that was open before blame attached is timed once the connection's frames can be followed, which a burst of calls may delay. One reset before any of its answer was read is not counted. A call is the request's when its own thread, goroutine or task wrote it, or woke the one that did (net/http's and hyper's pooled clients, where the connection has a goroutine or task of its own; needs `why goroutines park` / `why tasks wait` followed, see `process.note`). With tokio, where a task is scheduled once however often it is woken before it runs, the one a call's answer is handed to says whose it was: the task that read the answer wakes the request's own. Not seen so: a tokio call whose answer is handed to a task that was not waiting (it had been woken already, or polls several calls at once: the count is then short), and a call whose connection carried another request's at the same time (`req_down_mixed` in `health`). The time itself is in `time` either way.",
                 "spawned": "Only if the request spawned goroutines or tasks (the units bound to it spawned them while they were; what those spawned counts too): {count, on_cpu_ns, on_cpu_reclaim_ns, interrupts_ns, runq_ns, blocked_downstream_ns, blocked_client_ns, blocked_disk_ns, blocked_memory_ns, blocked_file_service_ns, blocked_file_service_lock_ns, blocked_other_ns}, as in `time` but for them. Not part of `time`: they run side by side with the handler and with each other, so the sum can exceed `duration_ns`. Their time after the request ended is not counted. tokio's `spawn_blocking` closures (and so `tokio::fs` calls) count as spawned tasks.",
             },
             "service": {
@@ -901,6 +901,19 @@ mod tests {
         ];
         let call = super::call(&e, None, Some("web"), 0);
         assert_eq!(call["trace_id"], "4bf92f3577b34da6a3ce929d0e0e4736");
+    }
+
+    #[test]
+    fn an_http2_request_has_its_downstream_calls_too() {
+        let mut e = event(REQ_F_HTTP2);
+        e.observed_ns = 1;
+        assert!(call(&e, None, None, 0).get("downstream").is_none());
+        e.down_calls = 3;
+        e.down_wait_ns = 7;
+        let call = call(&e, None, None, 0);
+        assert_eq!(call["protocol"], "http2");
+        assert_eq!(call["downstream"]["calls"], 3);
+        assert_eq!(call["downstream"]["wait_ns"], 7);
     }
 
     #[test]
