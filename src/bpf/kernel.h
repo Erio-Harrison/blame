@@ -289,9 +289,15 @@ struct return_instance {
 	struct return_instance *next;
 };
 
+struct uprobe;
+
 struct uprobe_task {
 	/* The innermost first. */
 	struct return_instance *return_instances;
+	/* Set while the thread steps a probed instruction out of line. */
+	struct uprobe *active_uprobe;
+	/* Where that instruction is in the program. */
+	unsigned long vaddr;
 };
 
 /* The page a process's probed instructions are stepped in; the trampoline of its return probes is at its start. */

@@ -34,9 +34,25 @@ struct go_addr_key {
  */
 #define GO_EXECUTE_HEAD 256
 
-/* Where a thread caught anywhere is in its program; `task` must be current. */
+/*
+ * Where a thread caught anywhere is in its program; `task` must be current.
+ * On its way back from a probe it may be nowhere in it: the kernel steps the
+ * instruction the probe stands on in a page of its own, and the thread's pc
+ * is there for that one instruction (on x86 the first of runtime.execute is
+ * stepped so). Where that instruction is in the program is what the kernel
+ * keeps meanwhile.
+ * A thread taken off its CPU right after runtime.execute's probe, which is
+ * when one short of CPU is, was caught there and not in runtime.execute's
+ * first instructions: memory named no goroutine yet, the goroutine was taken
+ * off the thread, and what it did until it parked was nobody's, the call it
+ * wrote for its request too.
+ */
 static __always_inline u64 go_user_pc(struct task_struct *task)
 {
+	if (bpf_core_field_exists(task->utask) &&
+	    bpf_core_field_exists(task->utask->active_uprobe) &&
+	    bpf_core_field_exists(task->utask->vaddr) && BPF_CORE_READ(task, utask, active_uprobe))
+		return BPF_CORE_READ(task, utask, vaddr);
 	return reg_pc((struct pt_regs *)bpf_task_pt_regs(task));
 }
 
