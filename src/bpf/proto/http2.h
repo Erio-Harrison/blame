@@ -354,10 +354,16 @@ static __always_inline void h2_frame(struct h2_run *x, u8 type, u8 flags, u32 si
 			h2_emit(x, H2_EV_HEAD, sid);
 		break;
 	case H2_DATA:
+		/*
+		 * A frame with nothing in it is no byte of a body: a response
+		 * with none ends in one where its handler sent the headers
+		 * off first (HEADERS, then an empty DATA with END_STREAM), and
+		 * was told to have a body that began when it ended.
+		 */
 		if (flags & H2_END_STREAM) {
 			h2_stream_end(x, sid);
-			h->end_data = x->is_tx;
-		} else if (x->is_tx && sid != x->data_sid) {
+			h->end_data = x->is_tx && h->skip;
+		} else if (x->is_tx && h->skip && sid != x->data_sid) {
 			/* Once for the frames of a stream that follow one another in a call. */
 			x->data_sid = sid;
 			h2_emit(x, H2_EV_DATA, sid);
