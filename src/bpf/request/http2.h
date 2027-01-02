@@ -328,7 +328,7 @@ static __noinline int h2_wrote(struct h2_run *x, u32 i)
 	key.sid = x->ev[i].sid;
 	id = bpf_map_lookup_elem(&REQ_STREAMS, &key);
 	if (id)
-		resp_wrote(*id, x->now, x->ev[i].kind == H2_EV_DATA);
+		resp_wrote(*id, x->now, x->ev[i].kind == H2_EV_DATA ? RESP_BODY : RESP_HEAD);
 	return 0;
 }
 

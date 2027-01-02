@@ -183,13 +183,36 @@ __noinline int req_handler_settle(u64 id)
 	return 0;
 }
 
-/* Bytes of request `id`'s response were written at `now`; `body`: of its body too. */
+enum {
+	RESP_PART = 0,
+	RESP_BODY,
+	RESP_HEAD,
+};
+
+/*
+ * Bytes of request `id`'s response were written at `now`; `body`: of its
+ * body too (RESP_BODY), or a head that something follows (RESP_HEAD: an
+ * HTTP/2 HEADERS frame that does not end its stream). Such a head after
+ * another, with no body between them, is the response's own, and the one
+ * before was an interim one (103 Early Hints, 100 Continue): only trailers
+ * come after a response's head, and those end the stream. The response
+ * begins here then, as it does over HTTP/1, where an interim response is
+ * not taken for it either (proto/http1.h); told from the interim one, it
+ * began when the hints went out and stalled until it was ready.
+ */
 static __noinline int resp_wrote(u64 id, u64 now, u32 body)
 {
 	struct req_state *req = bpf_map_lookup_elem(&REQ_TABLE, &id);
 
 	if (!req)
 		return 0;
+	if (body == RESP_HEAD && req->resp_ns && !req->resp_body_ns) {
+		req->resp_ns = 0;
+		req->resp_last_ns = 0;
+		req->resp_gap_ns = 0;
+		req->resp_gap_at_ns = 0;
+	}
+	body = body == RESP_BODY;
 	if (!req->resp_ns)
 		req->resp_ns = now;
 	if (body && !req->resp_body_ns)
