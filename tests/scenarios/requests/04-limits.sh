@@ -213,3 +213,30 @@ start_agent "$WORK/dn.log" --pid "$SERVER_PID" && {
         && ok "a reader of the output that stalls loses no call ($sr_calls listed of $sr_done, ringbuf_full=0)" \
         || bad "a stalled reader: $sr_calls calls listed of ${sr_done:-none} finished, ringbuf_full=${sr_full:-none}"
 }
+# What the output is written to takes no more (a full disk: /dev/full says
+# so at every write): the run says why, on the standard error, and ends as
+# failed, by itself. Once it dropped every record without a word and ended
+# well when it was stopped.
+if [[ -c /dev/full ]]; then
+    start_server tpc "$PORT" "$WORK/of.bin"
+    sudo -n sh -c "exec '$BIN' --json --above 0 --interval 0 --pid $SERVER_PID >/dev/full 2>'$WORK/of.err'" &
+    of_job=$!
+    for _ in $(seq 200); do
+        kill -0 "$of_job" 2>/dev/null || break
+        sleep 0.1
+    done
+    if kill -0 "$of_job" 2>/dev/null; then
+        for pid in $(live_agents); do sudo -n kill -INT "$pid" 2>/dev/null; done
+        wait "$of_job"
+        bad "an output that takes no more: the run went on until it was stopped, and ended $?: $(head -c 200 "$WORK/of.err")"
+    else
+        wait "$of_job"
+        of_status=$?
+        (( of_status != 0 )) && grep -q 'writing the output failed: No space left' "$WORK/of.err" \
+            && ok "an output that takes no more ends the run as failed, and says why" \
+            || bad "an output that takes no more: ended $of_status saying: $(head -c 200 "$WORK/of.err")"
+    fi
+    stop_servers
+else
+    note "no /dev/full here: the failing output case skipped"
+fi

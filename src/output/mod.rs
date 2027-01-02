@@ -242,15 +242,16 @@ impl OutQueue {
         self.some.notify_one();
     }
 
-    /// Write the batches to `to` as they come, until no more will.
-    fn drain(&self, mut to: impl std::io::Write) {
+    /// Write the batches to `to` as they come, until no more will, or
+    /// until it takes one no more: with why.
+    fn drain(&self, mut to: impl std::io::Write) -> std::io::Result<()> {
         loop {
             let mut state = self.lock();
             while state.batches.is_empty() && !state.closed {
                 state = self.some.wait(state).unwrap_or_else(|e| e.into_inner());
             }
             let Some(batch) = state.batches.pop_front() else {
-                return;
+                return Ok(());
             };
             drop(state);
             let written = to.write_all(&batch).and_then(|()| to.flush());
@@ -262,9 +263,7 @@ impl OutQueue {
                 state.bytes = 0;
             }
             self.room.notify_all();
-            if written.is_err() {
-                return;
-            }
+            written?;
         }
     }
 }
@@ -302,17 +301,44 @@ impl Drop for Out {
     }
 }
 
-fn out() -> Out {
-    out_to(std::io::stdout())
+/// The standard output took no more, and what was to be written after
+/// that was not: the run has not said what it saw.
+static OUT_FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the output was cut short by an error writing it (a full disk, a
+/// quota, a device gone). The run ends then, and is to end as failed.
+pub fn failed() -> bool {
+    OUT_FAILED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-fn out_to(to: impl std::io::Write + Send + 'static) -> Out {
+/// The standard output failed with `error`: say so where it can still be
+/// said, and end the run as a signal would, its probes taken off. Once,
+/// nothing was said, every record after it was dropped, and the run went on
+/// to end as if all was well.
+fn out_failed(error: &std::io::Error) {
+    OUT_FAILED.store(true, std::sync::atomic::Ordering::Relaxed);
+    eprintln!("blame: writing the output failed: {error}; what came after is lost, stopping");
+    // SAFETY: sends this process a signal its run waits for.
+    unsafe {
+        libc::raise(libc::SIGTERM);
+    }
+}
+
+fn out() -> Out {
+    out_to(std::io::stdout(), out_failed)
+}
+
+fn out_to(to: impl std::io::Write + Send + 'static, failed: fn(&std::io::Error)) -> Out {
     let queue = std::sync::Arc::new(OutQueue::default());
     let theirs = queue.clone();
     Out {
         batch: Vec::with_capacity(OUT_BATCH),
         queue,
-        writer: Some(std::thread::spawn(move || theirs.drain(to))),
+        writer: Some(std::thread::spawn(move || {
+            if let Err(error) = theirs.drain(to) {
+                failed(&error);
+            }
+        })),
     }
 }
 
@@ -342,10 +368,13 @@ mod tests {
     fn what_is_written_does_not_wait_for_a_slow_reader_and_all_of_it_comes_out() {
         let held = Arc::new(Mutex::new(()));
         let got = Arc::new(Mutex::new(Vec::new()));
-        let mut out = super::out_to(Slow {
-            held: held.clone(),
-            got: got.clone(),
-        });
+        let mut out = super::out_to(
+            Slow {
+                held: held.clone(),
+                got: got.clone(),
+            },
+            |_| panic!("the writer did not fail"),
+        );
         let stall = held.lock().unwrap();
         // Returns with the reader taking nothing.
         for i in 0..1000u32 {
@@ -371,14 +400,21 @@ mod tests {
         }
     }
 
+    static TOLD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
     #[test]
-    fn a_reader_that_is_gone_holds_nothing_up() {
-        let mut out = super::out_to(Gone);
+    fn a_reader_that_is_gone_holds_nothing_up_and_is_told_of_once() {
+        let mut out = super::out_to(Gone, |error| {
+            assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
+            TOLD.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        });
         let big = vec![b'x'; 1 << 20];
         // Far more than may wait in memory: none of it waits for a writer that gave up.
         for _ in 0..200 {
             out.write_all(&big).unwrap();
             out.flush().unwrap();
         }
+        drop(out);
+        assert_eq!(TOLD.load(std::sync::atomic::Ordering::Relaxed), 1);
     }
 }

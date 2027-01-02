@@ -174,7 +174,12 @@ async fn main() -> Result<()> {
     if let Some(path) = &opt.btf {
         bpf::set_target_btf(path.clone());
     }
-    run(opt).await
+    run(opt).await?;
+    // The output was cut short (output::out_failed said why): not a run that went well.
+    if output::failed() {
+        std::process::exit(1);
+    }
+    Ok(())
 }
 
 /// How often processes the kernel side found by itself are looked at. Until
