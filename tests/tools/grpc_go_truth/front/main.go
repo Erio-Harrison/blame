@@ -18,7 +18,9 @@
 // Query parameters of the front: cpu=US spin before the call, alloc=KB of
 // garbage made before it (in 1 KB pieces: work for the collector), d=US what
 // the backend sleeps; to `front back`, hd=US: send the response's headers first,
-// then sleep that long before the body, size=N: the body's length, and
+// then sleep that long before the body, size=N: the body's length,
+// early=US: send an interim 103 first and sleep that long before the rest,
+// nb=1 (with hd): no body after the headers, and
 // nobody=1: answer 204 with no body; to the gRPC backend, code=N: the status
 // it answers with, and kind=SS or BI: a streaming call. The
 // request's traceparent is passed on. On SIGTERM or
@@ -179,11 +181,20 @@ func main() {
 					record('T', traceOf(r.Header.Get("traceparent")), t0, boot())
 					return
 				}
+				if early := param(r, "early"); early > 0 {
+					w.Header().Set("Link", "</style.css>; rel=preload; as=style")
+					w.WriteHeader(103)
+					time.Sleep(time.Duration(early) * time.Microsecond)
+				}
 				if hd := param(r, "hd"); hd > 0 {
 					w.WriteHeader(200)
 					w.(http.Flusher).Flush()
 					record('H', traceOf(r.Header.Get("traceparent")), boot())
 					time.Sleep(time.Duration(hd) * time.Microsecond)
+					if param(r, "nb") > 0 {
+						record('T', traceOf(r.Header.Get("traceparent")), t0, boot())
+						return
+					}
 				}
 				if n := param(r, "size"); n > 0 {
 					w.Write([]byte(strings.Repeat("y", n)))

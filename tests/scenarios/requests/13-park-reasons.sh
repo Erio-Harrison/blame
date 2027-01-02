@@ -471,9 +471,9 @@ PY
         # where the server's log has it, over HTTP/2 (through the front)
         # and HTTP/1.1 (in chunks), each through a front that calls it so.
         #
-        # resp_case NAME FRONT_MODE
+        # resp_case NAME FRONT_MODE [QUERY [nobody]]
         resp_case() {
-            local name=$1 mode=$2 resp
+            local name=$1 mode=$2 query=${3:-/c?d=300&hd=2000&size=200} kind=${4:-} resp
             spawn "$WORK/h2_front" back "$BACKEND_PORT" "$WORK/h_$name.back"
             SERVER_PID="${_TRACKED[-1]}"
             spawn "$WORK/h2_front" "$mode" "$PORT" "$BACKEND_PORT" "$WORK/h_$name.front"
@@ -482,12 +482,21 @@ PY
                 stop_servers
                 return
             fi
-            HTTP_LOAD_TRACE=1 load 8 "$DUR" 1000 "/c?d=300&hd=2000&size=200"
+            HTTP_LOAD_TRACE=1 load 8 "$DUR" 1000 "$query"
             stop_agent
             stop_servers
-            run_checker resp "$WORKLOADS/resp_check.py" "$WORK/h_$name.back" "$WORK/h_$name.log" 2000
+            run_checker resp "$WORKLOADS/resp_check.py" "$WORK/h_$name.back" "$WORK/h_$name.log" 2000 ${kind:+"$kind"}
             note "$resp"
             CHECK=$resp
+            if [[ -n "$kind" ]]; then
+                (( $(val n) > 500 && $(val head_ok) * 100 >= $(val n) * 99 && $(val body_ok) == $(val n) )) \
+                    && ok "$name: a response that ends with no body is told to have none ($(val body_ok) of $(val n))" \
+                    || bad "$name: no body sent: $(val body_ok) of $(val n) told to have none, $(val head_ok) with the first byte where the headers went"
+                (( $(val n) > 500 && $(val last_ok) == $(val n) && $(val gap_ok) * 100 >= $(val n) * 99 )) \
+                    && ok "$name: its last write is its end, the longest gap from the headers to it ($(val gap_ok) of $(val n))" \
+                    || bad "$name: no body sent: last write right in $(val last_ok), longest gap in $(val gap_ok) of $(val n)"
+                return
+            fi
             (( $(val n) > 500 && $(val head_ok) * 100 >= $(val n) * 99 )) \
                 && ok "$name: the response's first byte is when the server sent its headers ($(val head_ok) of $(val n), median $(val head_us)us in)" \
                 || bad "$name: first byte: $(val head_ok) of $(val n) where the server sent its headers"
@@ -503,6 +512,16 @@ PY
         }
         resp_case resp-h2 http
         resp_case resp-h1 http1
+        # An interim response first (103 Early Hints), the response itself
+        # 2 ms later: its first byte is the response's, not the hints', over
+        # HTTP/2 as over HTTP/1.1, and the longest gap is not the one
+        # between the two.
+        resp_case resp-h2-early http "/c?d=300&early=2000&hd=2000&size=200"
+        resp_case resp-h1-early http1 "/c?d=300&early=2000&hd=2000&size=200"
+        # Headers sent off, and no body after them: over HTTP/2 the stream
+        # ends in a DATA frame with nothing in it, which is no body.
+        resp_case resp-h2-no-body http "/c?d=300&hd=2000&nb=1" nobody
+        resp_case resp-h1-no-body http1 "/c?d=300&hd=2000&nb=1" nobody
         # A backend called over TLS, HTTP/1.1, each call on a connection
         # of its own. The socket calls carry ciphertext, a handshake's
         # turns among it: no call is timed from that. With the library's
