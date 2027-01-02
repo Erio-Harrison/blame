@@ -242,12 +242,127 @@ static __always_inline u32 rs_ptr_sid(u64 ptr)
 	return sid & 1 ? sid : 0;
 }
 
+/*
+ * h2's client: whose call a stream is.
+ *
+ * The task that sends a request's HEADERS is not the request's (hyper has
+ * one task take every request off a channel and send it), and another task
+ * again owns the connection and writes them. The request's own task is the
+ * one that holds the answer's body, read or not, and lets it go: the drop
+ * of a RecvStream, a reference that holds the connection's streams (an Arc)
+ * and the stream's id. (Other references to a stream are let go by the tasks
+ * that send and answer, which are no request's own.)
+ *
+ * Which connection those streams are on: the task that owns a connection
+ * polls it, and each poll begins by clearing the streams that were reset
+ * long ago (Recv::clear_expired_reset_streams), given the store the streams
+ * are in; a reference to a stream is made (OpaqueStreamRef::new) of the Arc
+ * and a stream in that store; and that task writes the HEADERS of every
+ * call on the connection (request/http2.h: h2d_call).
+ */
+struct rs_streams_key {
+	/* The Arc of a connection's streams, or their store. */
+	u64 at;
+	u32 tgid;
+	u32 _pad;
+};
+
+/* A connection's streams -> the store they are in. */
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, 16384);
+	__type(key, struct rs_streams_key);
+	__type(value, u64);
+} RS_STREAMS_STORE SEC(".maps");
+
+/* A store of streams -> the task that polls their connection. */
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, 16384);
+	__type(key, struct rs_streams_key);
+	__type(value, struct unit_key);
+} RS_STORE_TASK SEC(".maps");
+
+/* Recv::clear_expired_reset_streams(&mut self, store, counts): the task polls the connection of the streams in `store`. */
+SEC("uprobe")
+int up_rs_conn_poll(struct pt_regs *ctx)
+{
+	struct carrier *cr = carrier_of_current(false);
+	struct rs_streams_key key = { .at = c_arg(ctx, 1) };
+	struct unit_key *known;
+
+	if (!cr || cr->unit.kind != UNIT_TOKIO_TASK || !key.at)
+		return 0;
+	key.tgid = cr->unit.tgid;
+	known = bpf_map_lookup_elem(&RS_STORE_TASK, &key);
+	if (!known || known->id != cr->unit.id)
+		bpf_map_update_elem(&RS_STORE_TASK, &key, &cr->unit, BPF_ANY);
+	return 0;
+}
+
+/* A reference to a stream is made, of the streams `inner` (an Arc) to the stream at `ptr`, which says its store. */
+static __always_inline void rs_streams_store(u64 inner, u64 ptr)
+{
+	struct rs_streams_key key = { .at = inner, .tgid = cur_pid_tgid() >> 32 };
+	u64 store = user_u64(ptr), *known;
+
+	if (!inner || !store)
+		return;
+	known = bpf_map_lookup_elem(&RS_STREAMS_STORE, &key);
+	if (!known || *known != store)
+		bpf_map_update_elem(&RS_STREAMS_STORE, &key, &store, BPF_ANY);
+}
+
+/*
+ * The drop of a RecvStream (`&mut self`, a reference and no more; or the
+ * function on that reference the drop calls): the task lets go of the answer
+ * on a stream it was given: the stream is its request's call, on the
+ * connection the task that polls those streams' connection writes
+ * (DOWN_OPENER).
+ */
+SEC("uprobe")
+int up_rs_stream_drop(struct pt_regs *ctx)
+{
+	struct carrier *cr = carrier_of_current(false);
+	struct rs_streams_key key = {};
+	struct unit_key *owner;
+	struct conn_ref *ref;
+	struct conn *c;
+	u64 self = c_arg(ctx, 0), *store;
+	u32 sid = 0;
+
+	if (!cr || cr->unit.kind != UNIT_TOKIO_TASK || !cr->req_id || !self)
+		return 0;
+	key.tgid = cr->unit.tgid;
+	key.at = user_u64(self);
+	store = key.at ? bpf_map_lookup_elem(&RS_STREAMS_STORE, &key) : NULL;
+	if (!store)
+		return 0;
+	key.at = *store;
+	owner = bpf_map_lookup_elem(&RS_STORE_TASK, &key);
+	if (!owner)
+		return 0;
+	bpf_probe_read_user(&sid, sizeof(sid), (void *)(self + RS_PTR_STREAM_ID));
+	if (!(sid & 1))
+		return 0;
+	ref = bpf_map_lookup_elem(&DOWN_OPENER, owner);
+	c = ref ? conn_of(ref) : NULL;
+	if (c)
+		down_stream_claim(c->ref.id, c->h2d_gen, sid, cr->req_id);
+	return 0;
+}
+
 SEC("uprobe")
 int up_rs_stream_out(struct pt_regs *ctx)
 {
 	struct carrier *cr = carrier_of_current(false);
 	u32 sid;
 
+	/* A client's stream too: the store its connection's streams are in. */
+	if (rs_ptr_sid(c_arg(ctx, 1)))
+		rs_streams_store(c_arg(ctx, 0), c_arg(ctx, 1));
+	else if (rs_ptr_sid(c_arg(ctx, 2)))
+		rs_streams_store(c_arg(ctx, 1), c_arg(ctx, 2));
 	/* Only in a task that reads a connection: handlers take references to their own stream. */
 	if (!cr || cr->unit.kind != UNIT_TOKIO_TASK || !bpf_map_lookup_elem(&UNIT_READS, &cr->unit))
 		return 0;

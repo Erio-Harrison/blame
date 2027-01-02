@@ -103,6 +103,8 @@ fn attach_probes(skel: &Skel, opt: &Opt, pid: u32, probes: &[Probe]) -> Result<V
             ProbeAt::RsRequest => at(&progs.up_rs_request, false)?,
             ProbeAt::RsQueueFrame => at(&progs.up_rs_queue_frame, false)?,
             ProbeAt::RsStreamOut => at(&progs.up_rs_stream_out, false)?,
+            ProbeAt::RsStreamDrop => at(&progs.up_rs_stream_drop, false)?,
+            ProbeAt::RsConnPoll => at(&progs.up_rs_conn_poll, false)?,
             ProbeAt::TokioPoll => {
                 at(&progs.up_tokio_poll, false)?;
                 at(&progs.up_tokio_poll_ret, true)?;

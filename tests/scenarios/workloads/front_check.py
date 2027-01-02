@@ -1,4 +1,4 @@
-"""front_check.py FRONT_LOG AGENT_LOG
+"""front_check.py FRONT_LOG AGENT_LOG [BACKEND_LOG...]
 
 A tokio front whose requests call out (tests/tools/tonic_truth/src/front.rs):
 /c over an HTTP/2 connection all requests share, /k from a task of the
@@ -24,28 +24,52 @@ Prints key=value, for each of the paths (c_, k_, a_):
   a_audit_us  mean time the write took, by the front
   c_long_n  /c requests whose call took 50 ms or more
   c_long_low  of them, those with waker_down under 80% of the call
+
+With the backends' logs (T lines: when each call's handler ran), for the
+requests that made one call over a shared HTTP/2 connection (/c, /c2, /h):
+  own_n     requests joined
+  own_once  of them, those with exactly one call timed
+  own_ok    of those, the call's wait is no less than the backend took and
+            no more than the front's call, 50 us of slack
 """
 import re
 import sys
 
 front_log, agent_log = sys.argv[1:3]
+back = {}
+for back_log in sys.argv[3:]:
+    for line in open(back_log):
+        f = line.split()
+        if len(f) > 6 and f[0] == "T":
+            back[f[1]] = int(f[6]) - int(f[5])
 front = {}
+own = {}
 for line in open(front_log):
     f = line.split()
+    if len(f) == 5 and f[0] == "F" and f[2] in ("/c", "/c2", "/h") and f[1] in back:
+        own[f[1]] = int(f[3])
     if len(f) == 5 and f[0] == "F" and f[2] in ("/c", "/k", "/a"):
         front[f[1]] = (f[2][1], int(f[3]), int(f[4]))
 s = {p: dict(n=0, call=0, down=0, over=0, pre=0) for p in "cka"}
 disk_over = 0
 long_n = long_low = 0
+own_n = own_once = own_ok = 0
 for line in open(agent_log, errors="replace"):
     if not line.startswith("req "):
         continue
     head = line.partition(' line="')[0]
     t = re.findall(r" trace=(\w+)", line)
     t = t[-1] if t else None
-    if t not in front:
+    if t not in front and t not in own:
         continue
     d = {k: int(v) for k, v in re.findall(r" (\w+)=(-?\d+)", head)}
+    if t in own:
+        own_n += 1
+        if d.get("down_calls", 0) == 1:
+            own_once += 1
+            own_ok += back[t] - 50_000 <= d.get("down_wait_ns", 0) <= own[t] + 50_000
+    if t not in front:
+        continue
     path, call, pre = front[t]
     down = d.get("parked_waker_down_ns", 0)
     a = s[path]
@@ -59,9 +83,9 @@ for line in open(agent_log, errors="replace"):
     if path == "c" and call >= 50_000_000:
         long_n += 1
         long_low += down * 10 < call * 8
-if not any(a["n"] for a in s.values()):
+if not own_n and not any(a["n"] for a in s.values()):
     sys.exit("no request joined")
-out = [f"calls={len(front)}"]
+out = [f"calls={len(front)} own_n={own_n} own_once={own_once} own_ok={own_ok}"]
 for p, a in s.items():
     n = max(a["n"], 1)
     out.append(f"{p}_n={a['n']} {p}_call_us={a['call'] // n // 1000} {p}_down_us={a['down'] // n // 1000} "

@@ -88,7 +88,8 @@ cc -O2 -Wall -pthread -o "$WORK/http_truth" "$SCN_DIR/../tools/http_truth.c" || 
 # HTTPS too where OpenSSL is there to build it with (HTTP_LOAD_TLS=1).
 if cc -O2 -Wall -pthread -DWITH_TLS -o "$WORK/http_load" "$SCN_DIR/../tools/http_load.c" -lssl -lcrypto 2>/dev/null \
     && openssl req -x509 -newkey rsa:2048 -nodes -keyout "$WORK/tls.key" -out "$WORK/tls.crt" \
-        -days 1 -subj /CN=localhost >/dev/null 2>&1; then
+        -days 1 -subj /CN=localhost -addext basicConstraints=critical,CA:FALSE \
+        -addext subjectAltName=DNS:localhost >/dev/null 2>&1; then
     HAVE_TLS=1
 else
     HAVE_TLS=""

@@ -869,6 +869,17 @@ struct {
 } DOWN_STREAMS SEC(".maps");
 
 /*
+ * A task -> the downstream connection it last opened an HTTP/2 stream on:
+ * the task that owns a connection writes the HEADERS of every call on it.
+ */
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, 16384);
+	__type(key, struct unit_key);
+	__type(value, struct conn_ref);
+} DOWN_OPENER SEC(".maps");
+
+/*
  * HTTP/2 streams in flight -> request id. One connection carries many, so
  * they are not kept with the connection.
  */

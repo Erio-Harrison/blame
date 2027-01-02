@@ -702,6 +702,9 @@ version = "0.0.0"
 dependencies = [
  "bytes",
  "futures-util",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "prost",
  "tokio",
  "tonic",

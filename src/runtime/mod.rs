@@ -118,6 +118,12 @@ pub enum ProbeAt {
     /// Rust h2: `OpaqueStreamRef::new`, with each stream h2 hands to the
     /// server, right before the server spawns the stream's task.
     RsStreamOut,
+    /// Rust h2: `Recv::clear_expired_reset_streams`, where a task polls a
+    /// connection.
+    RsConnPoll,
+    /// Rust h2: the drop of a `RecvStream`, where a task lets go of the
+    /// answer on a stream it was given.
+    RsStreamDrop,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

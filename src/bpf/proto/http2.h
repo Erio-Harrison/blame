@@ -99,6 +99,8 @@ struct down_stream {
 	u64 last_ns;
 	/* The read that took the end of its answer returned at (0: not ended): kept until its request is known. */
 	u64 end_ns;
+	/* Ended and its request known, both seen by one side: that side counts it. */
+	u64 counted;
 };
 
 /* One direction of a connection, kept between calls. */

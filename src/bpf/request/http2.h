@@ -568,10 +568,9 @@ static __noinline int down_stream_claim(u64 conn, u32 gen, u32 sid, u64 req_id)
 	struct down_stream *s = bpf_map_lookup_elem(&DOWN_STREAMS, &key);
 	struct down_stream was;
 
-	if (!s || s->owner || !req_id)
+	if (!s || !req_id || __sync_val_compare_and_swap(&s->owner, 0, req_id))
 		return 0;
-	s->owner = req_id;
-	if (!s->end_ns)
+	if (!*(volatile u64 *)&s->end_ns || __sync_lock_test_and_set(&s->counted, 1))
 		return 0;
 	was = *s;
 	bpf_map_delete_elem(&DOWN_STREAMS, &key);
@@ -587,8 +586,10 @@ static __noinline int down_stream_claim(u64 conn, u32 gen, u32 sid, u64 req_id)
  * first of its answer there at the arrival before the read that took its
  * first frame, the rest by the arrival before the read that took its last.
  * Whose call it is may be said later than its HEADERS were written, by the
- * library that made it (down_stream_claim): one that ended first is kept
- * until then. One reset with none of its answer read is no call.
+ * library that made it (down_stream_claim), on another thread than the one
+ * reading its end: one that ended first is kept until then, and whichever of
+ * the two sees both the end and the request counts it, once. One reset with
+ * none of its answer read is no call.
  */
 static __noinline int h2d_event(struct h2_run *x, u32 i)
 {
@@ -607,6 +608,7 @@ static __noinline int h2d_event(struct h2_run *x, u32 i)
 		x->dval.first_ns = 0;
 		x->dval.last_ns = 0;
 		x->dval.end_ns = 0;
+		x->dval.counted = 0;
 		bpf_map_update_elem(&DOWN_STREAMS, &x->dkey, &x->dval, BPF_ANY);
 		return 0;
 	}
@@ -624,14 +626,16 @@ static __noinline int h2d_event(struct h2_run *x, u32 i)
 	}
 	if (kind == H2_EV_HEAD || kind == H2_EV_DATA)
 		return 0;
-	if (s->first_ns && x->now > s->open_ns && !s->owner) {
-		s->end_ns = x->now;
+	if (!s->first_ns || x->now <= s->open_ns) {
+		bpf_map_delete_elem(&DOWN_STREAMS, &x->dkey);
 		return 0;
 	}
+	__sync_lock_test_and_set(&s->end_ns, x->now);
+	if (!*(volatile u64 *)&s->owner || __sync_lock_test_and_set(&s->counted, 1))
+		return 0;
 	x->dval = *s;
 	bpf_map_delete_elem(&DOWN_STREAMS, &x->dkey);
-	if (x->dval.first_ns && x->now > x->dval.open_ns)
-		down_stream_charge(&x->dval, x->now);
+	down_stream_charge(&x->dval, x->now);
 	return 0;
 }
 
@@ -718,6 +722,13 @@ __noinline int h2d_call(struct conn *c, struct carrier *cr, struct call_data *d,
 	}
 	*dir = x->h;
 	c->h2_max_sid = x->max_sid;
+	/* A task that opened a stream here owns the connection (runtime/rust_h2.h). */
+	if (x->opened && cr->unit.kind == UNIT_TOKIO_TASK) {
+		struct conn_ref *known = bpf_map_lookup_elem(&DOWN_OPENER, &cr->unit);
+
+		if (!known || known->id != c->ref.id)
+			bpf_map_update_elem(&DOWN_OPENER, &cr->unit, &c->ref, BPF_ANY);
+	}
 	return 0;
 }
 

@@ -514,6 +514,68 @@ fn is_stream_out(name: &[u8]) -> bool {
         )
 }
 
+/// The drop of h2's `RecvStream`, in either mangling.
+fn is_stream_drop(name: &[u8]) -> bool {
+    let name = without_llvm_suffix(name);
+    (name.starts_with(b"_RNvX")
+        && find(name, b"2h25shareNtB").is_some()
+        && find(name, b"_10RecvStreamNt").is_some()
+        && name.ends_with(b"4core3ops4drop4Drop4drop"))
+        || legacy_exact(
+            name,
+            b"_ZN63_$LT$h2..share..RecvStream$u20$as$u20$core..ops..drop..Drop$GT$4drop17h",
+        )
+}
+
+/// h2's `OpaqueStreamRef::clear_recv_buffer`, which that drop alone calls,
+/// in either mangling.
+fn is_stream_clear(name: &[u8]) -> bool {
+    let name = without_llvm_suffix(name);
+    (name.starts_with(b"_RNvM")
+        && find(name, b"2h25proto7streams7streamsNtB").is_some()
+        && name.ends_with(b"15OpaqueStreamRef17clear_recv_buffer"))
+        || legacy_exact(
+            name,
+            b"_ZN2h25proto7streams7streams15OpaqueStreamRef17clear_recv_buffer17h",
+        )
+}
+
+/// h2's `Recv::clear_expired_reset_streams`, which every poll of a
+/// connection begins with, in either mangling.
+fn is_conn_poll(name: &[u8]) -> bool {
+    let name = without_llvm_suffix(name);
+    (name.starts_with(b"_RNvM")
+        && find(name, b"2h25proto7streams4recvNtB").is_some()
+        && name.ends_with(b"4Recv27clear_expired_reset_streams"))
+        || legacy_exact(
+            name,
+            b"_ZN2h25proto7streams4recv4Recv27clear_expired_reset_streams17h",
+        )
+}
+
+/// The probes that say whose call a stream of h2's client is: where a task
+/// polls a connection and where a task lets an answer go (the drop itself,
+/// or where a build has it inside its callers, the one function it calls);
+/// none unless the build has both.
+fn call_probes(elf: &Elf) -> Vec<Probe> {
+    let at = |probe, found: Vec<u64>| -> Vec<Probe> {
+        found
+            .into_iter()
+            .filter_map(|addr| elf.file_offset(addr))
+            .map(|offset| Probe { at: probe, offset })
+            .collect()
+    };
+    let poll = at(ProbeAt::RsConnPoll, elf.functions_where(is_conn_poll));
+    let mut drop = at(ProbeAt::RsStreamDrop, elf.functions_where(is_stream_drop));
+    if drop.is_empty() {
+        drop = at(ProbeAt::RsStreamDrop, elf.functions_where(is_stream_clear));
+    }
+    if poll.is_empty() || drop.is_empty() {
+        return Vec::new();
+    }
+    poll.into_iter().chain(drop).collect()
+}
+
 /// The probe that says which stream the task a connection spawns next is
 /// for; none if the build has no such function.
 fn stream_out_probes(elf: &Elf) -> Vec<Probe> {
@@ -652,6 +714,7 @@ pub(super) fn inspect(elf: &Elf) -> Option<Inspected> {
             let mut unsupported = Vec::new();
             let mut cfg_with_headers = cfg;
             let mut handlers = false;
+            let mut client_note = "";
             if h2 && !probes.is_empty() {
                 let stream_out = stream_out_probes(elf);
                 handlers = !stream_out.is_empty();
@@ -663,6 +726,15 @@ pub(super) fn inspect(elf: &Elf) -> Option<Inspected> {
                     );
                 }
                 let (header, entries, note) = header_probes(elf);
+                if handlers {
+                    let calls = call_probes(elf);
+                    client_note = if calls.is_empty() {
+                        "; HTTP/2 client streams not followed (h2's functions that poll a connection and let go of an answer are not both in this build)"
+                    } else {
+                        "; HTTP/2 client streams followed"
+                    };
+                    probes.extend(calls);
+                }
                 probes.extend(header);
                 if let Some((ptr, len)) = entries {
                     cfg_with_headers.rs_entries_ptr = ptr;
@@ -746,7 +818,7 @@ pub(super) fn inspect(elf: &Elf) -> Option<Inspected> {
                     )
                 };
                 let h2_note = if handlers {
-                    format!("; HTTP/2 handlers followed{headers_note}")
+                    format!("; HTTP/2 handlers followed{client_note}{headers_note}")
                 } else if h2 {
                     format!("; HTTP/2 handlers not followed{headers_note}")
                 } else {

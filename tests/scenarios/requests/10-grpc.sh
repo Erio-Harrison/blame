@@ -439,6 +439,46 @@ PY
                     || bad "tokio-front-audit: $(val a_disk_over) of $(val a_n) requests were told they waited for the disk more than their write took ($(val a_audit_us)us)"
             fi
         fi
+        # Whose call a stream of the shared connection is: each request has
+        # its one call, timed no shorter than its own backend took and no
+        # longer than its own front's call, with short and long calls side
+        # by side, over two connections to two backends (/c2), made through
+        # hyper alone (/h), and ended by a status alone, whose answer tonic
+        # lets go unread.
+        #
+        # own_case NAME QUERY [AGENT OPTION...]: BACKEND_CA in the
+        # environment has the front call over TLS.
+        own_case() {
+            local name=$1 query=$2
+            shift 2
+            spawn "$GT_TARGET/release/tonic_truth" "$BACKEND_PORT" "$WORK/$name.back"
+            spawn env -u BACKEND_CA "$GT_TARGET/release/tonic_truth" "$(( BACKEND_PORT + 1 ))" "$WORK/$name.back2"
+            spawn env BACKEND2="$(( BACKEND_PORT + 1 ))" "$GT_TARGET/release/tonic_truth" front "$PORT" "$BACKEND_PORT" "$WORK/$name.front" 4
+            SERVER_PID="${_TRACKED[-1]}"
+            sleep 0.5
+            if ! start_agent "$WORK/$name.log" --pid "$SERVER_PID" "$@"; then
+                stop_servers
+                return
+            fi
+            HTTP_LOAD_TRACE=1 load 64 "$DUR" 0 "$query"
+            stop_agent
+            stop_servers
+            grep -q "^blame: pid $SERVER_PID: .*HTTP/2 client streams followed" "$WORK/$name.log" \
+                && ok "$name: says it follows HTTP/2 client streams" \
+                || bad "$name: $(grep '^blame: pid' "$WORK/$name.log")"
+            run_checker CHECK "$WORKLOADS/front_check.py" "$WORK/$name.front" "$WORK/$name.log" "$WORK/$name.back" "$WORK/$name.back2"
+            [[ -n "$CHECK" ]] || return
+            note "$CHECK"
+            (( $(val own_n) > 2000 && $(val own_once) == $(val own_n) && $(val own_ok) * 1000 >= $(val own_once) * 999 )) \
+                && ok "$name: each request has its one call, its wait between its own backend's time and its own front's ($(val own_ok) of $(val own_n))" \
+                || bad "$name: $(val own_once) of $(val own_n) requests with one call, $(val own_ok) of them between the backend's time and the front's"
+        }
+        own_case tonic-own-calls "/c?d=300,/c2?d=3000,/h?d=300,/c?d=3000,/h?d=3000"
+        own_case tonic-own-status-only "/c?d=300&code=5,/c?d=3000&code=5,/h?d=300&code=5"
+        if [[ -n "$HAVE_TLS" ]]; then
+            TLS_CERT="$WORK/tls.crt" TLS_KEY="$WORK/tls.key" BACKEND_CA="$WORK/tls.crt" \
+                own_case tonic-own-calls-tls "/c?d=300,/c?d=3000,/c?d=300&code=5" --tls
+        fi
         # Over TLS, read from rustls (--tls): the same.
         if [[ -n "$HAVE_TLS" ]]; then
             tls_on

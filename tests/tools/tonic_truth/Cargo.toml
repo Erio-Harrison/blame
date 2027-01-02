@@ -12,7 +12,11 @@ prost = "0.14"
 # The streaming calls of service x.S (src/streams.rs), with messages of raw bytes.
 bytes = "1"
 futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
-tokio = { version = "1.49", features = ["rt-multi-thread", "net", "time", "signal", "macros", "io-util", "fs"] }
+# The backend called with hyper alone (/h, see src/front.rs).
+hyper = { version = "1", features = ["client", "http2"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
+tokio = { version = "1.49", features = ["rt-multi-thread", "net", "time", "signal", "macros", "io-util", "fs", "sync"] }
 
 [profile.release]
 # The agent finds tokio's functions by their symbols.
