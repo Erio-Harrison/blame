@@ -17,6 +17,69 @@ use super::{
 };
 use crate::arch::Arch;
 
+pub(crate) mod kernel;
+
+/// A point in a tokio binary where the kernel side wants a probe.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum At {
+    /// A `task::raw::poll` function; probed at entry and at return.
+    Poll,
+    /// The same, for a task of the blocking pool.
+    PollBlocking,
+    /// The multi-thread scheduler's `Handle::schedule_task`, where a
+    /// woken task is put back on a run queue.
+    Wake,
+    /// The I/O driver's `Driver::turn`; probed at entry and at return.
+    IoTurn,
+    /// The time driver's `Handle::process_at_time`, which fires
+    /// timers; probed at entry and at return.
+    Timers,
+    /// The time driver's `Handle::reregister`, which puts a timer on
+    /// the wheel (when it is due and its entry the third and fourth
+    /// arguments). Only with `--where`.
+    TimerSet,
+    /// The time driver's `Handle::clear_entry`, which takes a dropped
+    /// timer off the wheel (its entry the second argument). Only with
+    /// `--where`.
+    TimerClear,
+    /// `runtime::task::waker::clone_waker`, where a copy of a task's
+    /// waker is made for what will wake it. Only with `--where`.
+    WakerClone,
+    /// `<Arc<Handle> as task::Schedule>::release` (one per scheduler
+    /// flavour), where the scheduler lets go of a task that is over, however
+    /// it ended (the task the second argument).
+    Release,
+    /// `scheduler::defer::Defer::defer`, where a task leaves its
+    /// waker with the runtime to be run again (`yield_now`, a used-up budget).
+    Defer,
+    /// `AtomicWaker::register`, where a task says where it is to be
+    /// woken for what a channel gets.
+    Listen,
+    /// `AtomicWaker::wake`, where a task has put something into a
+    /// channel, whether or not the listener is then woken.
+    HandOver,
+    /// `OwnedTasks::bind_inner`, where a spawned task is registered.
+    Spawn,
+    /// `blocking::pool::Spawner::spawn_task`, where a closure given
+    /// to `spawn_blocking` (and so every `tokio::fs` call) becomes a task.
+    SpawnBlocking,
+    /// Rust h2: `server::Peer::convert_poll_message`, with a request's
+    /// decoded headers.
+    RsRequest,
+    /// Rust h2: `Prioritize::queue_frame`, with every frame a stream sends,
+    /// a response's headers and trailers among them.
+    RsQueueFrame,
+    /// Rust h2: `OpaqueStreamRef::new`, with each stream h2 hands to the
+    /// server, right before the server spawns the stream's task.
+    RsStreamOut,
+    /// Rust h2: `Recv::clear_expired_reset_streams`, where a task polls a
+    /// connection.
+    RsConnPoll,
+    /// Rust h2: the drop of a `RecvStream`, where a task lets go of the
+    /// answer on a stream it was given.
+    RsStreamDrop,
+}
+
 /// The probes for following tasks, if the binary has everything they need:
 /// the `h2` crate, the functions every task is polled through, and the
 /// function that registers a spawned task (one per scheduler flavour).
@@ -40,9 +103,9 @@ fn task_probes(elf: &Elf) -> Vec<Probe> {
         .filter_map(|addr| elf.file_offset(addr))
         .map(|offset| Probe {
             at: if blocking {
-                ProbeAt::TokioPollBlocking
+                ProbeAt::Tokio(At::PollBlocking)
             } else {
-                ProbeAt::TokioPoll
+                ProbeAt::Tokio(At::Poll)
             },
             offset,
         })
@@ -55,11 +118,11 @@ fn task_probes(elf: &Elf) -> Vec<Probe> {
         .into_iter()
         .filter_map(|addr| elf.file_offset(addr))
         .map(|offset| Probe {
-            at: ProbeAt::TokioRelease,
+            at: ProbeAt::Tokio(At::Release),
             offset,
         });
     let spawns = at(
-        ProbeAt::TokioSpawn,
+        ProbeAt::Tokio(At::Spawn),
         &["5tokio", "OwnedTasks", "10bind_inner"],
     );
     if polls.is_empty() || spawns.is_empty() {
@@ -102,7 +165,7 @@ fn wake_probes(elf: &Elf) -> (Vec<Probe>, &'static str) {
         }
     };
     let multi: Option<Vec<Probe>> = match one(
-        ProbeAt::TokioWake,
+        ProbeAt::Tokio(At::Wake),
         &[path(&[
             b"5tokio",
             b"12multi_thread",
@@ -115,7 +178,7 @@ fn wake_probes(elf: &Elf) -> (Vec<Probe>, &'static str) {
             .iter()
             .map(|name| {
                 one(
-                    ProbeAt::TokioWake,
+                    ProbeAt::Tokio(At::Wake),
                     &impl_method(
                         b"12multi_thread",
                         &[b"6Handle"],
@@ -127,7 +190,7 @@ fn wake_probes(elf: &Elf) -> (Vec<Probe>, &'static str) {
             .collect(),
     };
     let current = one(
-        ProbeAt::TokioWake,
+        ProbeAt::Tokio(At::Wake),
         &impl_method(
             b"14current_thread",
             &[],
@@ -136,11 +199,11 @@ fn wake_probes(elf: &Elf) -> (Vec<Probe>, &'static str) {
         ),
     );
     let io = one(
-        ProbeAt::TokioIoTurn,
+        ProbeAt::Tokio(At::IoTurn),
         &[path(&[b"5tokio", b"2io", b"6driver", b"6Driver", b"4turn"])],
     );
     let timers = one(
-        ProbeAt::TokioTimers,
+        ProbeAt::Tokio(At::Timers),
         &[path(&[b"5tokio", b"4time", b"15process_at_time"])],
     );
     let which = match (&multi, &current) {
@@ -170,7 +233,7 @@ fn waker_clones(elf: &Elf) -> Vec<Probe> {
         .into_iter()
         .filter_map(|addr| elf.file_offset(addr))
         .map(|offset| Probe {
-            at: ProbeAt::TokioWakerClone,
+            at: ProbeAt::Tokio(At::WakerClone),
             offset,
         })
         .collect()
@@ -189,7 +252,7 @@ fn defer_probes(elf: &Elf) -> Vec<Probe> {
     .into_iter()
     .filter_map(|addr| elf.file_offset(addr))
     .map(|offset| Probe {
-        at: ProbeAt::TokioDefer,
+        at: ProbeAt::Tokio(At::Defer),
         offset,
     })
     .collect()
@@ -225,8 +288,8 @@ fn listener_probes(elf: &Elf) -> Vec<Probe> {
                 continue;
             }
             for (at, offsets) in [
-                (ProbeAt::TokioListen, listens),
-                (ProbeAt::TokioHandOver, hands),
+                (ProbeAt::Tokio(At::Listen), listens),
+                (ProbeAt::Tokio(At::HandOver), hands),
             ] {
                 for offset in offsets {
                     if !probes.iter().any(|p: &Probe| p.offset == offset) {
@@ -300,7 +363,7 @@ fn timer_probes(elf: &Elf) -> Vec<Probe> {
         }
     };
     let set = one(
-        ProbeAt::TokioTimerSet,
+        ProbeAt::Tokio(At::TimerSet),
         &[
             b"5tokio",
             b"7runtime",
@@ -310,7 +373,7 @@ fn timer_probes(elf: &Elf) -> Vec<Probe> {
         ],
     );
     let clear = one(
-        ProbeAt::TokioTimerClear,
+        ProbeAt::Tokio(At::TimerClear),
         &[
             b"5tokio",
             b"7runtime",
@@ -382,7 +445,7 @@ fn blocking_spawns(elf: &Elf) -> Vec<Probe> {
     .into_iter()
     .filter_map(|addr| elf.file_offset(addr))
     .map(|offset| Probe {
-        at: ProbeAt::TokioSpawnBlocking,
+        at: ProbeAt::Tokio(At::SpawnBlocking),
         offset,
     })
     .collect()
@@ -565,10 +628,19 @@ fn call_probes(elf: &Elf) -> Vec<Probe> {
             .map(|offset| Probe { at: probe, offset })
             .collect()
     };
-    let poll = at(ProbeAt::RsConnPoll, elf.functions_where(is_conn_poll));
-    let mut drop = at(ProbeAt::RsStreamDrop, elf.functions_where(is_stream_drop));
+    let poll = at(
+        ProbeAt::Tokio(At::RsConnPoll),
+        elf.functions_where(is_conn_poll),
+    );
+    let mut drop = at(
+        ProbeAt::Tokio(At::RsStreamDrop),
+        elf.functions_where(is_stream_drop),
+    );
     if drop.is_empty() {
-        drop = at(ProbeAt::RsStreamDrop, elf.functions_where(is_stream_clear));
+        drop = at(
+            ProbeAt::Tokio(At::RsStreamDrop),
+            elf.functions_where(is_stream_clear),
+        );
     }
     if poll.is_empty() || drop.is_empty() {
         return Vec::new();
@@ -583,7 +655,7 @@ fn stream_out_probes(elf: &Elf) -> Vec<Probe> {
         .into_iter()
         .filter_map(|addr| elf.file_offset(addr))
         .map(|offset| Probe {
-            at: ProbeAt::RsStreamOut,
+            at: ProbeAt::Tokio(At::RsStreamOut),
             offset,
         })
         .collect()
@@ -613,8 +685,14 @@ fn header_probes(elf: &Elf) -> (Vec<Probe>, Option<(u16, u16)>, String) {
             .map(|offset| Probe { at: probe, offset })
             .collect()
     };
-    let request = at(ProbeAt::RsRequest, elf.functions_where(is_request));
-    let queue = at(ProbeAt::RsQueueFrame, elf.functions_where(is_queue_frame));
+    let request = at(
+        ProbeAt::Tokio(At::RsRequest),
+        elf.functions_where(is_request),
+    );
+    let queue = at(
+        ProbeAt::Tokio(At::RsQueueFrame),
+        elf.functions_where(is_queue_frame),
+    );
     if request.is_empty() || queue.is_empty() {
         return (
             Vec::new(),
@@ -769,7 +847,9 @@ pub(super) fn inspect(elf: &Elf) -> Option<Inspected> {
                 // arguments out, so the blocking pool's are not told apart
                 // by name: its tasks are then told by being seen spawned.
                 let blocking_by_spawn = !blocking.is_empty()
-                    && !probes.iter().any(|p| p.at == ProbeAt::TokioPollBlocking);
+                    && !probes
+                        .iter()
+                        .any(|p| p.at == ProbeAt::Tokio(At::PollBlocking));
                 let blocking_note = if blocking.is_empty() {
                     " (not spawn_blocking: where it spawns was not found)"
                 } else {

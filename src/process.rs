@@ -1,15 +1,15 @@
-//! Each traced process: what its runtime is, the probes its attribution
-//! needs in its binary, the tables those probes read, and what to tell the
-//! user about it.
+//! Each traced process, from when it is found to when it is gone: whether
+//! it is followed, the probes its attribution needs in its binary and what
+//! is held for them, and what to tell the user about it. What a runtime is
+//! and needs is `crate::runtime`'s to say.
 
 use std::{
-    collections::{HashMap, HashSet, hash_map::Entry},
-    os::unix::fs::MetadataExt as _,
+    collections::{HashMap, HashSet},
     path::Path,
     sync::mpsc,
 };
 
-use crate::wire::{PROC_F_GO_TLS, PROC_F_TLS_READ, ProcCfg, go_addr_key, go_wait_key};
+use crate::wire::{PROC_F_GO_TLS, PROC_F_TLS_READ};
 use anyhow::{Context as _, Result};
 use libbpf_rs::{Link, MapCore as _, MapFlags};
 
@@ -19,7 +19,7 @@ use super::{
 };
 use crate::{
     bpf::Skel,
-    runtime::{self, Inspected, Probe, ProbeAt},
+    runtime::{self, Inspected, Prepared, Probe, Runtimes},
 };
 
 /// What was found out about one traced process, for the user.
@@ -66,81 +66,12 @@ fn attach_probes(skel: &Skel, opt: &Opt, pid: u32, probes: &[Probe]) -> Result<V
     let mut links = Vec::new();
     for probe in probes {
         let offset = usize::try_from(probe.offset).context("probe offset")?;
-        let mut at = |program: &libbpf_rs::ProgramMut<'_>, ret: bool| -> Result<()> {
+        for (program, ret) in probe.programs(skel, opt.wait_places) {
             links.push(
                 program
                     .attach_uprobe(ret, pid as i32, &binary, offset)
                     .with_context(|| format!("probe {:?} at {offset:#x}", probe.at))?,
             );
-            Ok(())
-        };
-        let progs = &skel.progs;
-        match probe.at {
-            ProbeAt::GoExecute => at(&progs.up_go_execute, false)?,
-            ProbeAt::GoH2Read => at(&progs.up_go_h2s_read, false)?,
-            ProbeAt::GoH2Handle => at(&progs.up_go_h2s_handle, false)?,
-            ProbeAt::GoGrpcConn => at(&progs.up_go_grpc_conn, false)?,
-            ProbeAt::GoGrpcHandle => at(&progs.up_go_grpc_handle, false)?,
-            ProbeAt::GoGrpcEnd => at(&progs.up_go_grpc_end, false)?,
-            ProbeAt::GoGrpcHeaders => at(&progs.up_go_grpc_headers, false)?,
-            ProbeAt::TokioSpawn => at(&progs.up_tokio_spawn, false)?,
-            ProbeAt::TokioSpawnBlocking => at(&progs.up_tokio_spawn_blocking, false)?,
-            ProbeAt::GoPark => at(&progs.up_go_park, false)?,
-            ProbeAt::GoReady => at(&progs.up_go_ready, false)?,
-            ProbeAt::GoInject => at(&progs.up_go_inject, false)?,
-            ProbeAt::GoH2ClientData => at(&progs.up_go_h2c_data, false)?,
-            ProbeAt::GoH2ClientHeaders => at(&progs.up_go_h2c_hdr, false)?,
-            ProbeAt::GoH2ClientWrite => at(&progs.up_go_h2c_write, false)?,
-            ProbeAt::GoGrpcClientData => at(&progs.up_go_grpcc_data, false)?,
-            ProbeAt::GoGrpcClientHeaders => at(&progs.up_go_grpcc_hdr, false)?,
-            ProbeAt::GoGrpcClientWrite => at(&progs.up_go_grpcc_write, false)?,
-            ProbeAt::GoGrpcClientClose => at(&progs.up_go_grpcc_close, false)?,
-            ProbeAt::GoExit => at(&progs.up_go_exit, false)?,
-            ProbeAt::GoSpawn => {
-                at(&progs.up_go_newproc, false)?;
-                at(&progs.up_go_newproc_ret, true)?;
-            }
-            ProbeAt::RsRequest => at(&progs.up_rs_request, false)?,
-            ProbeAt::RsQueueFrame => at(&progs.up_rs_queue_frame, false)?,
-            ProbeAt::RsStreamOut => at(&progs.up_rs_stream_out, false)?,
-            ProbeAt::RsStreamDrop => at(&progs.up_rs_stream_drop, false)?,
-            ProbeAt::RsConnPoll => at(&progs.up_rs_conn_poll, false)?,
-            ProbeAt::TokioPoll => {
-                at(&progs.up_tokio_poll, false)?;
-                at(&progs.up_tokio_poll_ret, true)?;
-            }
-            ProbeAt::TokioPollBlocking => {
-                at(&progs.up_tokio_poll_blocking, false)?;
-                at(&progs.up_tokio_poll_blocking_ret, true)?;
-            }
-            ProbeAt::TokioWake => at(&progs.up_tokio_wake, false)?,
-            ProbeAt::TokioDefer => at(&progs.up_tokio_defer, false)?,
-            ProbeAt::TokioRelease => at(&progs.up_tokio_release, false)?,
-            ProbeAt::TokioListen => at(&progs.up_tokio_aw_register, false)?,
-            ProbeAt::TokioHandOver => at(&progs.up_tokio_aw_wake, false)?,
-            ProbeAt::TokioWakerClone => {
-                if opt.wait_places {
-                    at(&progs.up_tokio_waker_clone, false)?;
-                }
-            }
-            ProbeAt::TokioTimerSet => {
-                if opt.wait_places {
-                    at(&progs.up_tokio_timer_set, false)?;
-                }
-            }
-            ProbeAt::TokioTimerClear => {
-                if opt.wait_places {
-                    at(&progs.up_tokio_timer_clear, false)?;
-                }
-            }
-            ProbeAt::TokioIoTurn => {
-                at(&progs.up_tokio_io_turn, false)?;
-                at(&progs.up_tokio_io_turn_ret, true)?;
-            }
-            ProbeAt::TokioTimers => {
-                at(&progs.up_tokio_timers, false)?;
-                at(&progs.up_tokio_timers_ret, true)?;
-            }
         }
     }
     Ok(links)
@@ -230,7 +161,7 @@ pub(super) fn follow_tls(
                 None => what,
             });
             probes.files.extend(on.file_links);
-            probes.hold(pid, Held::links(on.links));
+            probes.hold(pid, on.links);
         }
         Err(err) => {
             let text = format!("{err:#}");
@@ -247,40 +178,12 @@ pub(super) fn follow_tls(
 /// TLS libraries to follow ([`follow_tls`]).
 pub(super) type Looked = (Inspected, Option<crate::tls::Found>);
 
-/// What is held for one traced process: the probes in it, and the Go
-/// binaries whose tables it uses.
+/// What is held for one traced process: the probes in it, and what was
+/// prepared for its runtime.
 #[derive(Default)]
-pub(super) struct Held {
+struct Held {
     links: Vec<Link>,
-    go_bins: Vec<FileId>,
-}
-
-impl Held {
-    fn links(links: Vec<Link>) -> Self {
-        Self {
-            links,
-            go_bins: Vec::new(),
-        }
-    }
-}
-
-/// A file: its device and its number there.
-type FileId = (u64, u64);
-
-/// What the kernel side was given for a Go binary: kept once for however
-/// many processes run it, and deleted when the last of them is gone.
-struct GoBin {
-    /// What `ProcCfg::go_bin` says. Never given twice.
-    number: u32,
-    /// The processes that run it.
-    users: usize,
-    /// The addresses in `SPAWN_SKIP` and `GO_SEMA_CALLER`, and how many
-    /// wait reasons `GO_WAIT_KIND` has.
-    spawn_skip: Vec<u64>,
-    sema_callers: Vec<u64>,
-    wait_kinds: usize,
-    /// A table that could not be written, to tell of every process.
-    failed: Option<String>,
+    prepared: Vec<Prepared>,
 }
 
 /// The probes in traced processes, and the tables they look things up in.
@@ -295,10 +198,8 @@ pub(super) struct Probes {
     of: HashMap<u32, Held>,
     /// Where probes go to be taken off (`take_off`).
     off: Option<mpsc::Sender<Vec<Link>>>,
-    go_bins: HashMap<FileId, GoBin>,
-    go_bins_numbered: u32,
-    /// With `--where`: the unwind rules of the binaries of tokio processes.
-    unwinds: crate::unwind::Unwinds,
+    /// What the probes look things up in.
+    runtimes: Runtimes,
 }
 
 impl Probes {
@@ -311,91 +212,8 @@ impl Probes {
         links
     }
 
-    pub(super) fn hold(&mut self, pid: u32, more: Held) {
-        let held = self.of.entry(pid).or_default();
-        held.links.extend(more.links);
-        held.go_bins.extend(more.go_bins);
-    }
-
-    /// The tables the probes in a Go process look things up in: written
-    /// when the first process of its binary is seen, used by the others.
-    /// The binary's number goes into `found.cfg`, and the binary is `held`
-    /// for the process. The tables are written each on its own: one being
-    /// full does not leave the others unwritten (the parks of a process
-    /// whose goroutine starts did not fit were then all of one kind).
-    fn go_tables(&mut self, skel: &Skel, pid: u32, found: &mut Inspected, held: &mut Held) {
-        if found.spawn_skip.is_empty() && found.go_wait_kinds.is_empty() {
-            return;
-        }
-        // The file the process runs: it cannot be another's while the
-        // process is there, and a binary put in its place is another file.
-        let Ok(meta) = std::fs::metadata(format!("/proc/{pid}/exe")) else {
-            return;
-        };
-        let file = (meta.dev(), meta.ino());
-        let bin = match self.go_bins.entry(file) {
-            Entry::Occupied(known) => known.into_mut(),
-            Entry::Vacant(new) => {
-                self.go_bins_numbered += 1;
-                let number = self.go_bins_numbered;
-                let written = [
-                    write_spawn_skip(skel, number, &found.spawn_skip),
-                    write_go_sema_callers(skel, number, found.go_park_base, &found.go_sema_callers),
-                    write_go_wait_kinds(skel, number, &found.go_wait_kinds),
-                ];
-                let failed: Vec<String> = written
-                    .into_iter()
-                    .filter_map(Result::err)
-                    .map(|err| format!("{err:#}"))
-                    .collect();
-                // Whatever of them got written: all of it is deleted with
-                // the binary's last process.
-                new.insert(GoBin {
-                    number,
-                    users: 0,
-                    spawn_skip: found.spawn_skip.iter().skip(1).copied().collect(),
-                    sema_callers: found.go_sema_callers.iter().map(|(ret, _)| *ret).collect(),
-                    wait_kinds: found.go_wait_kinds.len(),
-                    failed: (!failed.is_empty()).then(|| failed.join("; ")),
-                })
-            }
-        };
-        bin.users += 1;
-        held.go_bins.push(file);
-        found.cfg.go_bin = bin.number;
-        if let (Some(err), Some(note)) = (&bin.failed, &mut found.note) {
-            note.push_str(&format!(" (tables not written, so not exact: {err})"));
-        }
-    }
-
-    /// A process that used a Go binary's tables is gone, or does without
-    /// them: with the last one the tables go.
-    fn go_tables_unused(&mut self, skel: &Skel, file: FileId) {
-        let Some(bin) = self.go_bins.get_mut(&file) else {
-            return;
-        };
-        bin.users = bin.users.saturating_sub(1);
-        if bin.users != 0 {
-            return;
-        }
-        let Some(bin) = self.go_bins.remove(&file) else {
-            return;
-        };
-        // Deleting what is not there fails, which is as good.
-        let maps = &skel.maps;
-        for addr in bin.spawn_skip {
-            let _ = maps.SPAWN_SKIP.delete(&go_addr_key(addr, bin.number));
-        }
-        for addr in bin.sema_callers {
-            let _ = maps.GO_SEMA_CALLER.delete(&go_addr_key(addr, bin.number));
-        }
-        for reason in 0..bin.wait_kinds {
-            let _ = maps
-                .GO_WAIT_KIND
-                .delete(&go_wait_key(bin.number, reason as u32));
-        }
-        let _ = maps.SPAWN_BASE.delete(&bin.number.to_ne_bytes());
-        let _ = maps.GO_PARK_BASE.delete(&bin.number.to_ne_bytes());
+    fn hold(&mut self, pid: u32, links: Vec<Link>) {
+        self.of.entry(pid).or_default().links.extend(links);
     }
 
     /// Let go of what is held for `pid`: its process is gone.
@@ -403,10 +221,9 @@ impl Probes {
         let Some(held) = self.of.remove(&pid) else {
             return;
         };
-        self.unwinds.gone(skel, pid);
         self.take_off(held.links);
-        for file in held.go_bins {
-            self.go_tables_unused(skel, file);
+        for prepared in held.prepared {
+            self.runtimes.release(skel, pid, prepared);
         }
     }
 
@@ -471,103 +288,28 @@ fn inspect_and_attach_runtime(skel: &Skel, opt: &Opt, pid: u32, probes: &mut Pro
     if found.probes.is_empty() {
         return found;
     }
-    // The tables the probes look things up in go first: a probe that fires
-    // before they are there would take the runtime's own goroutines for a
-    // request's, or every park for one of another kind.
-    let mut held = Held::default();
-    probes.go_tables(skel, pid, &mut found, &mut held);
-    // Likewise the rules a tokio process's stacks are walked by (`--where`;
-    // x86-64, where Rust keeps no frame pointers unless asked). Without
-    // them the kernel's own walk, by frame pointers, is what there is.
-    if cfg!(target_arch = "x86_64")
-        && opt.wait_places
-        && found
-            .probes
-            .iter()
-            .any(|probe| probe.at == ProbeAt::TokioWakerClone)
-        && let Err(err) = probes.unwinds.give(skel, Path::new("/proc"), pid)
-    {
-        eprintln!("blame: pid {pid}: stacks are walked by frame pointers only: {err:#}");
-    }
+    // What the probes look things up in goes first.
+    let prepared = probes
+        .runtimes
+        .prepare(skel, opt.wait_places, pid, &mut found);
     match attach_probes(skel, opt, pid, &found.probes) {
         Ok(links) => {
-            held.links = links;
-            probes.hold(pid, held);
+            probes.hold(pid, links);
+            probes.of.entry(pid).or_default().prepared.push(prepared);
             found
         }
         Err(err) => {
             let text = format!("{err:#}");
             eprintln!("blame: pid {pid}: {text}{}", attach_hint(&text));
-            for file in held.go_bins {
-                probes.go_tables_unused(skel, file);
-            }
+            probes.runtimes.release(skel, pid, prepared);
             found.without_probes()
         }
     }
 }
 
-/// Tell the kernel side what each wait reason of a Go binary is.
-fn write_go_wait_kinds(skel: &Skel, bin: u32, kinds: &[u8]) -> Result<()> {
-    for (reason, &kind) in kinds.iter().enumerate() {
-        skel.maps
-            .GO_WAIT_KIND
-            .update(&go_wait_key(bin, reason as u32), &[kind], MapFlags::ANY)
-            .context("the table of Go wait reasons is full")?;
-    }
-    Ok(())
-}
-
-/// Tell the kernel side which `semacquire` waits of a Go binary are the
-/// runtime's own (see [`runtime::Inspected::go_sema_callers`]).
-fn write_go_sema_callers(skel: &Skel, bin: u32, base: u64, callers: &[(u64, u8)]) -> Result<()> {
-    if base == 0 || callers.is_empty() {
-        return Ok(());
-    }
-    for &(ret, kind) in callers {
-        skel.maps
-            .GO_SEMA_CALLER
-            .update(&go_addr_key(ret, bin), &[kind], MapFlags::ANY)
-            .context("the table of the Go runtime's semaphore waits is full")?;
-    }
-    skel.maps
-        .GO_PARK_BASE
-        .update(&bin.to_ne_bytes(), &base.to_ne_bytes(), MapFlags::ANY)
-        .context("GO_PARK_BASE")
-}
-
-/// Tell the kernel side which goroutine starts of a Go binary are the
-/// runtime's own (see [`runtime::Inspected::spawn_skip`]).
-fn write_spawn_skip(skel: &Skel, bin: u32, skip: &[u64]) -> Result<()> {
-    let Some((&newproc, starts)) = skip.split_first() else {
-        return Ok(());
-    };
-    for &addr in starts {
-        skel.maps
-            .SPAWN_SKIP
-            .update(&go_addr_key(addr, bin), &[1], MapFlags::ANY)
-            .context("the table of the runtime's goroutines is full")?;
-    }
-    skel.maps
-        .SPAWN_BASE
-        .update(&bin.to_ne_bytes(), &newproc.to_ne_bytes(), MapFlags::ANY)
-        .context("SPAWN_BASE")?;
-    Ok(())
-}
-
 fn inspect(opt: &Opt, pid: u32) -> Inspected {
     if opt.threads_only {
-        Inspected {
-            cfg: ProcCfg::threads(),
-            note: None,
-            probes: Vec::new(),
-            fallback: None,
-            spawn_skip: Vec::new(),
-            go_wait_kinds: Vec::new(),
-            go_park_base: 0,
-            go_sema_callers: Vec::new(),
-            http2_handlers: false,
-            unsupported: Vec::new(),
-        }
+        Inspected::threads(None)
     } else {
         runtime::inspect(Path::new("/proc"), pid)
     }
@@ -754,10 +496,10 @@ mod tests {
     fn a_failure_for_too_many_open_files_says_what_to_do() {
         assert!(
             attach_hint(
-                "probe TokioPoll at 0x1: failed to attach uprobe: Too many open files (os error 24)"
+                "probe Tokio(Poll) at 0x1: failed to attach uprobe: Too many open files (os error 24)"
             )
             .contains("ulimit -n")
         );
-        assert_eq!(attach_hint("probe TokioPoll at 0x1: no such file"), "");
+        assert_eq!(attach_hint("probe Tokio(Poll) at 0x1: no such file"), "");
     }
 }

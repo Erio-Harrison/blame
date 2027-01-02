@@ -16,6 +16,57 @@ use crate::wire::{
 use super::{Inspected, Probe, ProbeAt, elf::Elf};
 use crate::arch::Arch;
 
+pub(crate) mod kernel;
+
+/// A point in a Go binary where the kernel side wants a probe.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum At {
+    /// `runtime.execute`, where a goroutine is put on a thread.
+    Execute,
+    /// The HTTP/2 server (net/http, x/net/http2): `(*Framer).ReadFrame`, in
+    /// the goroutine that reads a connection, for every frame.
+    H2Read,
+    /// The HTTP/2 server: `(*serverConn).runHandler`, in the goroutine
+    /// serving a request.
+    H2Handle,
+    /// grpc-go: `(*Server).addConn`, once per connection.
+    GrpcConn,
+    /// grpc-go: `(*http2Server).operateHeaders`, in the goroutine that reads
+    /// a connection, for every HEADERS frame.
+    GrpcHeaders,
+    /// grpc-go: `(*Server).handleStream`, in the goroutine serving a stream.
+    GrpcHandle,
+    /// grpc-go: `(*http2Server).writeStatus`, where a handler ends its stream.
+    GrpcEnd,
+    /// `runtime.newproc1`, where a goroutine is created; probed at entry
+    /// and at return.
+    Spawn,
+    /// `runtime.gopark`, where a goroutine parks, and why.
+    Park,
+    /// `runtime.ready`, where a parked goroutine is made runnable by
+    /// another (a channel, a lock) or a timer.
+    Ready,
+    /// `runtime.injectglist`, where the goroutines netpoll found ready
+    /// are made runnable.
+    Inject,
+    /// An HTTP/2 client (grpc-go, net/http) handles a stream's DATA frame.
+    H2ClientData,
+    /// An HTTP/2 client (grpc-go, net/http) handles a stream's headers.
+    H2ClientHeaders,
+    /// net/http's HTTP/2 client writes a request, in the goroutine
+    /// started for that call.
+    H2ClientWrite,
+    /// grpc-go's client handles a stream's DATA frame, its headers.
+    GrpcClientData,
+    GrpcClientHeaders,
+    /// grpc-go's client writes a message of a call, in the goroutine that makes it.
+    GrpcClientWrite,
+    /// grpc-go's client closes a stream.
+    GrpcClientClose,
+    /// `runtime.goexit0`, where a goroutine that has returned leaves its thread.
+    Exit,
+}
+
 const GRPC_MODULE: &str = "google.golang.org/grpc";
 const FN_EXECUTE: &str = "runtime.execute";
 /// Where every goroutine is created (see `bpf/runtime/go_spawn.h`).
@@ -470,11 +521,11 @@ fn h2_server(elf: &Elf) -> (Vec<Probe>, Vec<&'static str>) {
             continue;
         }
         probes.push(Probe {
-            at: ProbeAt::GoH2Handle,
+            at: ProbeAt::Go(At::H2Handle),
             offset: handle,
         });
         probes.extend([reader, frame].into_iter().flatten().map(|offset| Probe {
-            at: ProbeAt::GoH2Read,
+            at: ProbeAt::Go(At::H2Read),
             offset,
         }));
         if !libs.contains(&lib) {
@@ -531,23 +582,23 @@ fn grpc(elf: &Elf, buildinfo: &[u8], cfg: ProcCfg) -> Option<(ProcCfg, Vec<Probe
     };
     let probes = vec![
         Probe {
-            at: ProbeAt::GoExecute,
+            at: ProbeAt::Go(At::Execute),
             offset: execute,
         },
         Probe {
-            at: ProbeAt::GoGrpcConn,
+            at: ProbeAt::Go(At::GrpcConn),
             offset: conn,
         },
         Probe {
-            at: ProbeAt::GoGrpcHandle,
+            at: ProbeAt::Go(At::GrpcHandle),
             offset: handle,
         },
         Probe {
-            at: ProbeAt::GoGrpcEnd,
+            at: ProbeAt::Go(At::GrpcEnd),
             offset: end,
         },
         Probe {
-            at: ProbeAt::GoGrpcHeaders,
+            at: ProbeAt::Go(At::GrpcHeaders),
             offset: headers,
         },
     ];
@@ -624,7 +675,10 @@ fn follow_spawned(elf: &Elf, minor: u32, found: &mut Inspected, plain_cfg: ProcC
     // handler that waits for what it spawned and resumes on the same thread
     // with no kernel event in between would otherwise get their CPU.
     let [execute] = go_functions(elf, [FN_EXECUTE]);
-    let has_execute = found.probes.iter().any(|p| p.at == ProbeAt::GoExecute);
+    let has_execute = found
+        .probes
+        .iter()
+        .any(|p| p.at == ProbeAt::Go(At::Execute));
     let execute = match execute.and_then(|addr| go_probe_offset(elf, addr)) {
         Some(offset) => offset,
         None if has_execute => 0,
@@ -636,12 +690,12 @@ fn follow_spawned(elf: &Elf, minor: u32, found: &mut Inspected, plain_cfg: ProcC
     note.push_str("; spawned goroutines followed");
     if !has_execute {
         found.probes.push(Probe {
-            at: ProbeAt::GoExecute,
+            at: ProbeAt::Go(At::Execute),
             offset: execute,
         });
     }
     found.probes.push(Probe {
-        at: ProbeAt::GoSpawn,
+        at: ProbeAt::Go(At::Spawn),
         offset,
     });
     found.cfg.flags |= PROC_F_SPAWN;
@@ -667,11 +721,11 @@ fn follow_spawned(elf: &Elf, minor: u32, found: &mut Inspected, plain_cfg: ProcC
             ) {
                 (Some(ready), Some(inject)) => {
                     found.probes.push(Probe {
-                        at: ProbeAt::GoReady,
+                        at: ProbeAt::Go(At::Ready),
                         offset: ready,
                     });
                     found.probes.push(Probe {
-                        at: ProbeAt::GoInject,
+                        at: ProbeAt::Go(At::Inject),
                         offset: inject,
                     });
                     // Which stream's data the goroutine reading
@@ -705,27 +759,27 @@ fn follow_spawned(elf: &Elf, minor: u32, found: &mut Inspected, plain_cfg: ProcC
                             let grpc = *lib == "grpc-go" && grpc_calls.is_some();
                             found.probes.push(Probe {
                                 at: if grpc {
-                                    ProbeAt::GoGrpcClientData
+                                    ProbeAt::Go(At::GrpcClientData)
                                 } else {
-                                    ProbeAt::GoH2ClientData
+                                    ProbeAt::Go(At::H2ClientData)
                                 },
                                 offset: data,
                             });
                             found.probes.push(Probe {
                                 at: if grpc {
-                                    ProbeAt::GoGrpcClientHeaders
+                                    ProbeAt::Go(At::GrpcClientHeaders)
                                 } else {
-                                    ProbeAt::GoH2ClientHeaders
+                                    ProbeAt::Go(At::H2ClientHeaders)
                                 },
                                 offset: hdr,
                             });
                             if let (true, Some((((how, off), write), close))) = (grpc, grpc_calls) {
                                 found.probes.push(Probe {
-                                    at: ProbeAt::GoGrpcClientWrite,
+                                    at: ProbeAt::Go(At::GrpcClientWrite),
                                     offset: write,
                                 });
                                 found.probes.push(Probe {
-                                    at: ProbeAt::GoGrpcClientClose,
+                                    at: ProbeAt::Go(At::GrpcClientClose),
                                     offset: close,
                                 });
                                 found.cfg.grpc_id_how = how;
@@ -740,7 +794,7 @@ fn follow_spawned(elf: &Elf, minor: u32, found: &mut Inspected, plain_cfg: ProcC
                     for addr in go_functions(elf, H2_CLIENT_WRITES).into_iter().flatten() {
                         if let Some(offset) = go_probe_offset(elf, addr) {
                             found.probes.push(Probe {
-                                at: ProbeAt::GoH2ClientWrite,
+                                at: ProbeAt::Go(At::H2ClientWrite),
                                 offset,
                             });
                         }
@@ -758,7 +812,7 @@ fn follow_spawned(elf: &Elf, minor: u32, found: &mut Inspected, plain_cfg: ProcC
                 ),
             }
             found.probes.push(Probe {
-                at: ProbeAt::GoPark,
+                at: ProbeAt::Go(At::Park),
                 offset,
             });
             found.cfg.flags |= PROC_F_PARK;
@@ -788,7 +842,7 @@ fn follow_spawned(elf: &Elf, minor: u32, found: &mut Inspected, plain_cfg: ProcC
     let [goexit] = go_functions(elf, [FN_GOEXIT0]);
     if let Some(offset) = goexit.and_then(|addr| go_probe_offset(elf, addr)) {
         found.probes.push(Probe {
-            at: ProbeAt::GoExit,
+            at: ProbeAt::Go(At::Exit),
             offset,
         });
     }
@@ -888,11 +942,14 @@ pub(super) fn inspect(elf: &Elf) -> Option<Inspected> {
     // thread before the next event gets the other's CPU (+64-90% of a
     // handler's CPU, measured, when it waits for goroutines it spawned).
     let [execute] = go_functions(elf, [FN_EXECUTE]);
-    if !found.probes.iter().any(|p| p.at == ProbeAt::GoExecute)
+    if !found
+        .probes
+        .iter()
+        .any(|p| p.at == ProbeAt::Go(At::Execute))
         && let Some(offset) = execute.and_then(|addr| go_probe_offset(elf, addr))
     {
         found.probes.push(Probe {
-            at: ProbeAt::GoExecute,
+            at: ProbeAt::Go(At::Execute),
             offset,
         });
         if found.fallback.is_none() {
@@ -915,7 +972,12 @@ pub(super) fn inspect(elf: &Elf) -> Option<Inspected> {
     );
     // The goroutine serving each stream of Go's own HTTP/2 server: only where
     // every switch of goroutine is seen, as the grpc-go handlers.
-    if !h2_probes.is_empty() && found.probes.iter().any(|p| p.at == ProbeAt::GoExecute) {
+    if !h2_probes.is_empty()
+        && found
+            .probes
+            .iter()
+            .any(|p| p.at == ProbeAt::Go(At::Execute))
+    {
         found.probes.extend(h2_probes);
         found.http2_handlers = true;
         found
@@ -927,7 +989,11 @@ pub(super) fn inspect(elf: &Elf) -> Option<Inspected> {
             ));
     }
     // Set last, so that no fallback (without the probes) has it.
-    if found.probes.iter().any(|p| p.at == ProbeAt::GoExecute) {
+    if found
+        .probes
+        .iter()
+        .any(|p| p.at == ProbeAt::Go(At::Execute))
+    {
         found.cfg.flags |= PROC_F_GO_EXECUTE;
     }
     Some(found)
@@ -1129,7 +1195,7 @@ pub(crate) mod tests {
         let probe = spawned
             .probes
             .iter()
-            .find(|p| p.at == ProbeAt::GoSpawn)
+            .find(|p| p.at == ProbeAt::Go(At::Spawn))
             .expect("probe");
         assert_eq!(elf.file_offset(spawned.spawn_skip[0]), Some(probe.offset));
     }

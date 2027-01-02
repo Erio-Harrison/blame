@@ -6,10 +6,13 @@
 //! not been checked, or a build without the symbols needed leaves the process
 //! at thread level, and the note says why.
 //!
-//! One file per runtime; each answers for a binary it recognises, in the
-//! order tried in [`inspect_image`]. A runtime's file also holds what is
-//! probed of the libraries that run on it (grpc-go in `go.rs`; hyper and h2
-//! in `tokio.rs` and `tasks.rs`), as `bpf/runtime/` does on the kernel side.
+//! One directory per runtime. Its `mod.rs` reads a binary: it answers for
+//! one it recognises, in the order tried in [`inspect_image`], and says
+//! where the probes go. Its `kernel.rs` is what the kernel side is given for
+//! such a process: the program each probe runs, and what those look things
+//! up in. A runtime's directory also holds what is probed of the libraries
+//! that run on it (grpc-go in `go/`; hyper and h2 in `tokio/`), as
+//! `bpf/runtime/` does on the kernel side.
 
 pub(crate) mod elf;
 pub(crate) mod go;
@@ -17,113 +20,17 @@ mod tokio;
 
 use std::path::Path;
 
-use crate::wire::ProcCfg;
+use libbpf_rs::ProgramMut;
+
+use crate::{bpf::Skel, unwind::Unwinds, wire::ProcCfg};
 
 use elf::Elf;
 
 /// A point in a process's binary where the kernel side wants a probe.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProbeAt {
-    /// Go: `runtime.execute`, where a goroutine is put on a thread.
-    GoExecute,
-    /// Go's HTTP/2 server (net/http, x/net/http2): `(*Framer).ReadFrame`, in
-    /// the goroutine that reads a connection, for every frame.
-    GoH2Read,
-    /// Go's HTTP/2 server: `(*serverConn).runHandler`, in the goroutine
-    /// serving a request.
-    GoH2Handle,
-    /// grpc-go: `(*Server).addConn`, once per connection.
-    GoGrpcConn,
-    /// grpc-go: `(*http2Server).operateHeaders`, in the goroutine that reads
-    /// a connection, for every HEADERS frame.
-    GoGrpcHeaders,
-    /// grpc-go: `(*Server).handleStream`, in the goroutine serving a stream.
-    GoGrpcHandle,
-    /// grpc-go: `(*http2Server).writeStatus`, where a handler ends its stream.
-    GoGrpcEnd,
-    /// tokio: a `task::raw::poll` function; probed at entry and at return.
-    TokioPoll,
-    /// tokio: the same, for a task of the blocking pool.
-    TokioPollBlocking,
-    /// tokio: the multi-thread scheduler's `Handle::schedule_task`, where a
-    /// woken task is put back on a run queue.
-    TokioWake,
-    /// tokio: the I/O driver's `Driver::turn`; probed at entry and at return.
-    TokioIoTurn,
-    /// tokio: the time driver's `Handle::process_at_time`, which fires
-    /// timers; probed at entry and at return.
-    TokioTimers,
-    /// tokio: the time driver's `Handle::reregister`, which puts a timer on
-    /// the wheel (when it is due and its entry the third and fourth
-    /// arguments). Only with `--where`.
-    TokioTimerSet,
-    /// tokio: the time driver's `Handle::clear_entry`, which takes a dropped
-    /// timer off the wheel (its entry the second argument). Only with
-    /// `--where`.
-    TokioTimerClear,
-    /// tokio: `runtime::task::waker::clone_waker`, where a copy of a task's
-    /// waker is made for what will wake it. Only with `--where`.
-    TokioWakerClone,
-    /// tokio: `<Arc<Handle> as task::Schedule>::release` (one per scheduler
-    /// flavour), where the scheduler lets go of a task that is over, however
-    /// it ended (the task the second argument).
-    TokioRelease,
-    /// tokio: `scheduler::defer::Defer::defer`, where a task leaves its
-    /// waker with the runtime to be run again (`yield_now`, a used-up budget).
-    TokioDefer,
-    /// tokio: `AtomicWaker::register`, where a task says where it is to be
-    /// woken for what a channel gets.
-    TokioListen,
-    /// tokio: `AtomicWaker::wake`, where a task has put something into a
-    /// channel, whether or not the listener is then woken.
-    TokioHandOver,
-    /// tokio: `OwnedTasks::bind_inner`, where a spawned task is registered.
-    TokioSpawn,
-    /// tokio: `blocking::pool::Spawner::spawn_task`, where a closure given
-    /// to `spawn_blocking` (and so every `tokio::fs` call) becomes a task.
-    TokioSpawnBlocking,
-    /// Go: `runtime.newproc1`, where a goroutine is created; probed at entry
-    /// and at return.
-    GoSpawn,
-    /// Go: `runtime.gopark`, where a goroutine parks, and why.
-    GoPark,
-    /// Go: `runtime.ready`, where a parked goroutine is made runnable by
-    /// another (a channel, a lock) or a timer.
-    GoReady,
-    /// Go: `runtime.injectglist`, where the goroutines netpoll found ready
-    /// are made runnable.
-    GoInject,
-    /// A Go HTTP/2 client (grpc-go, net/http) handles a stream's DATA frame.
-    GoH2ClientData,
-    /// A Go HTTP/2 client (grpc-go, net/http) handles a stream's headers.
-    GoH2ClientHeaders,
-    /// Go: net/http's HTTP/2 client writes a request, in the goroutine
-    /// started for that call.
-    GoH2ClientWrite,
-    /// grpc-go's client handles a stream's DATA frame, its headers.
-    GoGrpcClientData,
-    GoGrpcClientHeaders,
-    /// grpc-go's client writes a message of a call, in the goroutine that makes it.
-    GoGrpcClientWrite,
-    /// grpc-go's client closes a stream.
-    GoGrpcClientClose,
-    /// Go: `runtime.goexit0`, where a goroutine that has returned leaves its thread.
-    GoExit,
-    /// Rust h2: `server::Peer::convert_poll_message`, with a request's
-    /// decoded headers.
-    RsRequest,
-    /// Rust h2: `Prioritize::queue_frame`, with every frame a stream sends,
-    /// a response's headers and trailers among them.
-    RsQueueFrame,
-    /// Rust h2: `OpaqueStreamRef::new`, with each stream h2 hands to the
-    /// server, right before the server spawns the stream's task.
-    RsStreamOut,
-    /// Rust h2: `Recv::clear_expired_reset_streams`, where a task polls a
-    /// connection.
-    RsConnPoll,
-    /// Rust h2: the drop of a `RecvStream`, where a task lets go of the
-    /// answer on a stream it was given.
-    RsStreamDrop,
+    Go(go::At),
+    Tokio(tokio::At),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -131,6 +38,63 @@ pub struct Probe {
     pub at: ProbeAt,
     /// Offset of the function in the binary's file.
     pub offset: u64,
+}
+
+impl Probe {
+    /// The programs of the kernel side that go on at the probe, each at the
+    /// function's entry (`false`) or where it returns (`true`). With
+    /// `wait_places` (`--where`), those of its probes too.
+    pub fn programs<'a>(
+        &self,
+        skel: &'a Skel,
+        wait_places: bool,
+    ) -> Vec<(&'a ProgramMut<'a>, bool)> {
+        match self.at {
+            ProbeAt::Go(at) => go::kernel::programs(at, skel),
+            ProbeAt::Tokio(at) => tokio::kernel::programs(at, skel, wait_places),
+        }
+    }
+}
+
+/// What the kernel side holds for the runtimes of traced processes, besides
+/// their probes.
+#[derive(Default)]
+pub struct Runtimes {
+    go: go::kernel::Tables,
+    unwinds: Unwinds,
+}
+
+/// What [`Runtimes::prepare`] gave the kernel side for one process.
+#[derive(Default)]
+pub struct Prepared {
+    go_bin: Option<go::kernel::FileId>,
+}
+
+impl Runtimes {
+    /// Give the kernel side what the probes of `pid` look things up in.
+    /// To be done before they are attached: a probe that fires before would
+    /// take the runtime's own goroutines for a request's, or every park for
+    /// one of another kind.
+    pub fn prepare(
+        &mut self,
+        skel: &Skel,
+        wait_places: bool,
+        pid: u32,
+        found: &mut Inspected,
+    ) -> Prepared {
+        let go_bin = self.go.give(skel, pid, found);
+        tokio::kernel::stack_rules(&mut self.unwinds, skel, wait_places, pid, &found.probes);
+        Prepared { go_bin }
+    }
+
+    /// The process `pid` is gone, or does without its probes: what was
+    /// prepared for it is let go of.
+    pub fn release(&mut self, skel: &Skel, pid: u32, prepared: Prepared) {
+        self.unwinds.gone(skel, pid);
+        if let Some(file) = prepared.go_bin {
+            self.go.unused(skel, file);
+        }
+    }
 }
 
 /// How one process's requests will be attributed.
@@ -174,7 +138,9 @@ pub struct Inspected {
 }
 
 impl Inspected {
-    fn threads(note: Option<String>) -> Self {
+    /// A process followed by thread: `note` says why, `None` where the
+    /// user asked for it.
+    pub fn threads(note: Option<String>) -> Self {
         Self {
             cfg: ProcCfg::threads(),
             note,
