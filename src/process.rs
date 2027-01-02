@@ -302,6 +302,15 @@ pub(super) struct Probes {
 }
 
 impl Probes {
+    /// Every probe held, given up.
+    pub(super) fn take_all(&mut self) -> Vec<Link> {
+        let mut links = std::mem::take(&mut self.files);
+        for held in self.of.values_mut() {
+            links.append(&mut held.links);
+        }
+        links
+    }
+
     pub(super) fn hold(&mut self, pid: u32, more: Held) {
         let held = self.of.entry(pid).or_default();
         held.links.extend(more.links);

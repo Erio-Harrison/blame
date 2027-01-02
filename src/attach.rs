@@ -64,6 +64,39 @@ impl Attached {
     }
 }
 
+impl Drop for Attached {
+    /// The programs and probes come off together: each waits in the kernel
+    /// for the others' work to settle, and one after the other those waits
+    /// add up.
+    fn drop(&mut self) {
+        let mut links = std::mem::take(&mut self._links);
+        links.append(&mut self.probes.borrow_mut().take_all());
+        detach_together(links);
+    }
+}
+
+/// How many threads detach at once. More do not end sooner: past a few,
+/// the kernel takes the programs of one kind off one at a time.
+const DETACH_THREADS: usize = 16;
+
+/// Detach programs and probes, several at a time. Where a thread cannot be
+/// started its share comes off on this one, as the closure is dropped.
+fn detach_together(links: Vec<Link>) {
+    let per = links.len().div_ceil(DETACH_THREADS).max(1);
+    let mut links = links.into_iter();
+    std::thread::scope(|scope| {
+        loop {
+            let share: Vec<Link> = links.by_ref().take(per).collect();
+            if share.is_empty() {
+                break;
+            }
+            let _ = std::thread::Builder::new()
+                .name("detach".to_owned())
+                .spawn_scoped(scope, move || drop(share));
+        }
+    });
+}
+
 pub(super) struct Attached {
     /// Declared first so the programs are detached before the object closes.
     pub(super) _links: Vec<Link>,
