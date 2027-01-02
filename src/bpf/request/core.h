@@ -183,12 +183,6 @@ __noinline int req_handler_settle(u64 id)
 	return 0;
 }
 
-enum {
-	RESP_PART = 0,
-	RESP_BODY,
-	RESP_HEAD,
-};
-
 /*
  * Bytes of request `id`'s response were written at `now`; `body`: of its
  * body too (RESP_BODY), or a head that something follows (RESP_HEAD: an

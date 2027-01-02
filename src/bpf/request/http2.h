@@ -707,13 +707,9 @@ __noinline int h2d_call(struct conn *c, struct carrier *cr, struct call_data *d,
 	_Static_assert(sizeof(c->ref) == sizeof(x->oval), "a conn_ref fits h2_run.oval");
 	__builtin_memcpy(x->okey, &cr->unit, sizeof(x->okey));
 	__builtin_memcpy(x->oval, &c->ref, sizeof(x->oval));
-	if (!rx && unit_moves(&cr->unit)) {
-		struct unit_path *p = bpf_map_lookup_elem(&UNIT_PATH, x->okey);
-
-		/* A unit that writes its own request's call and no other. */
-		if (p && p->own_call)
-			x->owner = cr->req_id;
-	}
+	/* A unit that writes its own request's call and no other. */
+	if (!rx && unit_moves(&cr->unit) && unit_own_call(x->okey))
+		x->owner = cr->req_id;
 	bpf_loop(H2_ROUNDS, h2d_round, &x, 0);
 	x = bpf_map_lookup_elem(&REQ_SCRATCH_H2, &slot);
 	if (!x)

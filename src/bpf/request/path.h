@@ -310,6 +310,18 @@ struct {
 	__type(value, struct unit_path);
 } UNIT_PATH SEC(".maps");
 
+/*
+ * Whether the unit at `key` writes its own request's call and no other
+ * (unit_path.own_call). `key`: a unit_key in a map's value or on the stack,
+ * as a map's key has to be.
+ */
+static __always_inline bool unit_own_call(const void *key)
+{
+	struct unit_path *p = bpf_map_lookup_elem(&UNIT_PATH, key);
+
+	return p && p->own_call;
+}
+
 static __always_inline struct unit_path *path_of(const struct unit_key *unit, bool create)
 {
 	struct unit_path *p = bpf_map_lookup_elem(&UNIT_PATH, unit);

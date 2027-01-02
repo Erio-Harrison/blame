@@ -214,8 +214,8 @@ static void walk(const u8 *d, size_t len, size_t from, int tx, u32 max_sid, cons
 		 struct out *o, int joined)
 {
 	size_t at = from, held_at = (size_t)-1;
-	u32 cont_sid = 0;
-	int cont_end = 0;
+	u32 cont_sid = 0, data_sid = 0;
+	int cont_end = 0, data_call = -1;
 
 	/* What the frame got in step inside says, from its end on: no stream opened, no block read. */
 	if (joined && stretch_held >= 0)
@@ -227,7 +227,7 @@ static void walk(const u8 *d, size_t len, size_t from, int tx, u32 max_sid, cons
 	while (at < len) {
 		u32 flen, sid;
 		u8 type, flags;
-		int ends = 0, c;
+		int ends = 0, end_data = 0, c;
 		size_t pay, stop;
 		bool held = at == held_at;
 
@@ -276,13 +276,39 @@ static void walk(const u8 *d, size_t len, size_t from, int tx, u32 max_sid, cons
 			} else {
 				ends = flags & 1;
 			}
+			/* The server's headers, with more of the stream to come. */
+			if (!held && tx && !(flags & 1) && o->nev < MAXEV) {
+				o->ev_kind[o->nev] = H2_EV_HEAD;
+				o->ev_sid[o->nev] = sid;
+				o->ev_off[o->nev++] = pay;
+			}
 		} else if (type == 5) {
 			if (!(flags & 4)) {
 				cont_sid = sid;
 				cont_end = 0;
 			}
 		} else if (type == 0) {
+			/*
+			 * The server's data, told once for the frames of a stream
+			 * that follow one another in a call (the one their headers
+			 * end in); a frame with nothing in it is none, and one
+			 * whose header came before is not known to be of data.
+			 */
+			if (call_of(cs, at + 8) != data_call) {
+				data_call = call_of(cs, at + 8);
+				data_sid = 0;
+			}
 			ends = flags & 1;
+			if (ends) {
+				end_data = !held && tx && flen;
+			} else if (!held && tx && flen && sid != data_sid) {
+				data_sid = sid;
+				if (o->nev < MAXEV) {
+					o->ev_kind[o->nev] = H2_EV_DATA;
+					o->ev_sid[o->nev] = sid;
+					o->ev_off[o->nev++] = pay;
+				}
+			}
 		} else if (type == 3) {
 			/* A reset told with its header, which came before. */
 			if (!held && o->nev < MAXEV) {
@@ -332,7 +358,7 @@ static void walk(const u8 *d, size_t len, size_t from, int tx, u32 max_sid, cons
 		if (pay + flen > len)
 			break; /* the stream ends inside this frame */
 		if (ends && tx && sid && o->nev < MAXEV) {
-			o->ev_kind[o->nev] = H2_EV_END;
+			o->ev_kind[o->nev] = end_data ? H2_EV_END_DATA : H2_EV_END;
 			o->ev_sid[o->nev] = sid;
 			/* Known with the frame's last byte; one with no payload, with its header. */
 			o->ev_off[o->nev++] = pay + flen;
@@ -382,6 +408,11 @@ static void fail(const char *what, int call)
 		A.hb_len, A.hb_gaps);
 	fprintf(stderr, "  ref:   nev=%d lost_call=%d hb=%zu gaps=%u\n", R.nev, R.lost_call,
 		R.hb_len, R.hb_gaps);
+	for (int i = 0; i < A.nev || i < R.nev; i++)
+		fprintf(stderr, "  event %d: blame %d of %u, ref %d of %u (at %zu)\n", i,
+			i < A.nev ? A.ev_kind[i] : 0, i < A.nev ? A.ev_sid[i] : 0,
+			i < R.nev ? R.ev_kind[i] : 0, i < R.nev ? R.ev_sid[i] : 0,
+			i < R.nev ? R.ev_off[i] : 0);
 	abort();
 }
 

@@ -296,6 +296,13 @@ struct conn {
 	struct conn_ref ref;
 };
 
+/* What a write of a response was of (request/core.h: resp_wrote). */
+enum {
+	RESP_PART = 0,
+	RESP_BODY,
+	RESP_HEAD,
+};
+
 struct req_state {
 	/* The response as written so far: its first byte, the first of its body, the last (0: none yet). */
 	u64 resp_ns;

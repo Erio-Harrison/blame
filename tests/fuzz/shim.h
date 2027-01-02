@@ -139,6 +139,14 @@ static void req_abort(u64 id);
 static bool req_end_mark(u64 id, u64 end_ns, u16 status, u8 flags, const struct unit_key *last_unit,
 			 u32 last_tid, bool answered);
 static int req_handler_settle(u64 id);
+/* When a response's bytes were written (request/core.h), which no target looks at. */
+static int resp_wrote(u64 id, u64 now, u32 body)
+{
+	(void)id;
+	(void)now;
+	(void)body;
+	return 0;
+}
 static int req_end_of(u64 id);
 static u64 ready_take(struct conn *c);
 static bool unit_moves(const struct unit_key *unit);
@@ -174,6 +182,9 @@ static void acc_clear(struct seg_acc *acc)
 static u64 works_for(struct carrier *cr);
 static void call_mark(struct carrier *cr, u64 sk, u64 start);
 static bool switches_exact(const struct carrier *cr);
+/* And request/http2.h's h2d_call: the clock it reads, the unit's path (request/path.h). */
+static u64 bpf_ktime_get_boot_ns(void);
+static bool unit_own_call(const void *key);
 
 #include "../../src/bpf/proto/http1.h"
 #include "../../src/bpf/proto/http2.h"
@@ -431,6 +442,17 @@ static void call_mark(struct carrier *cr, u64 sk, u64 start)
 static bool switches_exact(const struct carrier *cr)
 {
 	(void)cr;
+	abort();
+}
+
+static u64 bpf_ktime_get_boot_ns(void)
+{
+	abort();
+}
+
+static bool unit_own_call(const void *key)
+{
+	(void)key;
 	abort();
 }
 
